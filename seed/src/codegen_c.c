@@ -62,6 +62,7 @@ typedef struct {
     int tmp_counter;
     int guard_counter;
     const char *ret_ty;
+    bool closure_ret;  /* return __ret boxed (closure unified ABI) */
     const char *self_ty;
     HgVec scopes;      /* Scope* */
     HgVec cleanups;    /* Cleanup* */
@@ -702,6 +703,16 @@ static Binding *register_binding(Gen *g, const char *name, const char *ty,
     hg_vec_push(&s->bindings, b);
     return b;
 }
+/* shared capture cell binding: value lives in a heap cell so escaping
+   closures and the outer scope observe the same variable (A5) */
+static Binding *register_cell_binding(Gen *g, const char *name, const char *ty) {
+    Binding *b = register_binding(g, name, ty, false, false, true);
+    b->cell = true;
+    b->cell_cname = arena_printf(g, "__cell_%s_%d", name, g->tmp_counter++);
+    hg_vec_push(&g->decls, arena_printf(g, "void *%s = NULL;\n", b->cell_cname));
+    b->guard = register_cleanup(g, arena_printf(g, "hg_cell_release(%s);", b->cell_cname));
+    return b;
+}
 typedef struct { char *name; char *guard; } Temp;
 static Temp new_temp(Gen *g, const char *ty, bool cleanup) {
     Temp t;
@@ -767,6 +778,8 @@ static void mark_moved(Gen *g, HgNode *n) {
    retain, caller guard off); an autofix-clone site clones and the caller
    binding stays owned; field/index places clone (partial move). */
 static void gen_take_into(Gen *g, HgNode *n, const char *ty) {
+    Binding *cb = n->kind == ND_PATH ? lookup(g, n->name) : NULL;
+    if (cb && cb->cell) { gen_owned(g, n, ty); return; }
     if (n->kind == ND_PATH && !(n->flags & HG_FLAG_AUTOFIX_CLONE)) {
         gen_expr(g, n, ty);
         mark_moved(g, n);
@@ -1037,7 +1050,12 @@ static void emit_return(Gen *g, HgNode *n) {
     }
     emit_cleanups_from(g, 0);
     emit(g, "hg_panic_pop(&__pf);\n");
-    if (strcmp(g->ret_ty, "()") == 0) emit(g, "return;\n");
+    if (g->closure_ret) {
+        if (strcmp(g->ret_ty, "()") == 0) emit(g, "return NULL;\n");
+        else if (is_var_ty(g, g->ret_ty)) emit(g, "return __ret;\n");
+        else emit(g, "return hg_box_new_move(&%s, &__ret);\n",
+                  dict_type_name(g, g->ret_ty));
+    } else if (strcmp(g->ret_ty, "()") == 0) emit(g, "return;\n");
     else emit(g, "return __ret;\n");
 }
 static void emit_break_continue(Gen *g, bool is_break) {
@@ -1053,7 +1071,8 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected);
 static void gen_place_ptr(Gen *g, HgNode *n) {
     if (n->kind == ND_PATH) {
         Binding *b = lookup(g, n->name);
-        if (b && b->mut_param) emit(g, "%s", b->cname);
+        if (b && b->cell) emit(g, "(%s *)hg_cell_data(%s)", c_type(g, b->ty), b->cell_cname);
+        else if (b && b->mut_param) emit(g, "%s", b->cname);
         else if (b) emit(g, "&%s", b->cname);
         else emit(g, "&%s", n->name);
         return;
@@ -1594,6 +1613,9 @@ static bool gen_trait_dispatch(Gen *g, HgNode *n, HgNode *obj, const char *recv_
     return true;
 }
 
+static void gen_closure_create(Gen *g, HgNode *n);
+static void emit_closure_call(Gen *g, HgNode *n, HgNode *callee, const char *fn_ty);
+static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty);
 static void gen_call(Gen *g, HgNode *n, const char *expected) {
     HgNode *callee = hg_node_kid(n, 0);
     if (callee->kind == ND_FIELD_ACCESS) {
@@ -1711,6 +1733,20 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
         /* method call on value */
         char base[128]; hg_type_base(obj->ty ? obj->ty : "?", base, sizeof base);
         const char *recv_ty = obj->ty ? obj->ty : "?";
+        if (strcmp(method, "with_lock") == 0 &&
+            (strcmp(base, "Mutex") == 0 || strcmp(base, "SyncShared") == 0)) {
+            emit_with_lock(g, n, obj, recv_ty);
+            return;
+        }
+        {
+            const char *fty = callee->ty;
+            if (!fty || strncmp(fty, "fn(", 3) != 0)
+                fty = declared_field_ty(g, recv_ty, method);
+            if (fty && strncmp(fty, "fn(", 3) == 0) {
+                emit_closure_call(g, n, callee, fty);
+                return;
+            }
+        }
         if (is_var_ty(g, recv_ty)) {
             if (strcmp(method, "clone") == 0 || strcmp(method, "copy") == 0) {
                 emit(g, "hg_box_retain("); gen_expr(g, obj, NULL); emit(g, ")");
@@ -2150,13 +2186,21 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             return;
         }
         Binding *b = lookup(g, path);
+        if (b && strncmp(b->ty, "fn(", 3) == 0) {
+            emit_closure_call(g, n, callee, b->ty);
+            return;
+        }
         if (b) {
-            unsupported(g, n, "闭包调用（S6）");
+            unsupported(g, n, "非闭包变量调用");
             emit(g, "0");
             return;
         }
         unsupported(g, n, "未知函数调用");
         emit(g, "0");
+        return;
+    }
+    if (callee->ty && strncmp(callee->ty, "fn(", 3) == 0) {
+        emit_closure_call(g, n, callee, callee->ty);
         return;
     }
     unsupported(g, n, "间接调用");
@@ -2263,7 +2307,8 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
         }
         Binding *b = lookup(g, n->name);
         if (b) {
-            if (b->mut_param) emit(g, "(*%s)", b->cname);
+            if (b->cell) emit(g, "(*(%s *)hg_cell_data(%s))", c_type(g, b->ty), b->cell_cname);
+            else if (b->mut_param) emit(g, "(*%s)", b->cname);
             else emit(g, "%s", b->cname);
             break;
         }
@@ -2674,7 +2719,7 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
         break;
     case ND_BREAK: emit(g, "({ "); emit_break_continue(g, true); emit(g, "0; })"); break;
     case ND_CONTINUE: emit(g, "({ "); emit_break_continue(g, false); emit(g, "0; })"); break;
-    case ND_CLOSURE: unsupported(g, n, "闭包（S6）"); emit(g, "0"); break;
+    case ND_CLOSURE: gen_closure_create(g, n); break;
     case ND_RANGE: unsupported(g, n, "范围值（仅 for 迭代）"); emit(g, "0"); break;
     case ND_UNSAFE: {
         Temp t = new_temp(g, n->ty, false);
@@ -3120,6 +3165,23 @@ static void gen_stmt(Gen *g, HgNode *n) {
         if (strcmp(pat->aux, "binding") != 0) {
             unsupported(g, n, "解构绑定（struct/variant 模式）");
             return;
+        }
+        if ((n->flags & HG_FLAG_CELL_CAPTURE) && init) {
+            Binding *b = register_cell_binding(g, pat->name, ty);
+            Temp t = new_temp(g, ty, true);
+            emit(g, "%s = ", t.name);
+            gen_convert_owned(g, init, ty);
+            emit(g, ";\n");
+            temp_activate(g, t);
+            char *df = drop_elem_fn(g, ty);
+            char *tf = trace_elem_fn(g, ty);
+            emit(g, "%s = hg_cell_new_typed(&%s, sizeof %s, %s, %s, %s);\n",
+                 b->cell_cname, t.name, t.name, df ? df : "NULL",
+                 tf ? tf : "NULL",
+                 (n->flags & HG_FLAG_CELL_MUTEX) ? "true" : "false");
+            if (t.guard) emit(g, "%s = 0;\n", t.guard);
+            if (b->guard) emit(g, "%s = 1;\n", b->guard);
+            break;
         }
         Binding *b = register_binding(g, pat->name, ty, false, true, true);
         if (init && (init->kind == ND_MATCH || init->kind == ND_IF ||
@@ -3705,6 +3767,7 @@ static void gen_trace_helpers(Gen *g, HgVec *types) {
     for (size_t i = 0; i < types->len; i++) {
         const char *ty = types->items[i];
         if (!ty || ty_has_var_token(g, ty)) continue;
+        if (strncmp(ty, "fn(", 3) == 0) continue; /* hg_trace_fn above */
         char *repr = repr_ty(g, ty);
         if (hg_hash_get(seen, repr)) continue;
         hg_hash_put(seen, repr, (void *)1);
@@ -4329,6 +4392,574 @@ static void gen_dict_for_type(Gen *g, const char *ty, HgVec *user_traits) {
     }
 }
 
+/* ---- closures (S6, SPEC §6.5): unified boxed ABI ----
+   Every closure function is void *fn(void *env, void *arg0, ...); args and
+   result are Boxes (NULL for ()). Capture plan comes from own.c aux:
+   first line closure id, then dict\tVar\tBound and cap\tname\tmode\tty. */
+typedef struct {
+    char name[128];
+    char mode[32];
+    char ty[256];
+} CapPlan;
+typedef struct {
+    int id;
+    CapPlan caps[32];
+    int ncaps;
+    char dicts[16][160];
+    int ndicts;
+} ClosurePlan;
+static bool parse_closure_plan(HgNode *n, ClosurePlan *cp) {
+    memset(cp, 0, sizeof *cp);
+    cp->id = -1;
+    if (!n->aux) return false;
+    char *copy = strdup(n->aux);
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (cp->id < 0) { cp->id = atoi(line); continue; }
+        if (strncmp(line, "cap\t", 4) == 0 && cp->ncaps < 32) {
+            CapPlan *c = &cp->caps[cp->ncaps];
+            char *f1 = strchr(line + 4, '\t');
+            if (!f1) continue;
+            char *f2 = strchr(f1 + 1, '\t');
+            if (!f2) continue;
+            snprintf(c->name, sizeof c->name, "%.*s", (int)(f1 - (line + 4)), line + 4);
+            snprintf(c->mode, sizeof c->mode, "%.*s", (int)(f2 - (f1 + 1)), f1 + 1);
+            snprintf(c->ty, sizeof c->ty, "%s", f2 + 1);
+            cp->ncaps++;
+        } else if (strncmp(line, "dict\t", 5) == 0 && cp->ndicts < 16) {
+            char *f1 = strchr(line + 5, '\t');
+            if (!f1) continue;
+            snprintf(cp->dicts[cp->ndicts], 160, "dict_%.*s_%s",
+                     (int)(f1 - (line + 5)), line + 5, f1 + 1);
+            cp->ndicts++;
+        }
+    }
+    free(copy);
+    return cp->id >= 0;
+}
+static void collect_closures(Gen *g, HgNode *mod, HgVec *out) {
+    HgVec stack = {0};
+    hg_vec_push(&stack, mod);
+    while (stack.len) {
+        HgNode *n = stack.items[--stack.len];
+        if (n->kind == ND_CLOSURE) {
+            ClosurePlan cp;
+            if (parse_closure_plan(n, &cp)) hg_vec_push(out, n);
+        }
+        for (size_t i = 0; i < n->kids.len; i++)
+            hg_vec_push(&stack, hg_node_kid(n, i));
+    }
+    hg_vec_free(&stack);
+    (void)g;
+}
+static const char *cap_field_ty(Gen *g, CapPlan *c) {
+    if (strcmp(c->mode, "borrow") == 0)
+        return arena_printf(g, "%s *", c_type(g, c->ty));
+    if (strcmp(c->mode, "clone") == 0) return c_type(g, c->ty);
+    return "void *"; /* cell / shared handle */
+}
+static void gen_closure_env_types(Gen *g, HgVec *closures) {
+    for (size_t i = 0; i < closures->len; i++) {
+        HgNode *n = closures->items[i];
+        ClosurePlan cp; parse_closure_plan(n, &cp);
+        emit(g, "typedef struct {\n");
+        if (cp.ncaps == 0 && cp.ndicts == 0) emit(g, "  char _empty;\n");
+        for (int c = 0; c < cp.ncaps; c++)
+            emit(g, "  %s cap_%s;\n", cap_field_ty(g, &cp.caps[c]), cp.caps[c].name);
+        for (int d = 0; d < cp.ndicts; d++)
+            emit(g, "  const HgDict *%s;\n", cp.dicts[d]);
+        emit(g, "} HgEnv_%d;\n", cp.id);
+        emit(g, "static void hg_env_drop_%d(void *p);\n", cp.id);
+        emit(g, "static void hg_env_trace_%d(void *p, HgTraceVisit visit, void *ctx);\n", cp.id);
+        char params[8][256], ret[256]; int convs[8], np = 0;
+        parse_fn_ty_gen(n->ty, params, convs, &np, ret, sizeof ret);
+        emit(g, "static void *hg_closure_%d(void *env", cp.id);
+        for (int a = 0; a < np; a++) emit(g, ", void *a%d", a);
+        emit(g, ");\n");
+    }
+}
+static void gen_closure_env_defs(Gen *g, HgVec *closures) {
+    for (size_t i = 0; i < closures->len; i++) {
+        HgNode *n = closures->items[i];
+        ClosurePlan cp; parse_closure_plan(n, &cp);
+        emit(g, "static void hg_env_drop_%d(void *p) {\n  HgEnv_%d *e = p;\n", cp.id, cp.id);
+        for (int c = 0; c < cp.ncaps; c++) {
+            CapPlan *cap = &cp.caps[c];
+            if (strcmp(cap->mode, "clone") == 0 && is_droppable(g, cap->ty))
+                emit(g, "  %s(e->cap_%s);\n", drop_fn(g, cap->ty), cap->name);
+            else if (strcmp(cap->mode, "shared-cell") == 0 ||
+                     strcmp(cap->mode, "shared-mutex") == 0)
+                emit(g, "  hg_cell_release(e->cap_%s);\n", cap->name);
+            else if (strcmp(cap->mode, "sync-shared") == 0 ||
+                     strcmp(cap->mode, "clone-sync") == 0)
+                emit(g, "  hg_shared_drop(e->cap_%s);\n", cap->name);
+        }
+        emit(g, "  (void)e;\n}\n");
+        emit(g, "static void hg_env_trace_%d(void *p, HgTraceVisit visit, void *ctx) {\n  HgEnv_%d *e = p;\n",
+             cp.id, cp.id);
+        for (int c = 0; c < cp.ncaps; c++) {
+            CapPlan *cap = &cp.caps[c];
+            if (strcmp(cap->mode, "clone") == 0 && contains_shared(g, cap->ty))
+                emit(g, "  %s(&e->cap_%s, visit, ctx);\n", trace_fn_name(g, cap->ty), cap->name);
+            else if (strcmp(cap->mode, "borrow") == 0 && contains_shared(g, cap->ty))
+                emit(g, "  if (e->cap_%s) %s(e->cap_%s, visit, ctx);\n",
+                     cap->name, trace_fn_name(g, cap->ty), cap->name);
+            else if (strcmp(cap->mode, "shared-cell") == 0 ||
+                     strcmp(cap->mode, "shared-mutex") == 0)
+                emit(g, "  hg_cell_trace(e->cap_%s, visit, ctx);\n", cap->name);
+            else if (strcmp(cap->mode, "sync-shared") == 0 ||
+                     strcmp(cap->mode, "clone-sync") == 0)
+                emit(g, "  if (e->cap_%s) visit(e->cap_%s, ctx);\n", cap->name, cap->name);
+        }
+        emit(g, "  (void)e; (void)visit; (void)ctx;\n}\n");
+    }
+}
+/* closure creation expression */
+static void gen_closure_create(Gen *g, HgNode *n) {
+    ClosurePlan cp;
+    if (!parse_closure_plan(n, &cp)) {
+        unsupported(g, n, "闭包捕获计划缺失");
+        emit(g, "(HgClosure){0}");
+        return;
+    }
+    Temp t = new_temp(g, n->ty, true);
+    emit(g, "({ %s = hg_closure_new((void *)hg_closure_%d, sizeof(HgEnv_%d), "
+            "hg_env_drop_%d, hg_env_trace_%d); ",
+         t.name, cp.id, cp.id, cp.id, cp.id);
+    temp_activate(g, t);
+    emit(g, "HgEnv_%d *__env = %s.env; (void)__env; ", cp.id, t.name);
+    for (int c = 0; c < cp.ncaps; c++) {
+        CapPlan *cap = &cp.caps[c];
+        Binding *b = lookup(g, cap->name);
+        HgNode path = {0};
+        path.kind = ND_PATH; path.name = cap->name; path.ty = (char *)cap->ty;
+        path.span = n->span;
+        emit(g, "__env->cap_%s = ", cap->name);
+        if (strcmp(cap->mode, "borrow") == 0) {
+            if (b && b->cell)
+                emit(g, "(%s *)hg_cell_data(%s)", c_type(g, cap->ty), b->cell_cname);
+            else
+                gen_place_ptr(g, &path);
+        } else if (strcmp(cap->mode, "clone") == 0) {
+            gen_owned(g, &path, cap->ty);
+        } else if (strcmp(cap->mode, "shared-cell") == 0 ||
+                   strcmp(cap->mode, "shared-mutex") == 0) {
+            if (b && b->cell) {
+                emit(g, "hg_cell_retain(%s)", b->cell_cname);
+            } else {
+                /* nested capture upgrade: fresh cell from current value */
+                Temp vt = new_temp(g, cap->ty, true);
+                emit(g, "({ %s = ", vt.name);
+                gen_owned(g, &path, cap->ty);
+                emit(g, "; ");
+                temp_activate(g, vt);
+                char *df = drop_elem_fn(g, cap->ty);
+                char *tf = trace_elem_fn(g, cap->ty);
+                emit(g, "void *__cell = hg_cell_new_typed(&%s, sizeof %s, %s, %s, %s); ",
+                     vt.name, vt.name, df ? df : "NULL", tf ? tf : "NULL",
+                     strcmp(cap->mode, "shared-mutex") == 0 ? "true" : "false");
+                if (vt.guard) emit(g, "%s = 0; ", vt.guard);
+                emit(g, "__cell; })");
+            }
+        } else if (strcmp(cap->mode, "sync-shared") == 0) {
+            emit(g, "hg_shared_upgrade_sync(");
+            gen_owned(g, &path, cap->ty);
+            emit(g, ")");
+        } else if (strcmp(cap->mode, "clone-sync") == 0) {
+            Temp vt = new_temp(g, cap->ty, true);
+            emit(g, "({ %s = ", vt.name);
+            gen_owned(g, &path, cap->ty);
+            emit(g, "; ");
+            temp_activate(g, vt);
+            char *df = drop_elem_fn(g, cap->ty);
+            char *tf = trace_elem_fn(g, cap->ty);
+            emit(g, "void *__sh = hg_shared_new_traced(&%s, sizeof %s, %s, %s, true); ",
+                 vt.name, vt.name, df ? df : "NULL", tf ? tf : "NULL");
+            if (vt.guard) emit(g, "%s = 0; ", vt.guard);
+            emit(g, "__sh; })");
+        }
+        emit(g, "; ");
+    }
+    for (int d = 0; d < cp.ndicts; d++)
+        emit(g, "__env->%s = %s; ", cp.dicts[d], cp.dicts[d]);
+    if (t.guard) emit(g, "%s = 0; ", t.guard);
+    emit(g, "%s; })", t.name);
+}
+/* closure call: callee node + fn type; args are call kids[1..] */
+static void emit_closure_call(Gen *g, HgNode *n, HgNode *callee, const char *fn_ty) {
+    char params[8][256], ret[256]; int convs[8], np = 0;
+    parse_fn_ty_gen(fn_ty, params, convs, &np, ret, sizeof ret);
+    int nargs = (int)n->kids.len - 1;
+    if (nargs > np) nargs = np;
+    Temp ct = new_temp(g, fn_ty, true);
+    emit(g, "({ %s = ", ct.name);
+    gen_owned(g, callee, fn_ty);
+    emit(g, "; ");
+    temp_activate(g, ct);
+    Temp boxes[8];
+    ArgPlan plans[8];
+    for (int i = 0; i < nargs; i++) {
+        HgNode *arg = hg_node_kid(n, i + 1);
+        plans[i] = make_plan(g, arg, params[i], convs[i]);
+        if (!plans[i].use_temp) plans[i].temp = new_temp(g, params[i], true);
+        emit(g, "%s = ", plans[i].temp.name);
+        if (convs[i] == 2 && !(arg->flags & HG_FLAG_AUTOFIX_CLONE) &&
+            arg->kind == ND_PATH && repr_equal(g, arg->ty, params[i]))
+            gen_expr(g, arg, params[i]);
+        else
+            gen_convert_owned(g, arg, params[i]);
+        emit(g, "; ");
+        temp_activate(g, plans[i].temp);
+        if (convs[i] == 2 && !(arg->flags & HG_FLAG_AUTOFIX_CLONE) &&
+            repr_equal(g, arg->ty, params[i]))
+            mark_moved(g, arg);
+        boxes[i] = new_temp(g, "Box", true);
+        emit(g, "%s = ", boxes[i].name);
+        if (is_var_ty(g, params[i]) || strcmp(params[i], "Box") == 0) {
+            emit(g, "%s", plans[i].temp.name);
+        } else {
+            emit(g, "hg_box_new_move(&%s, &%s)", dict_type_name(g, params[i]),
+                 plans[i].temp.name);
+        }
+        emit(g, "; ");
+        if (plans[i].temp.guard) emit(g, "%s = 0; ", plans[i].temp.guard);
+        temp_activate(g, boxes[i]);
+        if (convs[i] == 2 && boxes[i].guard) emit(g, "%s = 0; ", boxes[i].guard);
+    }
+    Temp rb = new_temp(g, "Box", true);
+    emit(g, "%s = ((void *(*)(void *", rb.name);
+    for (int i = 0; i < np; i++) emit(g, ", void *");
+    emit(g, "))%s.fn)(%s.env", ct.name, ct.name);
+    for (int i = 0; i < nargs; i++) emit(g, ", %s", boxes[i].name);
+    for (int i = nargs; i < np; i++) emit(g, ", NULL");
+    emit(g, "); ");
+    temp_activate(g, rb);
+    /* mut writebacks from boxes */
+    for (int i = 0; i < nargs; i++) {
+        if (convs[i] != 1) continue;
+        HgNode *arg = hg_node_kid(n, i + 1);
+        if (!is_place(g, arg) && !is_sync_field(arg)) continue;
+        Temp wb = new_temp(g, arg->ty, true);
+        emit(g, "%s = ", wb.name);
+        if (is_var_ty(g, params[i])) {
+            emit(g, "%s", boxes[i].name);
+            if (boxes[i].guard) emit(g, "; %s = 0", boxes[i].guard);
+        } else {
+            Temp pt = new_temp(g, params[i], true);
+            emit(g, "({ %s = ", pt.name);
+            if (is_droppable(g, params[i]))
+                emit(g, "%s(*(%s *)hg_box_data(%s))", clone_fn(g, params[i]),
+                     c_type(g, params[i]), boxes[i].name);
+            else
+                emit(g, "*(%s *)hg_box_data(%s)", c_type(g, params[i]), boxes[i].name);
+            emit(g, "; ");
+            temp_activate(g, pt);
+            gen_convert_temp(g, pt.name, params[i], arg->ty, n);
+            emit(g, "; ");
+            if (pt.guard) emit(g, "%s = 0; ", pt.guard);
+            emit(g, "})");
+        }
+        emit(g, "; ");
+        temp_activate(g, wb);
+        if (is_sync_field(arg)) {
+            HgNode *pobj = hg_node_kid(arg, 0);
+            char inner[256] = "?"; ty_arg(pobj->ty, 0, inner, sizeof inner);
+            const char *dty = declared_field_ty(g, pobj->ty, arg->name);
+            Temp sv = new_temp(g, dty ? dty : arg->ty, true);
+            emit(g, "%s = ", sv.name);
+            gen_convert_temp(g, wb.name, arg->ty, dty ? dty : arg->ty, n);
+            emit(g, "; ");
+            if (wb.guard) emit(g, "%s = 0; ", wb.guard);
+            temp_activate(g, sv);
+            Temp sh = new_temp(g, pobj->ty, true);
+            emit(g, "%s = ", sh.name);
+            gen_owned(g, pobj, pobj->ty);
+            emit(g, "; ");
+            temp_activate(g, sh);
+            emit(g, "hg_shared_lock(%s); ", sh.name);
+            if (is_droppable(g, dty ? dty : arg->ty))
+                emit(g, "%s(((%s *)hg_shared_data(%s))->%s); ",
+                     drop_fn(g, dty ? dty : arg->ty), c_type(g, inner), sh.name, arg->name);
+            emit(g, "((%s *)hg_shared_data(%s))->%s = %s; ",
+                 c_type(g, inner), sh.name, arg->name, sv.name);
+            if (sv.guard) emit(g, "%s = 0; ", sv.guard);
+            emit(g, "hg_shared_unlock(%s); ", sh.name);
+            temp_drop_now(g, sh, pobj->ty);
+        } else {
+            if (is_droppable(g, arg->ty)) {
+                emit(g, "%s(*(", drop_fn(g, arg->ty));
+                gen_place_ptr(g, arg);
+                emit(g, ")); ");
+            }
+            emit(g, "*(");
+            gen_place_ptr(g, arg);
+            emit(g, ") = %s; ", wb.name);
+            if (wb.guard) emit(g, "%s = 0; ", wb.guard);
+        }
+    }
+    for (int i = nargs; i-- > 0;)
+        if (convs[i] != 2) temp_drop_now(g, boxes[i], "Box");
+    temp_drop_now(g, ct, fn_ty);
+    if (strcmp(ret, "()") == 0) {
+        emit(g, "0; })");
+    } else {
+        Temp r = new_temp(g, ret, false);
+        emit(g, "%s = ", r.name);
+        if (is_var_ty(g, ret) || strcmp(ret, "Box") == 0) {
+            emit(g, "%s", rb.name);
+            if (rb.guard) emit(g, "; %s = 0", rb.guard);
+        } else {
+            if (is_droppable(g, ret))
+                emit(g, "%s(*(%s *)hg_box_data(%s))", clone_fn(g, ret),
+                     c_type(g, ret), rb.name);
+            else
+                emit(g, "*(%s *)hg_box_data(%s)", c_type(g, ret), rb.name);
+            emit(g, "; ");
+            temp_drop_now(g, rb, "Box");
+        }
+        emit(g, "%s; })", r.name);
+    }
+}
+/* Mutex[T].with_lock / SyncShared[Mutex[T]].with_lock */
+static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty) {
+    char base[128]; hg_type_base(recv_ty, base, sizeof base);
+    char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
+    const char *elem = inner;
+    char elem_buf[256];
+    if (strcmp(base, "SyncShared") == 0) {
+        ty_arg(inner, 0, elem_buf, sizeof elem_buf);
+        elem = elem_buf;
+    }
+    HgNode *closure = hg_node_kid(n, 1);
+    Temp mt = new_temp(g, "Box", true); /* mutex handle */
+    emit(g, "({ ");
+    if (strcmp(base, "SyncShared") == 0) {
+        Temp sh = new_temp(g, recv_ty, true);
+        emit(g, "%s = ", sh.name);
+        gen_owned(g, obj, recv_ty);
+        emit(g, "; ");
+        temp_activate(g, sh);
+        emit(g, "hg_shared_lock(%s); %s = hg_mutex_clone(*(void **)hg_shared_data(%s)); "
+                "hg_shared_unlock(%s); ", sh.name, mt.name, sh.name, sh.name);
+        temp_drop_now(g, sh, recv_ty);
+    } else {
+        emit(g, "%s = ", mt.name);
+        gen_owned(g, obj, recv_ty);
+        emit(g, "; ");
+    }
+    /* mt cleanup: mutex drop via guard code */
+    char *mt_guard = register_cleanup(g, arena_printf(g, "hg_mutex_drop(%s);", mt.name));
+    emit(g, "%s = 1; ", mt_guard);
+    char *lock_guard = register_cleanup(g, arena_printf(g,
+        "hg_mutex_unlock(%s); hg_mutex_drop(%s);", mt.name, mt.name));
+    emit(g, "hg_mutex_lock(%s); %s = 1; %s = 0; ", mt.name, lock_guard, mt_guard);
+    Temp vt = new_temp(g, elem, true);
+    emit(g, "%s = ", vt.name);
+    if (is_droppable(g, elem))
+        emit(g, "%s(*(%s *)hg_mutex_data(%s))", clone_fn(g, elem), c_type(g, elem), mt.name);
+    else
+        emit(g, "*(%s *)hg_mutex_data(%s)", c_type(g, elem), mt.name);
+    emit(g, "; ");
+    temp_activate(g, vt);
+    /* synthetic call: closure(mut vt) via a fake call node */
+    HgNode fake = {0};
+    fake.kind = ND_CALL; fake.ty = n->ty; fake.span = n->span;
+    HgNode argpath = {0};
+    argpath.kind = ND_PATH; argpath.name = vt.name; argpath.ty = (char *)elem;
+    argpath.span = n->span;
+    Binding *vb = register_binding(g, vt.name, elem, false, false, false);
+    vb->cname = vt.name;
+    hg_vec_push(&fake.kids, closure);
+    hg_vec_push(&fake.kids, &argpath);
+    bool is_void = !n->ty || strcmp(n->ty, "()") == 0;
+    Temp r = new_temp(g, is_void ? "i64" : n->ty, false);
+    if (!is_void) emit(g, "%s = ", r.name);
+    emit_closure_call(g, &fake, closure, closure->ty);
+    emit(g, "; ");
+    /* write vt back into mutex data (still locked) */
+    if (is_droppable(g, elem))
+        emit(g, "%s(*(%s *)hg_mutex_data(%s)); ", drop_fn(g, elem), c_type(g, elem), mt.name);
+    emit(g, "*(%s *)hg_mutex_data(%s) = %s; ", c_type(g, elem), mt.name, vt.name);
+    if (vt.guard) emit(g, "%s = 0; ", vt.guard);
+    emit(g, "hg_mutex_unlock(%s); %s = 0; hg_mutex_drop(%s); ", mt.name, lock_guard, mt.name);
+    emit(g, "%s; })", is_void ? "0" : r.name);
+    hg_vec_free(&fake.kids);
+}
+/* closure function definition */
+static void gen_closure_definition(Gen *g, HgNode *n) {
+    ClosurePlan cp; parse_closure_plan(n, &cp);
+    char params[8][256], ret[256]; int convs[8], np = 0;
+    parse_fn_ty_gen(n->ty, params, convs, &np, ret, sizeof ret);
+    /* save caller state */
+    HgVec save_scopes = g->scopes, save_cleanups = g->cleanups;
+    HgVec save_decls = g->decls, save_loops = g->loops;
+    const char *save_ret = g->ret_ty;
+    bool save_closure_ret = g->closure_ret;
+    GenVar save_vars[16]; int save_nvars = g->nvars;
+    memcpy(save_vars, g->vars, sizeof save_vars);
+    g->scopes = (HgVec){0}; g->cleanups = (HgVec){0};
+    g->decls = (HgVec){0}; g->loops = (HgVec){0};
+    g->ret_ty = hg_arena_strdup(g->arena, ret);
+    g->closure_ret = true;
+    /* generics from capture dicts */
+    g->nvars = 0;
+    for (int d = 0; d < cp.ndicts; d++) {
+        /* dict_T_Bound */
+        const char *s = cp.dicts[d] + 5;
+        const char *us = strchr(s, '_');
+        if (!us) continue;
+        char var[64]; snprintf(var, sizeof var, "%.*s", (int)(us - s), s);
+        int vi = -1;
+        for (int i = 0; i < g->nvars; i++)
+            if (strcmp(g->vars[i].name, var) == 0) vi = i;
+        if (vi < 0 && g->nvars < 16) {
+            vi = g->nvars++;
+            snprintf(g->vars[vi].name, 64, "%s", var);
+            g->vars[vi].nbounds = 0;
+        }
+        if (vi >= 0 && g->vars[vi].nbounds < 8)
+            snprintf(g->vars[vi].bounds[g->vars[vi].nbounds++], 64, "%s", us + 1);
+    }
+    char *save_buf = g->buf; size_t save_len = g->len, save_cap = g->cap;
+    g->buf = NULL; g->len = 0; g->cap = 0;
+    scope_push(g);
+    emit(g, "HgEnv_%d *__env = env; (void)__env;\n", cp.id);
+    for (int d = 0; d < cp.ndicts; d++) {
+        Binding *db = register_binding(g, cp.dicts[d], "usize", false, false, false);
+        db->cname = arena_printf(g, "__env->%s", cp.dicts[d]);
+    }
+    /* captures */
+    for (int c = 0; c < cp.ncaps; c++) {
+        CapPlan *cap = &cp.caps[c];
+        if (strcmp(cap->mode, "borrow") == 0) {
+            Binding *b = register_binding(g, cap->name, cap->ty, false, false, false);
+            b->cname = arena_printf(g, "(*__env->cap_%s)", cap->name);
+        } else if (strcmp(cap->mode, "clone") == 0) {
+            Binding *b = register_binding(g, cap->name, cap->ty, false, true, true);
+            emit(g, "%s = ", b->cname);
+            if (is_droppable(g, cap->ty))
+                emit(g, "%s(__env->cap_%s)", clone_fn(g, cap->ty), cap->name);
+            else
+                emit(g, "__env->cap_%s", cap->name);
+            emit(g, ";\n");
+            if (b->guard) emit(g, "%s = 1;\n", b->guard);
+        } else if (strcmp(cap->mode, "shared-cell") == 0 ||
+                   strcmp(cap->mode, "shared-mutex") == 0) {
+            Binding *b = register_cell_binding(g, cap->name, cap->ty);
+            emit(g, "%s = hg_cell_retain(__env->cap_%s);\n", b->cell_cname, cap->name);
+            if (b->guard) emit(g, "%s = 1;\n", b->guard);
+            if (strcmp(cap->mode, "shared-mutex") == 0) {
+                char *lg = register_cleanup(g, arena_printf(g,
+                    "hg_cell_unlock(%s);", b->cell_cname));
+                emit(g, "hg_cell_lock(%s); %s = 1;\n", b->cell_cname, lg);
+            }
+        } else if (strcmp(cap->mode, "sync-shared") == 0) {
+            Binding *b = register_binding(g, cap->name, cap->ty, false, true, true);
+            emit(g, "%s = hg_shared_clone(__env->cap_%s);\n", b->cname, cap->name);
+            if (b->guard) emit(g, "%s = 1;\n", b->guard);
+        } else if (strcmp(cap->mode, "clone-sync") == 0) {
+            Binding *b = register_binding(g, cap->name, cap->ty, false, true, true);
+            emit(g, "hg_shared_lock(__env->cap_%s); %s = ", cap->name, b->cname);
+            if (is_droppable(g, cap->ty))
+                emit(g, "%s(*(%s *)hg_shared_data(__env->cap_%s))",
+                     clone_fn(g, cap->ty), c_type(g, cap->ty), cap->name);
+            else
+                emit(g, "*(%s *)hg_shared_data(__env->cap_%s)",
+                     c_type(g, cap->ty), cap->name);
+            emit(g, "; hg_shared_unlock(__env->cap_%s);\n", cap->name);
+            if (b->guard) emit(g, "%s = 1;\n", b->guard);
+        }
+    }
+    /* parameters from boxes */
+    int pi = 0;
+    for (size_t i = 0; i < n->kids.len && pi < np; i++) {
+        HgNode *k = hg_node_kid(n, i);
+        if (k->kind != ND_PARAM || !k->name) continue;
+        const char *pty = params[pi];
+        Binding *b = register_binding(g, k->name, pty, false, true, true);
+        emit(g, "%s = ", b->cname);
+        if (is_var_ty(g, pty) || strcmp(pty, "Box") == 0) {
+            emit(g, "hg_box_retain(a%d)", pi);
+        } else if (is_droppable(g, pty)) {
+            emit(g, "%s(*(%s *)hg_box_data(a%d))", clone_fn(g, pty), c_type(g, pty), pi);
+        } else {
+            emit(g, "*(%s *)hg_box_data(a%d)", c_type(g, pty), pi);
+        }
+        emit(g, ";\n");
+        if (b->guard) emit(g, "%s = 1;\n", b->guard);
+        if (convs[pi] == 2) {
+            emit(g, "hg_box_release(a%d);\n", pi);
+        } else if (convs[pi] == 1) {
+            char *wb;
+            if (is_var_ty(g, pty) || strcmp(pty, "Box") == 0) {
+                wb = arena_printf(g, "/* generic mut writeback: box shared */");
+            } else if (is_droppable(g, pty)) {
+                wb = arena_printf(g,
+                    "%s(*(%s *)hg_box_data(a%d)); *(%s *)hg_box_data(a%d) = %s;",
+                    drop_fn(g, pty), c_type(g, pty), pi, c_type(g, pty), pi, b->cname);
+            } else {
+                wb = arena_printf(g, "*(%s *)hg_box_data(a%d) = %s;",
+                                  c_type(g, pty), pi, b->cname);
+            }
+            char *wguard = register_cleanup(g, wb);
+            emit(g, "%s = 1;\n", wguard);
+            if (b->guard) {
+                /* writeback moves the value out; disarm local drop after */
+                char *disarm = register_cleanup(g, arena_printf(g, "%s = 0;", b->guard));
+                emit(g, "%s = 1;\n", disarm);
+            }
+        }
+        pi++;
+    }
+    HgNode *body = NULL;
+    for (size_t i = 0; i < n->kids.len; i++)
+        if (hg_node_kid(n, i)->kind == ND_BLOCK) body = hg_node_kid(n, i);
+    if (!body && n->kids.len) body = hg_node_kid(n, n->kids.len - 1);
+    if (body && body->kind == ND_BLOCK) {
+        if (strcmp(ret, "()") == 0) gen_block(g, body, NULL, NULL);
+        else gen_block(g, body, "__ret", ret);
+    } else if (body) {
+        if (strcmp(ret, "()") == 0) {
+            gen_stmt_expr_discard(g, body);
+        } else {
+            gen_assign_expr(g, "__ret", ret, body, ret);
+        }
+    }
+    emit_cleanups_from(g, 0);
+    char *body_buf = g->buf;
+    g->buf = save_buf; g->len = save_len; g->cap = save_cap;
+    emit(g, "static void *hg_closure_%d(void *env", cp.id);
+    for (int a = 0; a < np; a++) emit(g, ", void *a%d", a);
+    emit(g, ") {\n");
+    for (size_t i = 0; i < g->decls.len; i++) emit(g, "%s", (char *)g->decls.items[i]);
+    if (strcmp(ret, "()") != 0)
+        emit(g, "%s __ret = {0};\n", c_type(g, ret));
+    emit(g, "HgPanicFrame __pf;\n");
+    emit(g, "if (setjmp(__pf.buf)) goto __panic_cleanup;\n");
+    emit(g, "hg_panic_push(&__pf);\n");
+    if (body_buf) emit(g, "%s", body_buf);
+    emit(g, "hg_panic_pop(&__pf);\n");
+    if (strcmp(ret, "()") == 0) emit(g, "return NULL;\n");
+    else if (is_var_ty(g, ret)) emit(g, "return __ret;\n");
+    else emit(g, "return hg_box_new_move(&%s, &__ret);\n", dict_type_name(g, ret));
+    emit(g, "__panic_cleanup:\n");
+    emit_cleanups_from(g, 0);
+    emit(g, "hg_panic_pop(&__pf);\nhg_panic_rethrow();\nreturn NULL;\n}\n\n");
+    free(body_buf);
+    for (size_t i = 0; i < g->scopes.len; i++) {
+        Scope *sc = g->scopes.items[i];
+        hg_vec_free(&sc->bindings);
+    }
+    hg_vec_free(&g->scopes); hg_vec_free(&g->cleanups);
+    hg_vec_free(&g->decls); hg_vec_free(&g->loops);
+    g->scopes = save_scopes; g->cleanups = save_cleanups;
+    g->decls = save_decls; g->loops = save_loops;
+    g->ret_ty = save_ret; g->closure_ret = save_closure_ret;
+    memcpy(g->vars, save_vars, sizeof save_vars);
+    g->nvars = save_nvars;
+}
+
 /* ---- function generation ---- */
 static void gen_fn_signature(Gen *g, HgNode *fn, const char *self_ty, HgNode *impl, bool proto) {
     const char *ret = fn_ret_ty(g, fn);
@@ -4414,6 +5045,40 @@ static void gen_fn_definition(Gen *g, HgNode *fn, const char *self_ty, HgNode *i
                                       (k->flags & HG_FLAG_MUT) != 0,
                                       (k->flags & HG_FLAG_TAKE) != 0, false);
         if (b->guard) emit(g, "%s = 1;\n", b->guard);
+        if (k->flags & HG_FLAG_CELL_CAPTURE) {
+            /* move/clone the parameter into a shared cell; mut params
+               write back to the caller place on exit */
+            Binding *cb = register_cell_binding(g, k->name, pty);
+            Temp t = new_temp(g, pty, true);
+            emit(g, "%s = ", t.name);
+            if (k->flags & HG_FLAG_TAKE) emit(g, "%s", b->cname);
+            else if (is_droppable(g, pty))
+                emit(g, "%s(%s%s)", clone_fn(g, pty),
+                     (k->flags & HG_FLAG_MUT) ? "*" : "", b->cname);
+            else emit(g, "%s%s", (k->flags & HG_FLAG_MUT) ? "*" : "", b->cname);
+            emit(g, ";\n");
+            temp_activate(g, t);
+            if ((k->flags & HG_FLAG_TAKE) && b->guard)
+                emit(g, "%s = 0;\n", b->guard);
+            char *df = drop_elem_fn(g, pty);
+            char *tf = trace_elem_fn(g, pty);
+            emit(g, "%s = hg_cell_new_typed(&%s, sizeof %s, %s, %s, %s);\n",
+                 cb->cell_cname, t.name, t.name, df ? df : "NULL",
+                 tf ? tf : "NULL",
+                 (k->flags & HG_FLAG_CELL_MUTEX) ? "true" : "false");
+            if (t.guard) emit(g, "%s = 0;\n", t.guard);
+            if (cb->guard) emit(g, "%s = 1;\n", cb->guard);
+            if (k->flags & HG_FLAG_MUT) {
+                char *wb = is_droppable(g, pty)
+                    ? arena_printf(g, "%s(*%s); *%s = %s(*(%s *)hg_cell_data(%s));",
+                                   drop_fn(g, pty), b->cname, b->cname,
+                                   clone_fn(g, pty), c_type(g, pty), cb->cell_cname)
+                    : arena_printf(g, "*%s = *(%s *)hg_cell_data(%s);",
+                                   b->cname, c_type(g, pty), cb->cell_cname);
+                char *wguard = register_cleanup(g, wb);
+                emit(g, "%s = 1;\n", wguard);
+            }
+        }
     }
     HgNode *body = NULL;
     for (size_t i = 0; i < fn->kids.len; i++)
@@ -4633,6 +5298,9 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
     }
     /* eq/cmp/hash/display/debug helpers */
     gen_trait_helpers(&g, &all_types);
+    HgVec closures = {0};
+    collect_closures(&g, mod, &closures);
+    gen_closure_env_types(&g, &closures);
     /* dict extern declarations (fn bodies reference them) */
     {
         HgVec user_traits = {0};
@@ -4670,6 +5338,10 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
         HgMirFn *mf = mir->fns.items[i];
         gen_fn_definition(&g, mf->fn, mf->self_ty, mf->impl);
     }
+    gen_closure_env_defs(&g, &closures);
+    for (size_t i = 0; i < closures.len; i++)
+        gen_closure_definition(&g, closures.items[i]);
+    hg_vec_free(&closures);
 
     HgNode *main_fn = hg_decl_lookup("main");
     if (!main_fn) {
