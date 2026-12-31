@@ -4009,7 +4009,7 @@ int hg_build_native(const char *heng_file, const char *c_src, const char *out, b
     const char *extra = getenv("HENG_CFLAGS");
     if (!extra) extra = "";
     char cmd[8192];
-    snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -I%s %s %s %s -lm -o %s",
+    snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -I%s %s %s %s -lm -pthread -o %s",
              cc, rt_h_dir, extra, tmpl, rt_c, exe);
     int rc = system(cmd);
     unlink(tmpl);

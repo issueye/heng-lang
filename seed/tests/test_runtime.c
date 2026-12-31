@@ -5,6 +5,13 @@
 
 static void clone_string_elem(void *p) { *(HgString *)p = hg_string_clone(*(HgString *)p); }
 static void drop_string_elem(void *p) { hg_string_drop(*(HgString *)p); }
+static int g_node_drops;
+typedef struct { int64_t v; void *next; } RtNode;
+static void drop_node(void *p) { g_node_drops++; hg_shared_drop(((RtNode *)p)->next); }
+static void trace_node(void *p, HgTraceVisit visit, void *ctx) {
+    if (((RtNode *)p)->next) visit(((RtNode *)p)->next, ctx);
+}
+static void drop_i64(void *p) { (void)p; }
 
 int main(void) {
     /* String COW: alias shares, mutation unique-ifies, alias unchanged */
@@ -107,6 +114,61 @@ int main(void) {
         hg_dyn_drop(d);
         hg_dyn_drop(d2);
 
+    }
+
+    /* Shared cycle + Weak + SyncShared upgrade (S6) */
+    {
+        g_node_drops = 0;
+        RtNode na = { 1, NULL }, nb = { 2, NULL };
+        void *a = hg_shared_new_traced(&na, sizeof na, drop_node, trace_node, false);
+        void *b = hg_shared_new_traced(&nb, sizeof nb, drop_node, trace_node, false);
+        ((RtNode *)hg_shared_data(a))->next = hg_shared_clone(b);
+        ((RtNode *)hg_shared_data(b))->next = hg_shared_clone(a);
+        void *weak_a = hg_weak_new(a);
+        void *up = hg_weak_upgrade(weak_a);
+        assert(up == a);
+        hg_shared_drop(up);
+        assert(!hg_shared_is_sync(a));
+        void *sync_a = hg_shared_upgrade_sync(hg_shared_clone(a));
+        assert(sync_a == a && hg_shared_is_sync(a));
+        hg_shared_lock(a); hg_shared_unlock(a);
+        hg_shared_drop(sync_a);
+        hg_shared_drop(a);
+        hg_shared_drop(b);
+        assert(g_node_drops == 0); /* cycle keeps both alive */
+        hg_shared_collect_cycles();
+        assert(g_node_drops == 2);
+        assert(hg_weak_upgrade(weak_a) == NULL);
+        hg_weak_drop(weak_a);
+    }
+    /* Mutex / cell / closure retain-release (S6) */
+    {
+        int64_t v = 41;
+        void *m = hg_mutex_new_typed(&v, sizeof v, drop_i64, NULL);
+        hg_mutex_lock(m);
+        *(int64_t *)hg_mutex_data(m) += 1;
+        hg_mutex_unlock(m);
+        assert(*(int64_t *)hg_mutex_data(m) == 42);
+        hg_mutex_drop(m);
+        void *cell = hg_cell_new_typed(&v, sizeof v, drop_i64, NULL, true);
+        void *cell2 = hg_cell_retain(cell);
+        hg_cell_lock(cell2);
+        *(int64_t *)hg_cell_data(cell2) = 7;
+        hg_cell_unlock(cell2);
+        assert(*(int64_t *)hg_cell_data(cell) == 7);
+        hg_cell_release(cell);
+        hg_cell_release(cell2);
+        HgClosure c = hg_closure_new(NULL, sizeof(int64_t), drop_i64, NULL);
+        *(int64_t *)c.env = 9;
+        HgClosure c2 = hg_closure_clone(c);
+        hg_closure_drop(c);
+        assert(*(int64_t *)c2.env == 9);
+        hg_closure_drop(c2);
+        void *rb = hg_recbox_new(&v, sizeof v);
+        void *rb2 = hg_recbox_clone(rb, sizeof v, NULL);
+        assert(*(int64_t *)rb2 == 41);
+        hg_recbox_drop(rb, drop_i64);
+        hg_recbox_drop(rb2, drop_i64);
     }
 
     printf("test_runtime ok\n");

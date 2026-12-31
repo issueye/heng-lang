@@ -28,7 +28,7 @@ build/obj/%.o: seed/src/%.c
 
 build/tests/%: seed/tests/%.c $(LIB_OBJ) seed/runtime/heng_rt.c
 	@mkdir -p build/tests
-	$(CC) $(ALLFLAGS) $(CPPFLAGS) $< $(LIB_OBJ) seed/runtime/heng_rt.c -lm -o $@
+	$(CC) $(ALLFLAGS) $(CPPFLAGS) $< $(LIB_OBJ) seed/runtime/heng_rt.c -lm -pthread -o $@
 
 test: build/heng $(TEST_BIN)
 	@for t in $(TEST_BIN); do echo "== $$t"; ./$$t || exit 1; done

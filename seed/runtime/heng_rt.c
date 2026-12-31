@@ -527,6 +527,10 @@ HgString hg_box_display(void *box) {
     if (d->display) return d->display(((HgBox *)box)->data);
     return hg_string_from_cstr(d->type_name ? d->type_name : "<value>");
 }
+void hg_box_trace(void *box, HgTraceVisit visit, void *ctx) {
+    HgBox *b = box;
+    if (b && b->dict->trace) b->dict->trace(b->data, visit, ctx);
+}
 void hg_elem_clone_box(void *elem) { *(void **)elem = hg_box_retain(*(void **)elem); }
 void hg_elem_drop_box(void *elem) { hg_box_release(*(void **)elem); }
 
@@ -570,30 +574,457 @@ void hg_list_sort_boxed(HgList *l) {
     *l = list_wrap(l->buf);
 }
 
-/* ---------------- Shared ---------------- */
-typedef struct { size_t rc; size_t elem_size; HgDropFn drop_elem; char data[]; } HgSharedBox;
-void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem) {
-    HgSharedBox *b = xmalloc(sizeof *b + elem_size);
-    b->rc = 1; b->elem_size = elem_size; b->drop_elem = drop_elem;
-    memcpy(b->data, elem, elem_size);
+/* ---------------- Shared / SyncShared / Weak + cycle collection (S6) ----------------
+   Trial deletion (Bacon-Rajan style): every live box is in a registry.
+   A collection pass counts internal strong edges via trace callbacks;
+   boxes whose strong count is fully explained by internal edges and that
+   are unreachable from externally-rooted boxes form garbage cycles.
+   Garbage data is dropped exactly once (marked first, so nested drops of
+   garbage handles are no-ops); a box with live Weak handles stays as a
+   zombie so upgrade() returns NULL instead of dangling. */
+#include <pthread.h>
+#include <stdatomic.h>
+
+typedef struct HgSharedBox {
+    _Atomic size_t strong;
+    _Atomic size_t weak;
+    _Atomic int sync;              /* atomic counts + data mutex in use */
+    size_t elem_size;
+    HgDropFn drop_elem;
+    HgTraceFn trace_elem;
+    pthread_mutex_t mutex;         /* data lock for SyncShared access */
+    struct HgSharedBox *reg_next, *reg_prev;
+    size_t internal;               /* collector scratch: internal in-edges */
+    int mark;                      /* collector scratch: 0 ?, 1 live, 2 garbage */
+    bool data_dropped;
+    char data[];
+} HgSharedBox;
+
+static pthread_mutex_t g_shared_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static HgSharedBox *g_shared_reg;
+static bool g_cycle_collection = true;
+static bool g_collecting;
+static size_t g_drops_since_collect;
+
+static void shared_reg_add(HgSharedBox *b) {
+    pthread_mutex_lock(&g_shared_reg_mu);
+    b->reg_prev = NULL;
+    b->reg_next = g_shared_reg;
+    if (g_shared_reg) g_shared_reg->reg_prev = b;
+    g_shared_reg = b;
+    pthread_mutex_unlock(&g_shared_reg_mu);
+}
+static void shared_reg_remove(HgSharedBox *b) {
+    pthread_mutex_lock(&g_shared_reg_mu);
+    if (b->reg_prev) b->reg_prev->reg_next = b->reg_next;
+    else if (g_shared_reg == b) g_shared_reg = b->reg_next;
+    if (b->reg_next) b->reg_next->reg_prev = b->reg_prev;
+    b->reg_next = b->reg_prev = NULL;
+    pthread_mutex_unlock(&g_shared_reg_mu);
+}
+
+void *hg_shared_new_traced(const void *elem, size_t elem_size,
+                           HgDropFn drop_elem, HgTraceFn trace_elem, bool sync) {
+    HgSharedBox *b = xmalloc(sizeof *b + (elem_size ? elem_size : 1));
+    atomic_init(&b->strong, 1);
+    atomic_init(&b->weak, 0);
+    atomic_init(&b->sync, sync ? 1 : 0);
+    b->elem_size = elem_size;
+    b->drop_elem = drop_elem;
+    b->trace_elem = trace_elem;
+    pthread_mutex_init(&b->mutex, NULL);
+    b->reg_next = b->reg_prev = NULL;
+    b->internal = 0;
+    b->mark = 0;
+    b->data_dropped = false;
+    if (elem_size) memcpy(b->data, elem, elem_size);
+    shared_reg_add(b);
     return b;
+}
+void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem) {
+    return hg_shared_new_traced(elem, elem_size, drop_elem, NULL, false);
 }
 void *hg_shared_new(const void *elem, size_t elem_size) {
     return hg_shared_new_typed(elem, elem_size, NULL);
 }
+bool hg_shared_is_sync(void *p) {
+    return p && atomic_load_explicit(&((HgSharedBox *)p)->sync, memory_order_relaxed);
+}
+static size_t shared_strong_inc(HgSharedBox *b) {
+    if (atomic_load_explicit(&b->sync, memory_order_relaxed))
+        return atomic_fetch_add_explicit(&b->strong, 1, memory_order_seq_cst);
+    size_t v = atomic_load_explicit(&b->strong, memory_order_relaxed);
+    atomic_store_explicit(&b->strong, v + 1, memory_order_relaxed);
+    return v;
+}
+static size_t shared_strong_dec(HgSharedBox *b) {
+    if (atomic_load_explicit(&b->sync, memory_order_relaxed))
+        return atomic_fetch_sub_explicit(&b->strong, 1, memory_order_seq_cst);
+    size_t v = atomic_load_explicit(&b->strong, memory_order_relaxed);
+    atomic_store_explicit(&b->strong, v - 1, memory_order_relaxed);
+    return v;
+}
 void *hg_shared_clone(void *p) {
-    if (p) ((HgSharedBox *)p)->rc++;
+    if (p) shared_strong_inc((HgSharedBox *)p);
     return p;
 }
+void *hg_shared_data(void *p) { return p ? ((HgSharedBox *)p)->data : NULL; }
+void *hg_shared_upgrade_sync(void *p) {
+    if (p) atomic_store_explicit(&((HgSharedBox *)p)->sync, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_shared_lock(void *p) { if (p) pthread_mutex_lock(&((HgSharedBox *)p)->mutex); }
+void hg_shared_unlock(void *p) { if (p) pthread_mutex_unlock(&((HgSharedBox *)p)->mutex); }
+
+/* Deferred destruction queue: dropping a deep Shared chain (or a garbage
+   cycle) enqueues nested boxes instead of recursing on the C stack. */
+typedef struct HgDropJob { HgSharedBox *box; struct HgDropJob *next; } HgDropJob;
+static HgDropJob *g_drop_queue_head, *g_drop_queue_tail;
+static bool g_drop_processing;
+
+static void shared_free_box(HgSharedBox *b) {
+    shared_reg_remove(b);
+    pthread_mutex_destroy(&b->mutex);
+    free(b);
+}
+static void shared_destroy_data(HgSharedBox *b) {
+    if (b->data_dropped) return;
+    b->data_dropped = true;
+    if (b->drop_elem) b->drop_elem(b->data);
+}
+static void shared_enqueue_destroy(HgSharedBox *b) {
+    HgDropJob *j = xmalloc(sizeof *j);
+    j->box = b;
+    j->next = NULL;
+    if (g_drop_queue_tail) g_drop_queue_tail->next = j;
+    else g_drop_queue_head = j;
+    g_drop_queue_tail = j;
+}
+static void shared_process_drop_queue(void) {
+    if (g_drop_processing) return;
+    g_drop_processing = true;
+    while (g_drop_queue_head) {
+        HgDropJob *j = g_drop_queue_head;
+        g_drop_queue_head = j->next;
+        if (!g_drop_queue_head) g_drop_queue_tail = NULL;
+        HgSharedBox *b = j->box;
+        free(j);
+        shared_destroy_data(b);
+        if (atomic_load_explicit(&b->weak, memory_order_relaxed) == 0)
+            shared_free_box(b);
+    }
+    g_drop_processing = false;
+}
+
+void hg_shared_collect_cycles(void);
 void hg_shared_drop(void *p) {
     if (!p) return;
     HgSharedBox *b = p;
-    if (--b->rc == 0) {
+    if (b->mark == 2) return; /* garbage: collector owns destruction */
+    size_t before = shared_strong_dec(b);
+    if (before == 1) {
+        shared_enqueue_destroy(b);
+        shared_process_drop_queue();
+        return;
+    }
+    /* A strong count that stays positive after a drop may be a cycle.
+       Collect on a threshold so acyclic programs do not pay per drop;
+       hg_shared_collect_cycles() forces a pass. */
+    if (g_cycle_collection && !g_collecting && b->trace_elem &&
+        ++g_drops_since_collect >= 64) {
+        g_drops_since_collect = 0;
+        hg_shared_collect_cycles();
+    }
+}
+void hg_shared_set_cycle_collection(bool enabled) { g_cycle_collection = enabled; }
+
+void *hg_weak_new(void *shared) {
+    if (!shared) return NULL;
+    HgSharedBox *b = shared;
+    if (atomic_load_explicit(&b->sync, memory_order_relaxed))
+        atomic_fetch_add_explicit(&b->weak, 1, memory_order_seq_cst);
+    else
+        atomic_store_explicit(&b->weak,
+            atomic_load_explicit(&b->weak, memory_order_relaxed) + 1,
+            memory_order_relaxed);
+    return b;
+}
+void *hg_weak_clone(void *p) { return hg_weak_new(p); }
+void hg_weak_drop(void *p) {
+    if (!p) return;
+    HgSharedBox *b = p;
+    size_t before;
+    if (atomic_load_explicit(&b->sync, memory_order_relaxed))
+        before = atomic_fetch_sub_explicit(&b->weak, 1, memory_order_seq_cst);
+    else {
+        before = atomic_load_explicit(&b->weak, memory_order_relaxed);
+        atomic_store_explicit(&b->weak, before - 1, memory_order_relaxed);
+    }
+    if (before == 1 && b->data_dropped &&
+        atomic_load_explicit(&b->strong, memory_order_relaxed) == 0)
+        shared_free_box(b);
+}
+void *hg_weak_upgrade(void *p) {
+    if (!p) return NULL;
+    HgSharedBox *b = p;
+    if (b->data_dropped || b->mark == 2) return NULL;
+    size_t cur = atomic_load_explicit(&b->strong, memory_order_seq_cst);
+    while (cur > 0) {
+        if (atomic_compare_exchange_weak_explicit(&b->strong, &cur, cur + 1,
+                memory_order_seq_cst, memory_order_seq_cst))
+            return b;
+    }
+    return NULL;
+}
+
+typedef struct { HgSharedBox **items; size_t len, cap; } BoxVec;
+static void boxvec_push(BoxVec *v, HgSharedBox *b) {
+    if (v->len == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 64;
+        v->items = xrealloc(v->items, v->cap * sizeof *v->items);
+    }
+    v->items[v->len++] = b;
+}
+static void collect_count_visit(void *shared, void *ctx) {
+    (void)ctx;
+    if (shared) ((HgSharedBox *)shared)->internal++;
+}
+typedef struct { BoxVec *stack; } MarkCtx;
+static void collect_mark_visit(void *shared, void *ctx) {
+    HgSharedBox *b = shared;
+    if (!b || b->mark == 1 || b->data_dropped) return;
+    b->mark = 1;
+    boxvec_push(((MarkCtx *)ctx)->stack, b);
+}
+
+void hg_shared_collect_cycles(void) {
+    if (g_collecting) return;
+    /* Snapshot the registry; trace callbacks are pure enumerations. */
+    BoxVec boxes = { NULL, 0, 0 };
+    pthread_mutex_lock(&g_shared_reg_mu);
+    for (HgSharedBox *b = g_shared_reg; b; b = b->reg_next)
+        if (!b->data_dropped) boxvec_push(&boxes, b);
+    pthread_mutex_unlock(&g_shared_reg_mu);
+    if (boxes.len == 0) { free(boxes.items); return; }
+
+    g_collecting = true;
+    for (size_t i = 0; i < boxes.len; i++) {
+        boxes.items[i]->internal = 0;
+        boxes.items[i]->mark = 0;
+    }
+    for (size_t i = 0; i < boxes.len; i++) {
+        HgSharedBox *b = boxes.items[i];
+        if (b->trace_elem) b->trace_elem(b->data, collect_count_visit, NULL);
+    }
+    /* Roots: strong handles not explained by internal edges. */
+    BoxVec stack = { NULL, 0, 0 };
+    MarkCtx mc = { &stack };
+    for (size_t i = 0; i < boxes.len; i++) {
+        HgSharedBox *b = boxes.items[i];
+        size_t strong = atomic_load_explicit(&b->strong, memory_order_relaxed);
+        if (strong > b->internal && b->mark == 0) {
+            b->mark = 1;
+            boxvec_push(&stack, b);
+        }
+    }
+    while (stack.len) {
+        HgSharedBox *b = stack.items[--stack.len];
+        if (b->trace_elem) b->trace_elem(b->data, collect_mark_visit, &mc);
+    }
+    free(stack.items);
+    /* Unmarked boxes are garbage cycles. Mark before destroying so the
+       nested strong drops inside drop_elem are no-ops. */
+    BoxVec garbage = { NULL, 0, 0 };
+    for (size_t i = 0; i < boxes.len; i++) {
+        HgSharedBox *b = boxes.items[i];
+        if (b->mark == 0) {
+            b->mark = 2;
+            boxvec_push(&garbage, b);
+        }
+    }
+    for (size_t i = 0; i < boxes.len; i++)
+        if (boxes.items[i]->mark == 1) boxes.items[i]->mark = 0;
+    g_collecting = false;
+    for (size_t i = 0; i < garbage.len; i++)
+        shared_enqueue_destroy(garbage.items[i]);
+    free(garbage.items);
+    free(boxes.items);
+    shared_process_drop_queue();
+    /* Zombies whose weak handles are gone were freed in the queue pass;
+       clear garbage marks on survivors so later drops behave normally. */
+    pthread_mutex_lock(&g_shared_reg_mu);
+    for (HgSharedBox *b = g_shared_reg; b; b = b->reg_next)
+        if (b->mark == 2 && b->data_dropped) b->mark = 0;
+    pthread_mutex_unlock(&g_shared_reg_mu);
+}
+
+/* ---------------- Mutex[T] ---------------- */
+typedef struct {
+    _Atomic size_t rc;
+    size_t elem_size;
+    HgDropFn drop_elem;
+    HgTraceFn trace_elem;
+    pthread_mutex_t mutex;
+    char data[];
+} HgMutexBox;
+void *hg_mutex_new_typed(const void *elem, size_t elem_size,
+                         HgDropFn drop_elem, HgTraceFn trace_elem) {
+    HgMutexBox *b = xmalloc(sizeof *b + (elem_size ? elem_size : 1));
+    atomic_init(&b->rc, 1);
+    b->elem_size = elem_size;
+    b->drop_elem = drop_elem;
+    b->trace_elem = trace_elem;
+    pthread_mutex_init(&b->mutex, NULL);
+    if (elem_size) memcpy(b->data, elem, elem_size);
+    return b;
+}
+void *hg_mutex_clone(void *p) {
+    if (p) atomic_fetch_add_explicit(&((HgMutexBox *)p)->rc, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_mutex_drop(void *p) {
+    if (!p) return;
+    HgMutexBox *b = p;
+    if (atomic_fetch_sub_explicit(&b->rc, 1, memory_order_seq_cst) == 1) {
         if (b->drop_elem) b->drop_elem(b->data);
+        pthread_mutex_destroy(&b->mutex);
         free(b);
     }
 }
-void *hg_shared_data(void *p) { return p ? ((HgSharedBox *)p)->data : NULL; }
+void *hg_mutex_data(void *p) { return p ? ((HgMutexBox *)p)->data : NULL; }
+void hg_mutex_lock(void *p) { if (p) pthread_mutex_lock(&((HgMutexBox *)p)->mutex); }
+void hg_mutex_unlock(void *p) { if (p) pthread_mutex_unlock(&((HgMutexBox *)p)->mutex); }
+void hg_mutex_trace(void *p, HgTraceVisit visit, void *ctx) {
+    HgMutexBox *b = p;
+    if (b && b->trace_elem) b->trace_elem(b->data, visit, ctx);
+}
+
+/* ---------------- closures ---------------- */
+typedef struct {
+    _Atomic size_t rc;
+    void *fn;
+    size_t env_size;
+    HgDropFn drop_env;
+    HgTraceFn trace_env;
+    char env[];
+} HgClosureObj;
+HgClosure hg_closure_new(void *fn, size_t env_size,
+                         HgDropFn drop_env, HgTraceFn trace_env) {
+    HgClosureObj *o = xmalloc(sizeof *o + (env_size ? env_size : 1));
+    atomic_init(&o->rc, 1);
+    o->fn = fn;
+    o->env_size = env_size;
+    o->drop_env = drop_env;
+    o->trace_env = trace_env;
+    memset(o->env, 0, env_size ? env_size : 1);
+    HgClosure c = { fn, o->env, o };
+    return c;
+}
+HgClosure hg_closure_clone(HgClosure c) {
+    if (c.obj)
+        atomic_fetch_add_explicit(&((HgClosureObj *)c.obj)->rc, 1, memory_order_seq_cst);
+    return c;
+}
+void hg_closure_drop(HgClosure c) {
+    if (!c.obj) return;
+    HgClosureObj *o = c.obj;
+    if (atomic_fetch_sub_explicit(&o->rc, 1, memory_order_seq_cst) == 1) {
+        if (o->drop_env) o->drop_env(o->env);
+        free(o);
+    }
+}
+void hg_closure_trace(HgClosure c, HgTraceVisit visit, void *ctx) {
+    HgClosureObj *o = c.obj;
+    if (o && o->trace_env) o->trace_env(o->env, visit, ctx);
+}
+
+/* ---------------- shared capture cells ---------------- */
+typedef struct {
+    _Atomic size_t rc;
+    size_t elem_size;
+    HgDropFn drop_elem;
+    HgTraceFn trace_elem;
+    bool with_mutex;
+    pthread_mutex_t mutex;
+    char data[];
+} HgCell;
+void *hg_cell_new_typed(const void *elem, size_t elem_size,
+                        HgDropFn drop_elem, HgTraceFn trace_elem, bool with_mutex) {
+    HgCell *c = xmalloc(sizeof *c + (elem_size ? elem_size : 1));
+    atomic_init(&c->rc, 1);
+    c->elem_size = elem_size;
+    c->drop_elem = drop_elem;
+    c->trace_elem = trace_elem;
+    c->with_mutex = with_mutex;
+    pthread_mutex_init(&c->mutex, NULL);
+    if (elem_size) memcpy(c->data, elem, elem_size);
+    return c;
+}
+void *hg_cell_retain(void *p) {
+    if (p) atomic_fetch_add_explicit(&((HgCell *)p)->rc, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_cell_release(void *p) {
+    if (!p) return;
+    HgCell *c = p;
+    if (atomic_fetch_sub_explicit(&c->rc, 1, memory_order_seq_cst) == 1) {
+        if (c->drop_elem) c->drop_elem(c->data);
+        pthread_mutex_destroy(&c->mutex);
+        free(c);
+    }
+}
+void *hg_cell_data(void *p) { return p ? ((HgCell *)p)->data : NULL; }
+void hg_cell_lock(void *p) {
+    HgCell *c = p;
+    if (c && c->with_mutex) pthread_mutex_lock(&c->mutex);
+}
+void hg_cell_unlock(void *p) {
+    HgCell *c = p;
+    if (c && c->with_mutex) pthread_mutex_unlock(&c->mutex);
+}
+void hg_cell_trace(void *p, HgTraceVisit visit, void *ctx) {
+    HgCell *c = p;
+    if (c && c->trace_elem) c->trace_elem(c->data, visit, ctx);
+}
+
+/* ---------------- recursive-type heap box ---------------- */
+void *hg_recbox_new(const void *elem, size_t elem_size) {
+    void *p = xmalloc(elem_size ? elem_size : 1);
+    if (elem_size) memcpy(p, elem, elem_size);
+    return p;
+}
+void *hg_recbox_clone(void *p, size_t elem_size, HgCloneFn clone_elem) {
+    if (!p) return NULL;
+    void *q = hg_recbox_new(p, elem_size);
+    if (clone_elem) clone_elem(q);
+    return q;
+}
+typedef struct HgRecDropJob { void *p; HgDropFn drop_elem; struct HgRecDropJob *next; } HgRecDropJob;
+static HgRecDropJob *g_rec_queue_head, *g_rec_queue_tail;
+static bool g_rec_processing;
+void hg_recbox_drop(void *p, HgDropFn drop_elem) {
+    if (!p) return;
+    HgRecDropJob *j = xmalloc(sizeof *j);
+    j->p = p;
+    j->drop_elem = drop_elem;
+    j->next = NULL;
+    if (g_rec_queue_tail) g_rec_queue_tail->next = j;
+    else g_rec_queue_head = j;
+    g_rec_queue_tail = j;
+    if (g_rec_processing) return;
+    g_rec_processing = true;
+    while (g_rec_queue_head) {
+        HgRecDropJob *cur = g_rec_queue_head;
+        g_rec_queue_head = cur->next;
+        if (!g_rec_queue_head) g_rec_queue_tail = NULL;
+        void *ptr = cur->p;
+        HgDropFn d = cur->drop_elem;
+        free(cur);
+        if (d) d(ptr);
+        free(ptr);
+    }
+    g_rec_processing = false;
+}
 
 /* ---------------- checked arithmetic ---------------- */
 #define HG_CHECKED_IMPL(T, NAME, SIGNED, BITS) \
@@ -646,6 +1077,12 @@ void hg_elem_clone_list(void *elem) { *(HgList *)elem = hg_list_clone(*(HgList *
 void hg_elem_drop_list(void *elem) { hg_list_drop(*(HgList *)elem); }
 void hg_elem_clone_shared(void *elem) { *(void **)elem = hg_shared_clone(*(void **)elem); }
 void hg_elem_drop_shared(void *elem) { hg_shared_drop(*(void **)elem); }
+void hg_elem_clone_weak(void *elem) { *(void **)elem = hg_weak_clone(*(void **)elem); }
+void hg_elem_drop_weak(void *elem) { hg_weak_drop(*(void **)elem); }
+void hg_elem_clone_closure(void *elem) { *(HgClosure *)elem = hg_closure_clone(*(HgClosure *)elem); }
+void hg_elem_drop_closure(void *elem) { hg_closure_drop(*(HgClosure *)elem); }
+void hg_elem_clone_mutex(void *elem) { *(void **)elem = hg_mutex_clone(*(void **)elem); }
+void hg_elem_drop_mutex(void *elem) { hg_mutex_drop(*(void **)elem); }
 
 /* ---------------- io primitives ---------------- */
 void hg_print(HgString s) { if (s.len) fwrite(s.data, 1, s.len, stdout); }

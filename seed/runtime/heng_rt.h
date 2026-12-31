@@ -25,6 +25,11 @@ typedef struct { char *data; size_t len; HgStrBuf *buf; } HgString; /* UTF-8, NU
 
 typedef void (*HgCloneFn)(void *elem);  /* retain/clone nested owned fields in place */
 typedef void (*HgDropFn)(void *elem);   /* drop nested owned fields in place */
+/* Cycle-collector tracing (S6): a trace callback enumerates the strong
+   Shared/SyncShared edges reachable from a value. Weak edges are not
+   reported. The visit callback receives the Shared box pointer. */
+typedef void (*HgTraceVisit)(void *shared, void *ctx);
+typedef void (*HgTraceFn)(void *elem, HgTraceVisit visit, void *ctx);
 typedef struct HgListBuf {
     size_t rc;
     size_t len;
@@ -126,7 +131,7 @@ void hg_list_sort_string(HgList *l);
    clone = retain, drop = release, mut access COW-unique-ifies.
    A trait dictionary adds a method thunk table (trait declaration order).
    dyn Trait is the fat pointer { Box, trait dictionary }. */
-#define HG_DICT_ABI_VERSION 1
+#define HG_DICT_ABI_VERSION 2 /* S6: appended trace slot for cycle collection */
 typedef struct HgDict {
     size_t size;                                   /* concrete value bytes */
     void (*clone)(void *v);                        /* in-place clone */
@@ -139,6 +144,7 @@ typedef struct HgDict {
     size_t method_count;
     const char *type_name;
     const char *trait_name;                        /* NULL: type dict */
+    HgTraceFn trace;                               /* strong Shared edges; NULL: none */
 } HgDict;
 typedef struct { void *data; const HgDict *dict; } HgDyn; /* data is a Box */
 
@@ -153,6 +159,7 @@ bool hg_box_eq(void *a, void *b);        /* via type dict eq (fallback memcmp) *
 int hg_box_cmp(void *a, void *b);        /* via type dict cmp, -1/0/1 */
 uint64_t hg_box_hash(void *box);
 HgString hg_box_display(void *box);      /* owned string */
+void hg_box_trace(void *box, HgTraceVisit visit, void *ctx);
 void hg_elem_clone_box(void *elem);      /* List[Box] callbacks */
 void hg_elem_drop_box(void *elem);
 void hg_elem_clone_dyn(void *elem);      /* List[dyn Trait] callbacks */
@@ -167,12 +174,80 @@ void hg_dyn_drop(HgDyn d);
 void hg_list_sort_dict(HgList *l, const HgDict *dict);
 void hg_list_sort_boxed(HgList *l);      /* elements are Boxes */
 
-/* ---- Shared (reference-counted box; Weak/cycle collection land later) ---- */
+/* ---- Shared / SyncShared / Weak (S6) ----
+   One box backs all three: Shared is a non-atomic strong handle,
+   SyncShared is the same box with atomic counts plus a data mutex
+   (upgrade is in place, so aliases keep identity), Weak is a weak
+   handle to the same box. The data is dropped when the strong count
+   reaches zero; the box memory is freed when both counts reach zero.
+   Strong cycles are reclaimed by the trial-deletion collector below. */
 void *hg_shared_new(const void *elem, size_t elem_size);
 void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem);
-void *hg_shared_clone(void *p);
-void hg_shared_drop(void *p);
+void *hg_shared_new_traced(const void *elem, size_t elem_size,
+                           HgDropFn drop_elem, HgTraceFn trace_elem, bool sync);
+void *hg_shared_clone(void *p);          /* strong retain */
+void hg_shared_drop(void *p);            /* strong release */
 void *hg_shared_data(void *p);
+bool hg_shared_is_sync(void *p);
+void *hg_shared_upgrade_sync(void *p);   /* takes ownership; same box, now sync */
+void hg_shared_lock(void *p);            /* data mutex (SyncShared access) */
+void hg_shared_unlock(void *p);
+void *hg_weak_new(void *shared);         /* downgrade: weak retain */
+void *hg_weak_clone(void *p);
+void hg_weak_drop(void *p);
+void *hg_weak_upgrade(void *p);          /* strong retain or NULL if dead */
+void hg_shared_collect_cycles(void);     /* trial-deletion pass (also automatic) */
+void hg_shared_set_cycle_collection(bool enabled); /* SPEC §6.7: default on */
+
+/* ---- Mutex[T] (S6): unique-owner box with a pthread mutex ---- */
+void *hg_mutex_new_typed(const void *elem, size_t elem_size,
+                         HgDropFn drop_elem, HgTraceFn trace_elem);
+void *hg_mutex_clone(void *p);           /* internal retain (container COW) */
+void hg_mutex_drop(void *p);
+void *hg_mutex_data(void *p);
+void hg_mutex_lock(void *p);
+void hg_mutex_unlock(void *p);
+void hg_mutex_trace(void *p, HgTraceVisit visit, void *ctx);
+
+/* ---- closures (S6): uniform erased ABI ----
+   Every closure function has the C signature
+     void *fn(void *env, void *arg0, ...)
+   where arguments and the result are Boxes (NULL for ()). Borrow/mut/take
+   conventions are handled by caller/callee conversion, so a closure value
+   can cross generic, dyn and task boundaries without an adaptor.
+   Clone retains the closure object (shared environment); clone captures
+   are re-cloned into locals on each call. */
+typedef struct HgClosure {
+    void *fn;                            /* erased-ABI function pointer */
+    void *env;                           /* captured environment (owned) */
+    void *obj;                           /* refcounted object header (internal) */
+} HgClosure;
+HgClosure hg_closure_new(void *fn, size_t env_size,
+                         HgDropFn drop_env, HgTraceFn trace_env);
+HgClosure hg_closure_clone(HgClosure c); /* retain */
+void hg_closure_drop(HgClosure c);       /* release; drops env at rc 0 */
+void hg_closure_trace(HgClosure c, HgTraceVisit visit, void *ctx);
+
+/* ---- shared capture cells (S6 A5/A8) ----
+   A `var` captured by an escaping closure lives in a refcounted cell so
+   the outer binding and the closure observe the same storage. The mutex
+   variant serializes closure invocation (A8 lock-wrap). */
+void *hg_cell_new_typed(const void *elem, size_t elem_size,
+                        HgDropFn drop_elem, HgTraceFn trace_elem, bool with_mutex);
+void *hg_cell_retain(void *p);
+void hg_cell_release(void *p);
+void *hg_cell_data(void *p);
+void hg_cell_lock(void *p);              /* no-op without mutex */
+void hg_cell_unlock(void *p);
+void hg_cell_trace(void *p, HgTraceVisit visit, void *ctx);
+
+/* ---- recursive-type heap box (S6 A6) ----
+   A field whose type recurses through Option/enum payloads is stored as
+   a pointer to a heap copy of the field value. Clone deep-clones the
+   pointee; drop is queued so deep chains do not recurse on the stack. */
+void *hg_recbox_new(const void *elem, size_t elem_size);
+void *hg_recbox_clone(void *p, size_t elem_size, HgCloneFn clone_elem);
+void hg_recbox_drop(void *p, HgDropFn drop_elem);
 
 /* ---- checked integer arithmetic (panic with location, SPEC §12.2) ---- */
 #define HG_CHECKED_DECL(T, NAME) \
@@ -201,6 +276,12 @@ void hg_elem_clone_list(void *elem);
 void hg_elem_drop_list(void *elem);
 void hg_elem_clone_shared(void *elem);
 void hg_elem_drop_shared(void *elem);
+void hg_elem_clone_weak(void *elem);
+void hg_elem_drop_weak(void *elem);
+void hg_elem_clone_closure(void *elem);
+void hg_elem_drop_closure(void *elem);
+void hg_elem_clone_mutex(void *elem);
+void hg_elem_drop_mutex(void *elem);
 
 /* ---- io primitives (std Heng wrappers live in lib/std) ---- */
 void hg_print(HgString s);
