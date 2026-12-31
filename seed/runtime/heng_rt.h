@@ -103,6 +103,10 @@ void *hg_span_get_opt(HgSpan span, size_t i);
 HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
                      const char *file, int line, int col);
 
+void hg_list_sort_i64(HgList *l);
+void hg_list_sort_f64(HgList *l);
+void hg_list_sort_string(HgList *l);
+
 /* ---- Shared (reference-counted box; Weak/cycle collection land later) ---- */
 void *hg_shared_new(const void *elem, size_t elem_size);
 void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem);
@@ -157,7 +161,9 @@ bool hg_rt_file_read_to_string(int64_t handle, HgString *out,
 bool hg_rt_file_write(int64_t handle, HgString data, uint64_t *out_written,
                       HgString *err_msg, int64_t *err_code);
 bool hg_rt_file_sync(int64_t handle, HgString *err_msg, int64_t *err_code);
-bool hg_rt_file_close(int64_t handle, HgString *err_msg, int64_t *err_code); /* idempotent */
+bool hg_rt_file_close(int64_t handle, HgString *err_msg, int64_t *err_code); /* explicit close */
+int64_t hg_rt_file_clone(int64_t handle);   /* retain handle (resource clone) */
+bool hg_rt_file_release(int64_t handle, HgString *err_msg, int64_t *err_code); /* deinit */
 bool hg_rt_fs_read_to_string(HgString path, HgString *out,
                              HgString *err_msg, int64_t *err_code);
 bool hg_rt_fs_write_string(HgString path, HgString data,

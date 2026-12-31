@@ -400,6 +400,40 @@ HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
     return s;
 }
 
+static int cmp_i64_elem(const void *a, const void *b) {
+    int64_t x = **(int64_t *const *)a, y = **(int64_t *const *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+static int cmp_f64_elem(const void *a, const void *b) {
+    double x = **(double *const *)a, y = **(double *const *)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+static int cmp_string_elem(const void *a, const void *b) {
+    HgString x = **(HgString *const *)a, y = **(HgString *const *)b;
+    size_t n = x.len < y.len ? x.len : y.len;
+    int c = n ? memcmp(x.data, y.data, n) : 0;
+    if (c) return c;
+    return x.len < y.len ? -1 : x.len > y.len ? 1 : 0;
+}
+void hg_list_sort_i64(HgList *l) {
+    hg_list_ensure_unique(l);
+    if (l->buf && l->buf->len > 1)
+        qsort(l->buf->items, l->buf->len, sizeof(void *), cmp_i64_elem);
+    *l = list_wrap(l->buf);
+}
+void hg_list_sort_f64(HgList *l) {
+    hg_list_ensure_unique(l);
+    if (l->buf && l->buf->len > 1)
+        qsort(l->buf->items, l->buf->len, sizeof(void *), cmp_f64_elem);
+    *l = list_wrap(l->buf);
+}
+void hg_list_sort_string(HgList *l) {
+    hg_list_ensure_unique(l);
+    if (l->buf && l->buf->len > 1)
+        qsort(l->buf->items, l->buf->len, sizeof(void *), cmp_string_elem);
+    *l = list_wrap(l->buf);
+}
+
 /* ---------------- Shared ---------------- */
 typedef struct { size_t rc; size_t elem_size; HgDropFn drop_elem; char data[]; } HgSharedBox;
 void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem) {
@@ -519,18 +553,20 @@ bool hg_rt_read_line(HgString *out, HgString *err_msg, int64_t *err_code) {
 
 /* ---------------- file registry (handles are small integers) ---------------- */
 #define HG_MAX_FILES 256
-static FILE *g_files[HG_MAX_FILES];
+typedef struct { FILE *fp; size_t rc; } HgFileSlot;
+static HgFileSlot g_files[HG_MAX_FILES];
 static FILE *file_of(int64_t handle) {
     if (handle <= 0 || handle > HG_MAX_FILES) return NULL;
-    return g_files[handle - 1];
+    return g_files[handle - 1].fp;
 }
 bool hg_rt_file_open(HgString path, bool create, int64_t *out_handle,
                      HgString *err_msg, int64_t *err_code) {
     FILE *fp = fopen(path.data, create ? "wb" : "rb");
     if (!fp) return set_err(err_msg, err_code);
     for (int i = 0; i < HG_MAX_FILES; i++) {
-        if (!g_files[i]) {
-            g_files[i] = fp;
+        if (!g_files[i].fp && g_files[i].rc == 0) {
+            g_files[i].fp = fp;
+            g_files[i].rc = 1;
             *out_handle = i + 1;
             return true;
         }
@@ -590,8 +626,24 @@ bool hg_rt_file_sync(int64_t handle, HgString *err_msg, int64_t *err_code) {
 bool hg_rt_file_close(int64_t handle, HgString *err_msg, int64_t *err_code) {
     FILE *fp = file_of(handle);
     if (!fp) return true; /* idempotent: deinit after explicit close is fine */
-    g_files[handle - 1] = NULL;
+    g_files[handle - 1].fp = NULL;
     if (fclose(fp) != 0) return set_err(err_msg, err_code);
+    return true;
+}
+int64_t hg_rt_file_clone(int64_t handle) {
+    if (handle > 0 && handle <= HG_MAX_FILES && g_files[handle - 1].rc > 0)
+        g_files[handle - 1].rc++;
+    return handle;
+}
+bool hg_rt_file_release(int64_t handle, HgString *err_msg, int64_t *err_code) {
+    if (handle <= 0 || handle > HG_MAX_FILES) return true;
+    HgFileSlot *slot = &g_files[handle - 1];
+    if (slot->rc > 0) slot->rc--;
+    if (slot->rc == 0 && slot->fp) {
+        FILE *fp = slot->fp;
+        slot->fp = NULL;
+        if (fclose(fp) != 0) return set_err(err_msg, err_code);
+    }
     return true;
 }
 bool hg_rt_fs_read_to_string(HgString path, HgString *out,

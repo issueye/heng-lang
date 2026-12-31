@@ -358,6 +358,7 @@ static bool ty_compat(const char *a, const char *b) {
     char ba[128], bb[128];
     hg_type_base(a, ba, sizeof ba); hg_type_base(b, bb, sizeof bb);
     if (strcmp(ba, bb) != 0) return false;
+    if (!strchr(a, '[') && !strchr(b, '[')) return true; /* fs.File == File */
     if (!strchr(a, '[') || !strchr(b, '[')) return false;
     for (int i = 0; i < 4; i++) {
         char aa[256], ab[256];
@@ -585,12 +586,12 @@ static const char *check_call(Check *c, HgNode *n) {
             if (strcmp(obj->name, "task") == 0) return "()";
             return "?";
         }
-        /* nested module type path: fs.File.create(...) / io.Error... */
-        if (obj->kind == ND_FIELD_ACCESS && hg_node_kid(obj, 0)->kind == ND_PATH &&
-            hg_hash_get(g_imports, hg_node_kid(obj, 0)->name)) {
-            HgNode *mm = hg_method_lookup(obj->name, method);
+        /* nested module type path: fs.File.create(...) (obj is path "fs.File") */
+        if (obj->kind == ND_PATH && strchr(obj->name, '.')) {
+            const char *type = strrchr(obj->name, '.') + 1;
+            HgNode *mm = hg_method_lookup(type, method);
             if (mm) return fn_return_ty(mm);
-            if (strcmp(obj->name, "File") == 0)
+            if (strcmp(type, "File") == 0)
                 return "Result[File,io.Error]";
         }
         /* user method */

@@ -65,7 +65,7 @@ impl File {
     fn deinit(self) {
         var msg = "";
         var code: i64 = 0;
-        let _ = __rt_file_close(self.handle, msg, code);
+        let _ = __rt_file_release(self.handle, msg, code);
     }
 }
 

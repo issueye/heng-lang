@@ -56,7 +56,7 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
             hg_diag_add(diags, "E0901", mod->span,
                         "找不到 std 源码层 lib/std（设置 HENG_LIB_DIR）");
         } else {
-            const char *names[] = { "io.heng", "fs.heng", NULL };
+            const char *names[] = { "fs.heng", "io.heng", NULL };
             HgVec merged = {0};
             for (int i = 0; names[i]; i++) {
                 char path[1024];
