@@ -9,6 +9,7 @@ void hg_check(HgArena *arena, HgNode *mod, HgDiags *diags);
 HgNode *hg_decl_lookup(const char *name);            /* struct/enum/fn/trait/const */
 HgNode *hg_method_lookup(const char *type, const char *method);
 HgNode *hg_impl_lookup(const char *trait, const char *type); /* impl Trait for Type */
+HgNode *hg_method_impl_lookup(const char *type, const char *method);
 bool hg_is_prelude_type(const char *name);
 bool hg_is_primitive(const char *name);
 char *hg_type_string(HgArena *arena, HgNode *type_node);

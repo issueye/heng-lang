@@ -37,6 +37,11 @@ HgNode *hg_method_lookup(const char *type, const char *method) {
     char key[256]; snprintf(key, sizeof key, "%s.%s", type, method);
     return hg_hash_get(g_methods, key);
 }
+HgNode *hg_method_impl_lookup(const char *type, const char *method) {
+    if (!g_method_impl) return NULL;
+    char key[256]; snprintf(key, sizeof key, "%s.%s", type, method);
+    return hg_hash_get(g_method_impl, key);
+}
 HgNode *hg_impl_lookup(const char *trait, const char *type) {
     if (!g_impls) return NULL;
     char key[256]; snprintf(key, sizeof key, "%s:%s", trait, type);

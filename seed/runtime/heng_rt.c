@@ -521,7 +521,7 @@ void hg_list_sort_dict(HgList *l, const HgDict *dict) {
     *l = list_wrap(l->buf);
 }
 static int cmp_boxed_elem(const void *a, const void *b) {
-    return hg_box_cmp(*(void *const *)a, *(void *const *)b);
+    return hg_box_cmp(**(void *const *const *)a, **(void *const *const *)b);
 }
 void hg_list_sort_boxed(HgList *l) {
     hg_list_ensure_unique(l);
@@ -762,4 +762,45 @@ bool hg_rt_fs_write_string(HgString path, HgString data,
 }
 bool hg_rt_fs_exists(HgString path) {
     return access(path.data, F_OK) == 0;
+}
+
+static int dyn_elem_cmp(const void *a, const void *b) {
+    const HgDyn *da = *(void *const *)a, *db = *(void *const *)b;
+    if (!da->dict->cmp) hg_panic("dyn element without Ord");
+    return da->dict->cmp(da->data, db->data);
+}
+void hg_list_sort_dyn(HgList *l) {
+    hg_list_ensure_unique(l);
+    if (l->buf && l->buf->len > 1)
+        qsort(l->buf->items, l->buf->len, sizeof(void *), dyn_elem_cmp);
+    *l = list_wrap(l->buf);
+}
+
+void hg_string_push_owned(HgString *s, HgString other) {
+    hg_string_push_str(s, other);
+    hg_string_drop(other);
+}
+HgString hg_string_debug_char(int32_t cp) {
+    HgString s = hg_string_from_cstr("'");
+    hg_string_push_owned(&s, hg_string_from_char(cp));
+    hg_string_push_owned(&s, hg_string_from_cstr("'"));
+    return s;
+}
+uint64_t hg_hash_u64(uint64_t x) {
+    /* splitmix64 finalizer */
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+uint64_t hg_hash_string(HgString s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < s.len; i++) {
+        h ^= (unsigned char)s.data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+uint64_t hg_hash_mix(uint64_t h, uint64_t x) {
+    return hg_hash_u64(h ^ (x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
 }

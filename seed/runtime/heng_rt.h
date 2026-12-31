@@ -64,6 +64,11 @@ void hg_string_ensure_unique(HgString *s);     /* COW: copy buffer if shared */
 HgString hg_string_concat(HgString a, HgString b); /* borrows inputs */
 HgString hg_string_concat2(HgString a, HgString b, bool drop_a, bool drop_b);
 void hg_string_push_str(HgString *s, HgString other); /* borrows other */
+void hg_string_push_owned(HgString *s, HgString other); /* consumes other */
+HgString hg_string_debug_char(int32_t cp);
+uint64_t hg_hash_u64(uint64_t x);
+uint64_t hg_hash_string(HgString s);
+uint64_t hg_hash_mix(uint64_t h, uint64_t x);
 void hg_string_push_char(HgString *s, int32_t cp);
 void hg_string_clear(HgString *s);
 HgString hg_string_slice(HgString s, size_t start, size_t end,

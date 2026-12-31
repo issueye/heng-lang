@@ -15,7 +15,8 @@ typedef struct {
 
 typedef struct {
     HgNode *fn;          /* ND_FN */
-    const char *self_ty; /* impl target or NULL */
+    const char *self_ty; /* impl target full type or NULL */
+    HgNode *impl;        /* ND_IMPL or NULL (generics/trait context) */
     HgVec blocks;        /* HgMirBlock* */
 } HgMirFn;
 
