@@ -18,7 +18,8 @@ static const char *PRELUDE[] = {
     "String","Bytes","List","Map","Set","Deque","Shared","SyncShared","Weak","Span",
     "Option","Result","Ordering","Channel","BufWriter","Formatter","FmtError",
     "Some","None","Ok","Err","Ord","Eq","Hash","Display","Debug","Iterator","Error",
-    "Sender","Receiver","Mutex","RwLock","JoinHandle","Duration","Instant","File","Chars", NULL
+    "Sender","Receiver","Mutex","RwLock","JoinHandle","Duration","Instant","File","Chars",
+    "Scope","PanicError","SendError", NULL
 };
 bool hg_is_primitive(const char *name) {
     for (int i = 0; PRIMITIVES[i]; i++) if (strcmp(name, PRIMITIVES[i]) == 0) return true;
@@ -128,6 +129,8 @@ char *hg_type_string(HgArena *arena, HgNode *t) {
             HgNode *k = hg_node_kid(t, i);
             if (k->kind == ND_PARAM) {
                 if (!first) strcat(buf, ",");
+                if (k->flags & HG_FLAG_MUT) strcat(buf, "mut ");
+                if (k->flags & HG_FLAG_TAKE) strcat(buf, "take ");
                 strcat(buf, hg_type_string(arena, hg_node_kid(k, 0)));
                 first = false;
             }
@@ -136,6 +139,10 @@ char *hg_type_string(HgArena *arena, HgNode *t) {
         for (size_t i = 0; i < t->kids.len; i++) {
             HgNode *k = hg_node_kid(t, i);
             if (k->kind == ND_TYPE) { strcat(buf, "->"); strcat(buf, hg_type_string(arena, k)); }
+        }
+        for (size_t i = 0; i < t->kids.len; i++) {
+            HgNode *k = hg_node_kid(t, i);
+            if (k->kind == ND_EFFECT) { strcat(buf, "!"); strcat(buf, k->name); }
         }
     } else {
         snprintf(buf, sizeof buf, "%s", t->name);
@@ -423,10 +430,75 @@ typedef struct {
 
 static bool ty_arg_fwd(const char *ty, int idx, char *buf, size_t cap);
 static bool ty_unknown(const char *t) { return !t || strcmp(t, "?") == 0; }
+/* Parse fn(mut A,take B)->R!eff into param types/conventions + return. */
+static bool parse_fn_ty(const char *ty, char params[][256], int *convs,
+                        int *nparams, char *ret, size_t ret_cap) {
+    *nparams = 0;
+    snprintf(ret, ret_cap, "()");
+    if (!ty || strncmp(ty, "fn(", 3) != 0) return false;
+    const char *p = ty + 3;
+    int depth = 0;
+    const char *start = p;
+    const char *close = NULL;
+    for (const char *q = p; *q; q++) {
+        if (*q == '(' || *q == '[') depth++;
+        else if (*q == ')' || *q == ']') {
+            if (depth == 0 && *q == ')') { close = q; break; }
+            depth--;
+        } else if (*q == ',' && depth == 0) {
+            if (*nparams < 8) {
+                char raw[256];
+                snprintf(raw, sizeof raw, "%.*s", (int)(q - start), start);
+                const char *v = raw;
+                convs[*nparams] = 0;
+                if (strncmp(v, "mut ", 4) == 0) { convs[*nparams] = 1; v += 4; }
+                else if (strncmp(v, "take ", 5) == 0) { convs[*nparams] = 2; v += 5; }
+                snprintf(params[*nparams], 256, "%s", v);
+                (*nparams)++;
+            }
+            start = q + 1;
+        }
+    }
+    if (!close) return false;
+    if (close > start && *nparams < 8) {
+        char raw[256];
+        snprintf(raw, sizeof raw, "%.*s", (int)(close - start), start);
+        const char *v = raw;
+        convs[*nparams] = 0;
+        if (strncmp(v, "mut ", 4) == 0) { convs[*nparams] = 1; v += 4; }
+        else if (strncmp(v, "take ", 5) == 0) { convs[*nparams] = 2; v += 5; }
+        snprintf(params[*nparams], 256, "%s", v);
+        (*nparams)++;
+    }
+    if (strncmp(close + 1, "->", 2) == 0) {
+        snprintf(ret, ret_cap, "%s", close + 3);
+        /* strip trailing effect annotations !alloc!io */
+        for (;;) {
+            char *bang = strrchr(ret, '!');
+            if (!bang || bang == ret) break;
+            bool eff = bang[1] != 0;
+            for (const char *q = bang + 1; *q; q++)
+                if (!isalpha((unsigned char)*q) && *q != '_') eff = false;
+            if (!eff) break;
+            *bang = 0;
+        }
+    }
+    return true;
+}
 static bool ty_compat(const char *a, const char *b) {
     if (ty_unknown(a) || ty_unknown(b)) return true;
     if (strcmp(a, "!") == 0 || strcmp(b, "!") == 0) return true; /* bottom type */
     if (strcmp(a, b) == 0) return true;
+    if (strncmp(a, "fn(", 3) == 0 || strncmp(b, "fn(", 3) == 0) {
+        char pa[8][256], pb[8][256], ra[256], rb[256];
+        int ca[8], cb[8], na = 0, nb = 0;
+        if (!parse_fn_ty(a, pa, ca, &na, ra, sizeof ra) ||
+            !parse_fn_ty(b, pb, cb, &nb, rb, sizeof rb)) return false;
+        if (na != nb) return false;
+        for (int i = 0; i < na; i++)
+            if (ca[i] != cb[i] || !ty_compat(pa[i], pb[i])) return false;
+        return ty_compat(ra, rb);
+    }
     /* bare generic variable matches anything (erasure-stage inference) */
     if (strlen(a) == 1 && isupper((unsigned char)a[0])) return true;
     if (strlen(b) == 1 && isupper((unsigned char)b[0])) return true;
@@ -663,14 +735,79 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
     char base[128]; hg_type_base(ty, base, sizeof base);
     if (hg_impl_lookup(trait, base)) return true;
     bool prim = hg_is_primitive(base) || strcmp(base, "Ordering") == 0;
-    if (strcmp(trait, "Send") == 0 || strcmp(trait, "Sync") == 0) return true;
+    if (strncmp(ty, "fn(", 3) == 0)
+        return strcmp(trait, "Clone") == 0 || strcmp(trait, "Send") == 0 ||
+               strcmp(trait, "Sync") == 0;
+    if (strcmp(base, "Boxed") == 0) {
+        char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
+        return has_trait_rec(trait, inner, depth + 1);
+    }
+    if (strcmp(trait, "Send") == 0 || strcmp(trait, "Sync") == 0) {
+        bool send = strcmp(trait, "Send") == 0;
+        if (strcmp(base, "Shared") == 0 || strcmp(base, "Weak") == 0 ||
+            strcmp(base, "File") == 0 || strcmp(base, "BufWriter") == 0 ||
+            strcmp(base, "Span") == 0) return false;
+        if (!send && (strcmp(base, "Receiver") == 0 ||
+                      strcmp(base, "JoinHandle") == 0 ||
+                      strcmp(base, "Scope") == 0)) return false;
+        if (strcmp(base, "SyncShared") == 0 || strcmp(base, "Mutex") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
+            return has_trait_rec("Send", inner, depth + 1);
+        }
+        if (strcmp(base, "Sender") == 0 || strcmp(base, "Receiver") == 0 ||
+            strcmp(base, "JoinHandle") == 0 || strcmp(base, "Scope") == 0 ||
+            strcmp(base, "Channel") == 0) return true;
+        if (prim || strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0 ||
+            strcmp(base, "Chars") == 0) return true;
+        if (strcmp(base, "List") == 0 || strcmp(base, "Map") == 0 ||
+            strcmp(base, "Set") == 0 || strcmp(base, "Deque") == 0 ||
+            strcmp(base, "Option") == 0 || strcmp(base, "Result") == 0) {
+            for (int i = 0; i < ty_arg_count(ty); i++) {
+                char a[256]; ty_arg_fwd(ty, i, a, sizeof a);
+                if (!has_trait_rec(trait, a, depth + 1)) return false;
+            }
+            return true;
+        }
+        if (ty[0] == '(') {
+            /* tuple: reuse field walk via a synthetic check on elements */
+            const char *q = ty + 1; int d = 0; const char *start = q;
+            if (*q == ')') return true;
+            for (;; q++) {
+                if (*q == '[' || *q == '(') d++;
+                else if (*q == ']' || *q == ')') {
+                    if (d == 0) {
+                        char e[256]; snprintf(e, sizeof e, "%.*s", (int)(q - start), start);
+                        return has_trait_rec(trait, e, depth + 1);
+                    }
+                    d--;
+                } else if (*q == ',' && d == 0) {
+                    char e[256]; snprintf(e, sizeof e, "%.*s", (int)(q - start), start);
+                    if (!has_trait_rec(trait, e, depth + 1)) return false;
+                    start = q + 1;
+                }
+            }
+        }
+        HgNode *d = hg_decl_lookup(base);
+        if (d && (d->kind == ND_STRUCT || d->kind == ND_ENUM)) {
+            HgHash *m = decl_subst(d, ty);
+            bool ok = fields_have_trait(d, trait, m, depth);
+            hg_hash_free(m);
+            return ok;
+        }
+        return false;
+    }
     if (strcmp(trait, "Copy") == 0) return prim;
     if (strcmp(trait, "Clone") == 0) {
-        if (strcmp(base, "File") == 0 || strcmp(base, "BufWriter") == 0) return false;
+        if (strcmp(base, "File") == 0 || strcmp(base, "BufWriter") == 0 ||
+            strcmp(base, "Mutex") == 0 || strcmp(base, "Receiver") == 0 ||
+            strcmp(base, "JoinHandle") == 0 || strcmp(base, "Scope") == 0) return false;
         if (prim || strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0 ||
-            strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) return true;
-        if (strcmp(base, "List") == 0 || strcmp(base, "Option") == 0 ||
-            strcmp(base, "Result") == 0) {
+            strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
+            strcmp(base, "Weak") == 0 || strcmp(base, "Sender") == 0 ||
+            strcmp(base, "Span") == 0 || strcmp(base, "Chars") == 0) return true;
+        if (strcmp(base, "List") == 0 || strcmp(base, "Map") == 0 ||
+            strcmp(base, "Set") == 0 || strcmp(base, "Deque") == 0 ||
+            strcmp(base, "Option") == 0 || strcmp(base, "Result") == 0) {
             for (int i = 0; i < ty_arg_count(ty); i++) {
                 char a[256]; ty_arg_fwd(ty, i, a, sizeof a);
                 if (!has_trait_rec(trait, a, depth + 1)) return false;
@@ -688,6 +825,12 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
     }
     if (strcmp(trait, "Eq") == 0 || strcmp(trait, "Debug") == 0) {
         if (prim || strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0) return true;
+        if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
+            strcmp(base, "Mutex") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
+            return has_trait_rec(trait, inner, depth + 1);
+        }
+        if (strcmp(base, "Weak") == 0) return strcmp(trait, "Eq") == 0;
         if (strcmp(base, "List") == 0 || strcmp(base, "Option") == 0 ||
             strcmp(base, "Result") == 0) {
             for (int i = 0; i < ty_arg_count(ty); i++) {
@@ -706,6 +849,10 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
         return false;
     }
     if (strcmp(trait, "Ord") == 0) {
+        if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
+            return has_trait_rec(trait, inner, depth + 1);
+        }
         if (is_numeric(base) || strcmp(base, "char") == 0 || strcmp(base, "bool") == 0 ||
             strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0 ||
             strcmp(base, "Ordering") == 0) return true;
@@ -719,6 +866,10 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
         return false;
     }
     if (strcmp(trait, "Hash") == 0) {
+        if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
+            return has_trait_rec(trait, inner, depth + 1);
+        }
         if (prim || strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0) return true;
         HgNode *d = hg_decl_lookup(base);
         if (d && decl_derives(d, "Hash")) {
@@ -730,6 +881,10 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
         return false;
     }
     if (strcmp(trait, "Display") == 0) {
+        if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
+            return has_trait_rec(trait, inner, depth + 1);
+        }
         return prim || strcmp(base, "String") == 0;
     }
     if (strcmp(trait, "Iterator") == 0) {
@@ -773,6 +928,17 @@ static void unify_ty(Check *c, HgNode *n, const char *pat, const char *actual, H
         if (!hg_hash_get(subst, pat))
             hg_hash_put(subst, hg_arena_strdup(g_arena, pat),
                         (void *)hg_arena_strdup(g_arena, actual));
+        return;
+    }
+    if (strncmp(pat, "fn(", 3) == 0 && strncmp(actual, "fn(", 3) == 0) {
+        char pp[8][256], ap[8][256], pr[256], ar[256];
+        int pc[8], ac[8], np = 0, na2 = 0;
+        if (parse_fn_ty(pat, pp, pc, &np, pr, sizeof pr) &&
+            parse_fn_ty(actual, ap, ac, &na2, ar, sizeof ar)) {
+            for (int i = 0; i < np && i < na2; i++)
+                unify_ty(c, n, pp[i], ap[i], subst);
+            unify_ty(c, n, pr, ar, subst);
+        }
         return;
     }
     char pb[128], ab[128];
@@ -946,8 +1112,46 @@ static const char *trait_method_sig(const char *trait, const char *method,
     return ret;
 }
 
+/* Check a call through a fn(...) type; returns the return type. */
+static const char *check_fn_call(Check *c, HgNode *n, const char *fn_ty) {
+    char params[8][256], ret[256];
+    int convs[8], np = 0;
+    if (!parse_fn_ty(fn_ty, params, convs, &np, ret, sizeof ret)) {
+        for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+        return "?";
+    }
+    if (np != (int)n->kids.len - 1)
+        hg_diag_add(c->diags, "E0200", n->span,
+                    "闭包参数个数不匹配: 期望 %d 个，得到 %zu 个", np, n->kids.len - 1);
+    for (int i = 0; i < np && i + 1 < (int)n->kids.len; i++) {
+        const char *aty = check_expr(c, hg_node_kid(n, i + 1), params[i]);
+        expect_compat(c, hg_node_kid(n, i + 1), params[i], aty, "闭包参数");
+    }
+    for (size_t i = (size_t)np + 1; i < n->kids.len; i++)
+        check_expr(c, hg_node_kid(n, i), NULL);
+    return hg_arena_strdup(g_arena, ret);
+}
+
 static const char *check_call(Check *c, HgNode *n) {
     HgNode *callee = hg_node_kid(n, 0);
+    /* Channel.bounded[T](cap) / Channel.unbounded[T]() */
+    if (callee->kind == ND_INDEX) {
+        HgNode *inner = hg_node_kid(callee, 0);
+        if (inner->kind == ND_FIELD_ACCESS) {
+            HgNode *o = hg_node_kid(inner, 0);
+            if (o->kind == ND_PATH && strcmp(o->name, "Channel") == 0 &&
+                (strcmp(inner->name, "bounded") == 0 ||
+                 strcmp(inner->name, "unbounded") == 0)) {
+                HgNode *idx = hg_node_kid(callee, 1);
+                const char *elem = idx->name ? idx->name : "?";
+                for (size_t i = 1; i < n->kids.len; i++)
+                    check_expr(c, hg_node_kid(n, i), "usize");
+                char buf[512];
+                snprintf(buf, sizeof buf, "(Sender[%s],Receiver[%s])", elem, elem);
+                return hg_arena_strdup(g_arena, buf);
+            }
+        }
+    }
     /* method call */
     if (callee->kind == ND_FIELD_ACCESS) {
         const char *recv_ty = check_expr(c, hg_node_kid(callee, 0), NULL);
@@ -958,6 +1162,65 @@ static const char *check_call(Check *c, HgNode *n) {
         HgNode *obj = hg_node_kid(callee, 0);
         bool is_module = obj->kind == ND_PATH && !env_get(c, obj->name) &&
                          (hg_hash_get(g_imports, obj->name) || hg_is_prelude_type(obj->name));
+        /* S6 special forms needing expected closure types before arg check */
+        if (is_module && strcmp(obj->name, "task") == 0 &&
+            (strcmp(method, "spawn") == 0 || strcmp(method, "scope") == 0) &&
+            n->kids.len > 1) {
+            bool is_scope = strcmp(method, "scope") == 0;
+            const char *cty = check_expr(c, hg_node_kid(n, 1),
+                                         is_scope ? "fn(Scope)->?" : "fn()->?");
+            char params[8][256], ret[256]; int convs[8], np = 0;
+            parse_fn_ty(cty, params, convs, &np, ret, sizeof ret);
+            if (is_scope) return hg_arena_strdup(g_arena, ret);
+            char buf[300];
+            snprintf(buf, sizeof buf, "JoinHandle[%s]", ret);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(base, "Scope") == 0 && strcmp(method, "spawn") == 0 &&
+            n->kids.len > 1) {
+            const char *cty = check_expr(c, hg_node_kid(n, 1), "fn()->?");
+            char params[8][256], ret[256]; int convs[8], np = 0;
+            parse_fn_ty(cty, params, convs, &np, ret, sizeof ret);
+            char buf[300];
+            snprintf(buf, sizeof buf, "JoinHandle[%s]", ret);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        {
+            /* Mutex[T].with_lock / SyncShared[Mutex[T]].with_lock */
+            const char *mutex_inner = NULL;
+            char inner1[256] = "?", inner2[256] = "?";
+            if (strcmp(base, "Mutex") == 0) {
+                ty_arg_fwd(recv_ty, 0, inner1, sizeof inner1);
+                mutex_inner = inner1;
+            } else if (strcmp(base, "SyncShared") == 0) {
+                ty_arg_fwd(recv_ty, 0, inner1, sizeof inner1);
+                char ib[128]; hg_type_base(inner1, ib, sizeof ib);
+                if (strcmp(ib, "Mutex") == 0) {
+                    ty_arg_fwd(inner1, 0, inner2, sizeof inner2);
+                    mutex_inner = inner2;
+                }
+            }
+            if (mutex_inner && strcmp(method, "with_lock") == 0 && n->kids.len > 1) {
+                char exp[320];
+                snprintf(exp, sizeof exp, "fn(mut %s)->?", mutex_inner);
+                const char *cty = check_expr(c, hg_node_kid(n, 1), exp);
+                char params[8][256], ret[256]; int convs[8], np = 0;
+                parse_fn_ty(cty, params, convs, &np, ret, sizeof ret);
+                return hg_arena_strdup(g_arena, ret);
+            }
+        }
+        if (!is_module) {
+            /* closure stored in a field: h.f(args) */
+            const char *eff_recv = recv_ty;
+            char eff_buf[256];
+            if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+                ty_arg_fwd(recv_ty, 0, eff_buf, sizeof eff_buf);
+                eff_recv = eff_buf;
+            }
+            const char *ft = field_ty_subst(eff_recv, method);
+            if (ft && strncmp(ft, "fn(", 3) == 0)
+                return check_fn_call(c, n, ft);
+        }
         const char *arg_tys[16]; int nargs = 0;
         for (size_t i = 1; i < n->kids.len && nargs < 16; i++)
             arg_tys[nargs++] = check_expr(c, hg_node_kid(n, i), NULL);
@@ -979,13 +1242,25 @@ static const char *check_call(Check *c, HgNode *n) {
                     snprintf(buf, sizeof buf, "%s[%s]", obj->name, nargs ? arg_tys[0] : "?");
                     return hg_arena_strdup(g_arena, buf);
                 }
+                if (strcmp(obj->name, "Mutex") == 0) {
+                    char buf[300];
+                    snprintf(buf, sizeof buf, "Mutex[%s]", nargs ? arg_tys[0] : "?");
+                    return hg_arena_strdup(g_arena, buf);
+                }
                 if (strcmp(obj->name, "BufWriter") == 0) return "BufWriter";
                 HgNode *m = hg_method_lookup(obj->name, "new");
                 if (m) return fn_return_ty(m);
                 return obj->name;
             }
             if (strcmp(obj->name, "String") == 0 && strcmp(method, "from_char") == 0) return "String";
-            if (strcmp(obj->name, "Channel") == 0) return "(Sender[?],Receiver[?])";
+            if (strcmp(obj->name, "Channel") == 0) {
+                const char *elem = "?";
+                if (obj->kids.len && hg_node_kid(obj, 0)->kind == ND_TYPE)
+                    elem = hg_type_string(g_arena, hg_node_kid(obj, 0));
+                char buf[512];
+                snprintf(buf, sizeof buf, "(Sender[%s],Receiver[%s])", elem, elem);
+                return hg_arena_strdup(g_arena, buf);
+            }
             if (strcmp(obj->name, "fs") == 0) {
                 if (strcmp(method, "read_to_string") == 0) return "Result[String,io.Error]";
                 if (strcmp(method, "write_string") == 0) return "Result[(),io.Error]";
@@ -1112,6 +1387,41 @@ static const char *check_call(Check *c, HgNode *n) {
             check_has_trait(c, n, "Hash", recv_ty);
             return "u64";
         }
+        if ((strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) &&
+            strcmp(method, "get") == 0) {
+            if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner))
+                return hg_arena_strdup(g_arena, inner);
+            return "?";
+        }
+        if ((strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) &&
+            strcmp(method, "downgrade") == 0) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            char buf[300]; snprintf(buf, sizeof buf, "Weak[%s]", inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(base, "Weak") == 0 && strcmp(method, "upgrade") == 0) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            char buf[300]; snprintf(buf, sizeof buf, "Option[Shared[%s]]", inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(base, "Sender") == 0 && strcmp(method, "send") == 0) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            if (nargs) expect_compat(c, hg_node_kid(n, 1), inner, arg_tys[0], "send 值");
+            char buf[320];
+            snprintf(buf, sizeof buf, "Result[(),SendError[%s]]", inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(base, "Receiver") == 0 && strcmp(method, "recv") == 0) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(base, "JoinHandle") == 0 && strcmp(method, "join") == 0) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            char buf[320];
+            snprintf(buf, sizeof buf, "Result[%s,PanicError]", inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
         if (strcmp(method, "get") == 0) {
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) {
                 char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", inner);
@@ -1225,6 +1535,7 @@ static const char *check_call(Check *c, HgNode *n) {
         }
         const char *local = env_get(c, path);
         if (local) { /* closure variable call */
+            if (strncmp(local, "fn(", 3) == 0) return check_fn_call(c, n, local);
             for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
             return "?";
         }
@@ -1272,7 +1583,10 @@ static const char *check_call(Check *c, HgNode *n) {
         for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
         return "?";
     }
-    check_expr(c, callee, NULL);
+    {
+        const char *cty = check_expr(c, callee, NULL);
+        if (cty && strncmp(cty, "fn(", 3) == 0) return check_fn_call(c, n, cty);
+    }
     for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
     return "?";
 }
@@ -1538,17 +1852,45 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
     }
     case ND_LOOP: check_block(c, hg_node_kid(n, 0)); ty = "?"; break;
     case ND_CLOSURE: {
+        /* expected fn type supplies parameter/return types (S6) */
+        char exp_params[8][256], exp_ret[256];
+        int exp_convs[8], exp_np = 0;
+        bool has_exp = expected && parse_fn_ty(expected, exp_params, exp_convs,
+                                              &exp_np, exp_ret, sizeof exp_ret);
         env_push(c);
+        char sig[1024] = "fn(";
+        int pi = 0;
         for (size_t i = 0; i < n->kids.len; i++) {
             HgNode *k = hg_node_kid(n, i);
-            if (k->kind == ND_PARAM)
-                env_add(c, k->name, k->kids.len ? hg_type_string(g_arena, hg_node_kid(k, 0)) : "?");
+            if (k->kind != ND_PARAM) continue;
+            const char *pty = k->kids.len
+                ? hg_type_string(g_arena, hg_node_kid(k, 0))
+                : (has_exp && pi < exp_np ? exp_params[pi] : "?");
+            int conv = (k->flags & HG_FLAG_MUT) ? 1 : (k->flags & HG_FLAG_TAKE) ? 2 : 0;
+            if (conv == 0 && has_exp && pi < exp_np) conv = exp_convs[pi];
+            k->ty = hg_arena_strdup(g_arena, pty);
+            env_add(c, k->name, pty);
+            if (pi) strcat(sig, ",");
+            if (conv == 1) strcat(sig, "mut ");
+            else if (conv == 2) strcat(sig, "take ");
+            strcat(sig, pty);
+            pi++;
         }
+        strcat(sig, ")->");
         HgNode *body = hg_node_kid(n, n->kids.len - 1);
-        const char *bt = body->kind == ND_BLOCK ? check_block(c, body) : check_expr(c, body, NULL);
+        const char *save_ret = c->ret_ty;
+        c->ret_ty = has_exp && !ty_unknown(exp_ret) ? exp_ret : NULL;
+        const char *bt = body->kind == ND_BLOCK
+            ? check_block(c, body)
+            : check_expr(c, body, has_exp ? exp_ret : NULL);
+        c->ret_ty = save_ret;
         env_pop(c);
-        char buf[300]; snprintf(buf, sizeof buf, "fn()->%s", bt);
-        ty = hg_arena_strdup(g_arena, buf);
+        const char *ret = has_exp && !ty_unknown(exp_ret) ? exp_ret : bt;
+        if (has_exp && !ty_unknown(exp_ret) && body->kind == ND_BLOCK &&
+            strcmp(exp_ret, "()") != 0)
+            expect_compat(c, n, exp_ret, bt, "闭包返回");
+        strcat(sig, ret);
+        ty = hg_arena_strdup(g_arena, sig);
         break;
     }
     case ND_RETURN: {

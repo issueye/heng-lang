@@ -38,6 +38,13 @@ typedef struct HgNode {
 #define HG_FLAG_AUTOFIX_CLONE 64 /* S5: ownership pass inserted clone at this
                                     argument/receiver; codegen clones instead of
                                     moving, caller binding stays owned */
+#define HG_FLAG_CELL_CAPTURE 128 /* S6: let/param declaration captured by an
+                                    escaping closure as a shared cell (A5/A8);
+                                    codegen allocates cell storage */
+#define HG_FLAG_EVAL_FIRST 256   /* S6: pure read reordered before a mut
+                                    borrow of the same root (A2) */
+#define HG_FLAG_SYNC_UPGRADE 512 /* S6: Shared value crossing a task/channel
+                                    boundary; codegen upgrades in place (A8) */
 
 HgNode *hg_node_new(HgArena *a, HgNodeKind kind, HgSpan span);
 void hg_node_add(HgNode *parent, HgNode *kid);
