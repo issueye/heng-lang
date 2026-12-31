@@ -1,0 +1,43 @@
+CC ?= cc
+CFLAGS ?= -O2
+WARN := -Wall -Wextra -Werror
+STD := -std=c11
+CPPFLAGS += -D_POSIX_C_SOURCE=200809L -Iseed/src -Iseed/runtime
+ifeq ($(SAN),1)
+SANFLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g
+else
+SANFLAGS :=
+endif
+ALLFLAGS := $(STD) $(CFLAGS) $(WARN) $(SANFLAGS)
+
+SRC := $(wildcard seed/src/*.c)
+OBJ := $(patsubst seed/src/%.c,build/obj/%.o,$(SRC))
+TEST_SRC := $(wildcard seed/tests/test_*.c)
+TEST_BIN := $(patsubst seed/tests/%.c,build/tests/%,$(TEST_SRC))
+LIB_OBJ := $(filter-out build/obj/main.o,$(OBJ))
+
+all: build/heng
+
+build/heng: $(OBJ)
+	@mkdir -p build
+	$(CC) $(ALLFLAGS) $(OBJ) -o $@
+
+build/obj/%.o: seed/src/%.c
+	@mkdir -p build/obj
+	$(CC) $(ALLFLAGS) $(CPPFLAGS) -c $< -o $@
+
+build/tests/%: seed/tests/%.c $(LIB_OBJ)
+	@mkdir -p build/tests
+	$(CC) $(ALLFLAGS) $(CPPFLAGS) $< $(LIB_OBJ) -o $@
+
+test: build/heng $(TEST_BIN)
+	@for t in $(TEST_BIN); do echo "== $$t"; ./$$t || exit 1; done
+	@echo "all unit tests passed"
+
+conformance: build/heng
+	python3 tools/conformance.py
+
+clean:
+	rm -rf build
+
+.PHONY: all test conformance clean
