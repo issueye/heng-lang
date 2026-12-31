@@ -1,0 +1,5 @@
+// case: check-error
+// spec: §2.4
+// expect: diagnostic: E0103
+// s0: yes
+fn main() { let s = "abc; }

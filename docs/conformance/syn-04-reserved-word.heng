@@ -1,0 +1,6 @@
+// case: check-error
+// spec: §2.2
+// expect: diagnostic: E0102
+// s0: yes
+fn async() {}
+fn main() {}

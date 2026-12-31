@@ -1,0 +1,7 @@
+// case: check-error
+// spec: §5.5
+// expect: diagnostic: E0205
+// s0: yes
+enum E { A, B }
+fn f(e: E) -> i64 { match e { E.A => 1 } }
+fn main() {}

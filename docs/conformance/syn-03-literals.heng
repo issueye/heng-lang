@@ -1,0 +1,6 @@
+// case: run
+// spec: §2.4
+// expect: stdout: 42 255 3.5
+// s0: yes
+import std.io;
+fn main() !io { io.println("{42} {0xFF} {3.5}"); }

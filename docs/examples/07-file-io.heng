@@ -1,0 +1,22 @@
+// 示例 07：文件 IO、defer、错误传播（SPEC §4.4、§12.3）
+import std.io;
+import std.fs;
+
+fn write_report(path: String, rows: List[String]) -> Result[(), io.Error] !io !alloc {
+    let file = fs.File.create(path)?;
+    var w = BufWriter.new(file);
+    defer { let _flushed = w.flush(); }
+    for row in rows {
+        w.write_line(row)?;
+    }
+    Ok(())
+}
+
+fn main() -> Result[(), io.Error] !io !alloc {
+    let rows = ["衡", "Heng", "M0 冻结"];
+    write_report("report.txt", rows)?;
+    let content = fs.read_to_string("report.txt")?;
+    io.println("读回 {content.len()} 字节");
+    io.print(content);
+    Ok(())
+}

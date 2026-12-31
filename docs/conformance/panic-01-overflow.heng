@@ -1,0 +1,5 @@
+// case: run-panic
+// spec: §12.2
+// expect: panic: overflow
+// s0: yes
+fn main() { let x: i64 = 9223372036854775807; let y = x + 1; }

@@ -1,0 +1,13 @@
+// case: check-error
+// spec: §6.8/§9.2
+// expect: diagnostic: E0406
+// s0: yes
+import std.io;
+import std.fs;
+import std.chan;
+fn main() -> Result[(), io.Error] !io !alloc {
+    let (tx, rx) = Channel.bounded[fs.File](1);
+    let f = fs.File.open("x")?;
+    tx.send(f).unwrap();
+    Ok(())
+}

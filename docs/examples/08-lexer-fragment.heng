@@ -1,0 +1,95 @@
+// 示例 08：小型词法器片段 —— 证明 S0 子集够写编译器（S0-SUBSET §3）
+// 用到的 S0 能力：struct/enum/模式匹配、List/String/COW、Option、
+// mut 参数、闭包外的一切日常构造；无 S0 外特性。
+import std.io;
+
+enum Token {
+    Ident(String),
+    Number(i64),
+    Plus,
+    Eof,
+}
+
+struct Lexer {
+    src: List[char],
+    pos: usize,
+}
+
+impl Lexer {
+    fn new(text: String) -> Lexer {
+        Lexer { src: text.chars().collect(), pos: 0 }
+    }
+
+    fn peek(self) -> Option[char] {
+        self.src.get(self.pos)
+    }
+
+    mut fn bump(self) -> Option[char] {
+        let c = self.peek();
+        if c.is_some() { self.pos += 1; }
+        c
+    }
+
+    mut fn skip_space(self) {
+        while let Some(c) = self.peek() {
+            if c == ' ' || c == '\n' || c == '\t' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    mut fn next_token(self) -> Token {
+        self.skip_space();
+        match self.bump() {
+            None => Token.Eof,
+            Some('+') => Token.Plus,
+            Some(c) if c.is_digit() => {
+                var value = c.to_digit();
+                while let Some(d) = self.peek() {
+                    if d.is_digit() {
+                        value = value * 10 + d.to_digit();
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Token.Number(value)
+            }
+            Some(c) => {
+                var name = String.from_char(c);
+                while let Some(d) = self.peek() {
+                    if d.is_alphabetic() || d == '_' {
+                        name.push_char(d);
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Token.Ident(name)
+            }
+        }
+    }
+}
+
+fn describe(tok: Token) -> String {
+    match tok {
+        Token.Ident(name) => "ident({name})",
+        Token.Number(v) => "number({v})",
+        Token.Plus => "plus",
+        Token.Eof => "eof",
+    }
+}
+
+fn main() !io !alloc {
+    var lexer = Lexer.new("heng + 42");
+    loop {
+        let tok = lexer.next_token();
+        io.println(describe(tok));
+        match tok {
+            Token.Eof => break,
+            _ => {}
+        }
+    }
+}

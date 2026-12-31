@@ -1,0 +1,45 @@
+// 示例 02：结构体 / 枚举 / 模式匹配 / Result 错误处理（SPEC §5.3、§5.5、§4.5）
+import std.io;
+
+struct Point { x: f64, y: f64 }
+
+enum Shape {
+    Circle { center: Point, radius: f64 },
+    Rect { origin: Point, width: f64, height: f64 },
+}
+
+impl Shape {
+    fn area(self) -> f64 {
+        match self {
+            Shape.Circle { radius, .. } => 3.14159 * radius * radius,
+            Shape.Rect { width, height, .. } => width * height,
+        }
+    }
+}
+
+enum ParseError { Empty, BadNumber }
+
+fn parse_radius(text: String) -> Result[f64, ParseError] {
+    if text.is_empty() { return Err(ParseError.Empty); }
+    match text.parse_f64() {
+        Some(v) => Ok(v),
+        None => Err(ParseError.BadNumber),
+    }
+}
+
+fn total_area(shapes: List[Shape]) -> f64 {
+    var sum = 0.0;
+    for s in shapes { sum += s.area(); }
+    sum
+}
+
+fn main() -> Result[(), ParseError] !io !alloc {
+    let r = parse_radius("2.0")?;
+    let shapes = [
+        Shape.Circle { center: Point { x: 0.0, y: 0.0 }, radius: r },
+        Shape.Rect { origin: Point { x: 0.0, y: 0.0 }, width: 3.0, height: 4.0 },
+    ];
+    io.println("共 {shapes.len()} 个图形，总面积 {total_area(shapes):.2}");
+    io.println("再算一次：{total_area(shapes):.2}");
+    Ok(())
+}

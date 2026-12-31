@@ -1,0 +1,5 @@
+// case: check-error
+// spec: §11.1
+// expect: diagnostic: E0701
+// s0: yes
+fn main() { let p: *u8 = 0 as *u8; }

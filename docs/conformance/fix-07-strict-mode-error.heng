@@ -1,0 +1,8 @@
+// case: check-error
+// spec: §7.1
+// expect: diagnostic: E0501 (strict)
+// s0: yes
+#[strict]
+fn consume(take s: String) -> usize { s.len() }
+#[strict]
+fn main() !alloc { let s = "衡"; let n = consume(s); let m = s.len(); }

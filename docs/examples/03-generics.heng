@@ -1,0 +1,26 @@
+// 示例 03：泛型与 trait 约束（擦除+字典传递，SPEC §5.6）
+import std.io;
+
+struct Score { value: i64 }
+
+impl Ord for Score {
+    fn cmp(self, other: Self) -> Ordering {
+        self.value.cmp(other.value)
+    }
+}
+
+fn max[T: Ord](a: T, b: T) -> T {
+    if a.cmp(b) == Ordering.Less { b } else { a }
+}
+
+fn sort_in_place[T: Ord](mut xs: List[T]) {
+    xs.sort();
+}
+
+fn main() !io !alloc {
+    let best = max(Score { value: 3 }, Score { value: 7 });
+    io.println("最高分 = {best.value}");
+    var xs = [3, 1, 2];
+    sort_in_place(xs);
+    io.println("排序后：{xs[0]} {xs[1]} {xs[2]}");
+}

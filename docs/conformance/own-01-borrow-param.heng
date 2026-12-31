@@ -1,0 +1,7 @@
+// case: run
+// spec: §6.2
+// expect: stdout: 衡 衡
+// s0: yes
+import std.io;
+fn len_of(s: String) -> usize { s.len() }
+fn main() !io !alloc { let s = "衡"; io.println("{s} {s}"); }

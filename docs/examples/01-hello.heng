@@ -1,0 +1,12 @@
+// 示例 01：Hello —— L1 入门，看不见所有权（SPEC §4、§12.1）
+import std.io;
+
+fn greet(name: String) -> String {
+    "你好，{name}！"
+}
+
+fn main() !io {
+    let who = "衡";
+    io.println(greet(who));
+    io.println("再打一次招呼：{greet(who)}");
+}

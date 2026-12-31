@@ -1,0 +1,6 @@
+// case: check-error
+// spec: §3
+// expect: diagnostic: E0300
+// s0: yes
+struct P { x: i64 }
+fn main() { if P { x: 1 }.x == 1 {} }

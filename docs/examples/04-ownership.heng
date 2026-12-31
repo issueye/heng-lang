@@ -1,0 +1,44 @@
+// 示例 04：所有权三规则演示（SPEC §6.1–§6.4）
+import std.io;
+import std.fs;
+
+// 规则 2：借用只是临时看 —— 默认参数借，调用后仍归调用方
+fn shout(s: String) -> String {
+    "{s}！"
+}
+
+// mut 参数：临时改，改动对调用方可见
+fn append_all(mut xs: List[i64], v: i64) {
+    xs.push(v);
+}
+
+// take 参数：交出所有权，资源在此释放
+fn archive(take f: fs.File) -> Result[(), io.Error] !io {
+    f.sync()?;
+    Ok(())
+}
+
+// 规则 3：共享要显式 —— 唯一写法 Shared[T]
+struct Node {
+    value: i64,
+    next: Option[Shared[Node]],
+}
+
+fn main() -> Result[(), io.Error] !io !alloc {
+    let msg = "衡";
+    io.println(shout(msg));
+    io.println("msg 还在：{msg}");
+
+    var xs = [1, 2];
+    append_all(xs, 3);
+    io.println("xs 长度 {xs.len()}");
+
+    let a = Shared.new(Node { value: 1, next: None });
+    let b = Shared.new(Node { value: 2, next: Some(a) });
+    io.println("b.next = {b.next.unwrap().value}");
+
+    let f = fs.File.create("archive.tmp")?;
+    archive(f);
+    // 此后再用 f 会报 E0501（File 不可克隆，自动化解档③）
+    Ok(())
+}

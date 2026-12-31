@@ -1,0 +1,8 @@
+// case: check-error
+// spec: §7.2-A1
+// expect: diagnostic: E0501
+// s0: yes
+import std.io;
+import std.fs;
+fn archive(take f: fs.File) {}
+fn main() -> Result[(), io.Error] !io { let f = fs.File.open("x")?; archive(f); f.sync()?; Ok(()) }

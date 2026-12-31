@@ -1,0 +1,38 @@
+// 示例 05：自动化解触发例（SPEC §7.2）
+// 构建报告（heng build --report-autofix）应列出下方标注的插入点；
+// 严格模式（--strict-ownership）下档②处转为报错。
+import std.io;
+
+fn consume(take s: String) -> usize {
+    s.len()
+}
+
+fn main() !io !alloc {
+    // A1 use-after-take：String 为 COW，自动克隆（档①）
+    let name = "衡语言";
+    let n = consume(name);
+    io.println("{name} 的字节长度是 {n}");
+
+    // A4 返回局部：闭包/函数内借用别名自动提升为拥有值（档①）
+    let greeting = make_greeting();
+    io.println(greeting);
+
+    // A7 迭代时修改：快照迭代，COW 缓冲区共享（档①，写入时复制档②提示）
+    var xs = [1, 2, 3];
+    for x in xs {
+        if x == 2 { xs.push(4); }
+    }
+    io.println("xs 最终长度 {xs.len()}");
+
+    // A2 借用冲突：只读借用与 mut 修改重叠，只读侧快照（COW 档①）
+    var ys = [10, 20, 30];
+    let view = ys.span();
+    ys.push(40);
+    io.println("快照长度 {view.len()}，ys 长度 {ys.len()}");
+}
+
+fn make_greeting() -> String {
+    let base = "你好";
+    let alias = base;
+    alias
+}

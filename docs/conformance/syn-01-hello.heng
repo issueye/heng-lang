@@ -1,0 +1,6 @@
+// case: run
+// spec: §12.1
+// expect: stdout: hi
+// s0: yes
+import std.io;
+fn main() !io { io.println("hi"); }

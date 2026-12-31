@@ -1,0 +1,7 @@
+// case: autofix
+// spec: §7.2-A8
+// expect: autofix: shared tier2; stdout: 1
+// s0: yes
+import std.io;
+import std.task;
+fn main() !io !alloc { let v = Shared.new(1); let h = task.spawn(|| v.get()); io.println("{h.join().unwrap()}"); }

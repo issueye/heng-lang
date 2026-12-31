@@ -1,0 +1,6 @@
+// case: check-error
+// spec: §5.4
+// expect: diagnostic: E0401
+// s0: yes
+struct S { view: Span[i64] }
+fn main() {}

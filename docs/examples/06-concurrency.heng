@@ -1,0 +1,22 @@
+// 示例 06：结构化任务 + channel（SPEC §9）
+import std.io;
+import std.chan;
+import std.task;
+
+fn pipeline() -> i64 !alloc {
+    let (tx, rx) = Channel.bounded[i64](16);
+    var sum = 0;
+    task.scope(|s| {
+        s.spawn(|| {
+            for i in 0..100 { tx.send(i).unwrap(); }
+        });
+        while let Some(v) = rx.recv() {
+            sum += v;
+        }
+    });
+    sum
+}
+
+fn main() !io !alloc {
+    io.println("0..100 之和 = {pipeline()}");
+}

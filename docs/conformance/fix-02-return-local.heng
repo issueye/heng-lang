@@ -1,0 +1,7 @@
+// case: autofix
+// spec: §7.2-A4
+// expect: autofix: clone tier1; stdout: 你好
+// s0: yes
+import std.io;
+fn make() -> String { let base = "你好"; let alias = base; alias }
+fn main() !io !alloc { io.println(make()); }

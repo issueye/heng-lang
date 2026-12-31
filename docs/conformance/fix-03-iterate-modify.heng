@@ -1,0 +1,6 @@
+// case: autofix
+// spec: §7.2-A7
+// expect: autofix: snapshot tier1; stdout: 4
+// s0: yes
+import std.io;
+fn main() !io !alloc { var xs = [1, 2, 3]; for x in xs { if x == 2 { xs.push(4); } } io.println("{xs.len()}"); }

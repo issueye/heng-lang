@@ -1,0 +1,6 @@
+// case: autofix
+// spec: §7.2-A2
+// expect: autofix: snapshot tier1; stdout: 3 4
+// s0: yes
+import std.io;
+fn main() !io !alloc { var ys = [10, 20, 30]; let view = ys.span(); ys.push(40); io.println("{view.len()} {ys.len()}"); }

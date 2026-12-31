@@ -1,0 +1,7 @@
+// case: run
+// spec: §8.2
+// expect: stdout: 3
+// s0: yes
+import std.io;
+pub fn add(a: i64, b: i64) -> i64 pure { a + b }
+fn main() !io { io.println("{add(1, 2)}"); }

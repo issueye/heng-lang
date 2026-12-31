@@ -1,0 +1,5 @@
+// case: check-error
+// spec: §5.2
+// expect: diagnostic: E0200
+// s0: yes
+fn main() { let x: i64 = "s"; }

@@ -1,0 +1,10 @@
+// case: autofix
+// spec: §7.2-A5
+// expect: autofix: clone tier2; stdout: 衡
+// s0: yes
+import std.io;
+fn make() -> fn() -> String !alloc {
+    let s = "衡";
+    || s
+}
+fn main() !io !alloc { io.println(make()()); }

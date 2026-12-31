@@ -1,0 +1,6 @@
+// case: check-error
+// spec: §6.6
+// expect: diagnostic: E0405
+// s0: yes
+struct S { inner: S }
+fn main() {}

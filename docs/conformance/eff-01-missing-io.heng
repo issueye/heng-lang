@@ -1,0 +1,7 @@
+// case: check-error
+// spec: §8.2
+// expect: diagnostic: E0601
+// s0: yes
+import std.io;
+pub fn f() { io.println("x"); }
+fn main() {}

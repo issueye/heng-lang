@@ -1,0 +1,7 @@
+// case: run
+// spec: §2.5
+// expect: stdout: ok
+// s0: yes
+import std.io;
+/* 外 /* 内 */ 仍注释 */
+fn main() !io { io.println("ok"); } // 行注释
