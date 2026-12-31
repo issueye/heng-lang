@@ -1,63 +1,257 @@
+#define _POSIX_C_SOURCE 200809L
 #include "heng_rt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <math.h>
+#include <unistd.h>
+
+/* ---------------- panic / unwinding ---------------- */
+static HgPanicFrame *g_panic_top;
+static char g_panic_msg[512];
+static char g_panic_file[256];
+static int g_panic_line, g_panic_col;
+static bool g_panic_active;
+
+static void panic_store(const char *file, int line, int col, const char *msg) {
+    if (g_panic_active) return; /* keep the original panic during unwinding */
+    g_panic_active = true;
+    snprintf(g_panic_msg, sizeof g_panic_msg, "%s", msg ? msg : "panic");
+    snprintf(g_panic_file, sizeof g_panic_file, "%s", file ? file : "<unknown>");
+    g_panic_line = line;
+    g_panic_col = col;
+}
+static void panic_finish(void) {
+    fprintf(stderr, "panic: %s\n  --> %s:%d:%d\n",
+            g_panic_msg, g_panic_file, g_panic_line, g_panic_col);
+    exit(101);
+}
+void hg_panic_push(HgPanicFrame *frame) {
+    frame->prev = g_panic_top;
+    g_panic_top = frame;
+}
+void hg_panic_pop(HgPanicFrame *frame) {
+    if (g_panic_top == frame) g_panic_top = frame->prev;
+}
+void hg_panic_rethrow(void) {
+    if (g_panic_top) longjmp(g_panic_top->buf, 1);
+    panic_finish();
+}
+void hg_panic_at(const char *file, int line, int col, const char *msg) {
+    panic_store(file, line, col, msg);
+    if (g_panic_top) longjmp(g_panic_top->buf, 1);
+    panic_finish();
+}
+void hg_panic_msg_at(const char *file, int line, int col, HgString msg) {
+    char buf[512];
+    size_t n = msg.len < sizeof buf - 1 ? msg.len : sizeof buf - 1;
+    if (msg.data) memcpy(buf, msg.data, n);
+    buf[n] = 0;
+    hg_string_drop(msg);
+    hg_panic_at(file, line, col, buf);
+}
+void hg_panic(const char *msg) { hg_panic_at("<runtime>", 0, 0, msg); }
 
 static void *xmalloc(size_t n) {
     void *p = malloc(n ? n : 1);
     if (!p) hg_panic("out of memory");
     return p;
 }
-void hg_panic(const char *msg) {
-    fprintf(stderr, "panic: %s\n", msg);
-    exit(101);
+static void *xrealloc(void *p, size_t n) {
+    void *q = realloc(p, n ? n : 1);
+    if (!q) hg_panic("out of memory");
+    return q;
 }
-static HgString string_from_parts(const char *data, size_t len) {
-    HgString s;
-    s.data = xmalloc(len + 1);
-    memcpy(s.data, data, len);
-    s.data[len] = 0;
-    s.len = len;
+
+/* ---------------- String / Bytes COW ---------------- */
+static HgStrBuf *strbuf_new(size_t cap) {
+    HgStrBuf *b = xmalloc(sizeof *b + cap + 1);
+    b->rc = 1;
+    b->len = 0;
+    b->cap = cap;
+    b->data[0] = 0;
+    return b;
+}
+static HgString string_wrap(HgStrBuf *b) {
+    HgString s = { b ? b->data : (char *)"", b ? b->len : 0, b };
     return s;
 }
-HgString hg_string_from_cstr(const char *s) { return string_from_parts(s, strlen(s)); }
+HgString hg_string_new(void) { return string_wrap(NULL); }
+HgString hg_string_from_parts(const char *data, size_t len) {
+    if (len == 0) return string_wrap(NULL);
+    HgStrBuf *b = strbuf_new(len);
+    memcpy(b->data, data, len);
+    b->len = len;
+    b->data[len] = 0;
+    return string_wrap(b);
+}
+HgString hg_string_from_cstr(const char *s) { return hg_string_from_parts(s, strlen(s)); }
+HgString hg_string_clone(HgString s) {
+    if (s.buf) s.buf->rc++;
+    return string_wrap(s.buf);
+}
+void hg_string_drop(HgString s) {
+    if (s.buf && --s.buf->rc == 0) free(s.buf);
+}
+void hg_string_ensure_unique(HgString *s) {
+    if (!s->buf) {
+        s->buf = strbuf_new(16);
+        *s = string_wrap(s->buf);
+        return;
+    }
+    if (s->buf->rc > 1) {
+        HgStrBuf *b = strbuf_new(s->buf->len > 16 ? s->buf->len : 16);
+        memcpy(b->data, s->buf->data, s->buf->len);
+        b->len = s->buf->len;
+        b->data[b->len] = 0;
+        s->buf->rc--;
+        s->buf = b;
+    }
+    *s = string_wrap(s->buf);
+}
+static void string_reserve(HgString *s, size_t extra) {
+    hg_string_ensure_unique(s);
+    size_t need = s->buf->len + extra;
+    if (need > s->buf->cap) {
+        size_t cap = s->buf->cap ? s->buf->cap : 16;
+        while (cap < need) cap *= 2;
+        s->buf = xrealloc(s->buf, sizeof *s->buf + cap + 1);
+        s->buf->cap = cap;
+    }
+    *s = string_wrap(s->buf);
+}
+void hg_string_push_str(HgString *s, HgString other) {
+    if (other.len == 0) { hg_string_ensure_unique(s); return; }
+    /* other may alias *s: snapshot length/data before reserve reallocates */
+    size_t olen = other.len;
+    bool alias = other.buf && other.buf == s->buf;
+    string_reserve(s, olen);
+    const char *src = alias ? s->buf->data : other.data;
+    memcpy(s->buf->data + s->buf->len, src, olen);
+    s->buf->len += olen;
+    s->buf->data[s->buf->len] = 0;
+    *s = string_wrap(s->buf);
+}
+void hg_string_push_char(HgString *s, int32_t cp) {
+    char buf[8];
+    HgString tmp = hg_string_from_char(cp);
+    size_t n = tmp.len;
+    memcpy(buf, tmp.data, n);
+    hg_string_drop(tmp);
+    string_reserve(s, n);
+    memcpy(s->buf->data + s->buf->len, buf, n);
+    s->buf->len += n;
+    s->buf->data[s->buf->len] = 0;
+    *s = string_wrap(s->buf);
+}
+void hg_string_clear(HgString *s) {
+    hg_string_ensure_unique(s);
+    s->buf->len = 0;
+    s->buf->data[0] = 0;
+    *s = string_wrap(s->buf);
+}
 HgString hg_string_concat(HgString a, HgString b) {
-    HgString s;
-    s.len = a.len + b.len;
-    s.data = xmalloc(s.len + 1);
-    memcpy(s.data, a.data, a.len);
-    memcpy(s.data + a.len, b.data, b.len);
-    s.data[s.len] = 0;
-    return s;
+    if (a.len == 0) return hg_string_clone(b);
+    if (b.len == 0) return hg_string_clone(a);
+    HgStrBuf *buf = strbuf_new(a.len + b.len);
+    memcpy(buf->data, a.data, a.len);
+    memcpy(buf->data + a.len, b.data, b.len);
+    buf->len = a.len + b.len;
+    buf->data[buf->len] = 0;
+    return string_wrap(buf);
 }
 HgString hg_string_concat2(HgString a, HgString b, bool drop_a, bool drop_b) {
     HgString s = hg_string_concat(a, b);
-    if (drop_a) free(a.data);
-    if (drop_b) free(b.data);
+    if (drop_a) hg_string_drop(a);
+    if (drop_b) hg_string_drop(b);
     return s;
 }
-HgString hg_string_from_i64(int64_t v) {
-    char buf[32]; snprintf(buf, sizeof buf, "%lld", (long long)v);
-    return hg_string_from_cstr(buf);
+HgString hg_string_slice(HgString s, size_t start, size_t end,
+                         const char *file, int line, int col) {
+    if (start > end || end > s.len)
+        hg_panic_at(file, line, col, "slice out of bounds");
+    return hg_string_from_parts(s.data + start, end - start);
 }
-HgString hg_string_from_u64(uint64_t v) {
-    char buf[32]; snprintf(buf, sizeof buf, "%llu", (unsigned long long)v);
-    return hg_string_from_cstr(buf);
+size_t hg_string_len(HgString s) { return s.len; }
+bool hg_string_is_empty(HgString s) { return s.len == 0; }
+bool hg_string_eq(HgString a, HgString b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);
 }
-HgString hg_string_from_f64(double v, const char *fmt) {
-    char buf[128];
-    if (fmt && fmt[0] == '.' ) {
-        int prec = atoi(fmt + 1);
-        snprintf(buf, sizeof buf, "%.*f", prec, v);
-    } else if (fmt && fmt[0] == '>') {
+bool hg_string_contains(HgString s, HgString needle) {
+    if (needle.len == 0) return true;
+    if (needle.len > s.len) return false;
+    for (size_t i = 0; i + needle.len <= s.len; i++)
+        if (memcmp(s.data + i, needle.data, needle.len) == 0) return true;
+    return false;
+}
+bool hg_parse_f64(HgString s, double *out) {
+    if (s.len == 0) return false;
+    char *end = NULL;
+    double v = strtod(s.data, &end);
+    if (end != s.data + s.len) return false;
+    *out = v;
+    return true;
+}
+int32_t hg_utf8_decode(const char *data, size_t len, size_t *advance) {
+    if (len == 0) { *advance = 0; return -1; }
+    const unsigned char *p = (const unsigned char *)data;
+    if (p[0] < 0x80) { *advance = 1; return p[0]; }
+    int n; uint32_t cp;
+    if ((p[0] & 0xE0) == 0xC0) { n = 2; cp = p[0] & 0x1F; }
+    else if ((p[0] & 0xF0) == 0xE0) { n = 3; cp = p[0] & 0x0F; }
+    else if ((p[0] & 0xF8) == 0xF0) { n = 4; cp = p[0] & 0x07; }
+    else { *advance = 1; return 0xFFFD; }
+    if ((size_t)n > len) { *advance = len; return 0xFFFD; }
+    for (int i = 1; i < n; i++) {
+        if ((p[i] & 0xC0) != 0x80) { *advance = 1; return 0xFFFD; }
+        cp = (cp << 6) | (p[i] & 0x3F);
+    }
+    *advance = (size_t)n;
+    return (int32_t)cp;
+}
+
+/* formatting */
+static HgString format_int(const char *fmt, bool is_signed, int64_t sv, uint64_t uv) {
+    char buf[160];
+    if (fmt && strcmp(fmt, "x") == 0) {
+        snprintf(buf, sizeof buf, "%llx", (unsigned long long)uv);
+    } else if (fmt && fmt[0] == '0' && fmt[1]) {
         int width = atoi(fmt + 1);
-        snprintf(buf, sizeof buf, "%*g", width, v);
+        if (is_signed) snprintf(buf, sizeof buf, "%0*lld", width, (long long)sv);
+        else snprintf(buf, sizeof buf, "%0*llu", width, (unsigned long long)uv);
+    } else if (fmt && (fmt[0] == '>' || fmt[0] == '<')) {
+        int width = atoi(fmt + 1);
+        char num[64];
+        if (is_signed) snprintf(num, sizeof num, "%lld", (long long)sv);
+        else snprintf(num, sizeof num, "%llu", (unsigned long long)uv);
+        if (fmt[0] == '>') snprintf(buf, sizeof buf, "%*s", width, num);
+        else snprintf(buf, sizeof buf, "%-*s", width, num);
+    } else if (is_signed) snprintf(buf, sizeof buf, "%lld", (long long)sv);
+    else snprintf(buf, sizeof buf, "%llu", (unsigned long long)uv);
+    return hg_string_from_cstr(buf);
+}
+HgString hg_string_from_i64(int64_t v) { return format_int(NULL, true, v, (uint64_t)v); }
+HgString hg_string_from_i64_fmt(int64_t v, const char *fmt) { return format_int(fmt, true, v, (uint64_t)v); }
+HgString hg_string_from_u64(uint64_t v) { return format_int(NULL, false, 0, v); }
+HgString hg_string_from_u64_fmt(uint64_t v, const char *fmt) { return format_int(fmt, false, 0, v); }
+HgString hg_string_from_f64(double v, const char *fmt) {
+    char buf[192];
+    if (fmt && fmt[0] == '.') {
+        snprintf(buf, sizeof buf, "%.*f", atoi(fmt + 1), v);
+    } else if (fmt && fmt[0] == '>') {
+        char num[128]; snprintf(num, sizeof num, "%g", v);
+        snprintf(buf, sizeof buf, "%*s", atoi(fmt + 1), num);
+    } else if (fmt && fmt[0] == '<') {
+        char num[128]; snprintf(num, sizeof num, "%g", v);
+        snprintf(buf, sizeof buf, "%-*s", atoi(fmt + 1), num);
+    } else if (fmt && fmt[0] == '0' && fmt[1]) {
+        snprintf(buf, sizeof buf, "%0*g", atoi(fmt + 1), v);
     } else if (fmt && strcmp(fmt, "x") == 0) {
         snprintf(buf, sizeof buf, "%llx", (unsigned long long)v);
     } else {
         snprintf(buf, sizeof buf, "%g", v);
-        if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'n')) /* nan/inf */
+        if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'n') && !strchr(buf, 'i'))
             strncat(buf, ".0", sizeof buf - strlen(buf) - 1);
     }
     return hg_string_from_cstr(buf);
@@ -70,52 +264,354 @@ HgString hg_string_from_char(int32_t cp) {
     else if (c < 0x800) { buf[n++] = (char)(0xC0 | (c >> 6)); buf[n++] = (char)(0x80 | (c & 63)); }
     else if (c < 0x10000) { buf[n++] = (char)(0xE0 | (c >> 12)); buf[n++] = (char)(0x80 | ((c >> 6) & 63)); buf[n++] = (char)(0x80 | (c & 63)); }
     else { buf[n++] = (char)(0xF0 | (c >> 18)); buf[n++] = (char)(0x80 | ((c >> 12) & 63)); buf[n++] = (char)(0x80 | ((c >> 6) & 63)); buf[n++] = (char)(0x80 | (c & 63)); }
-    return string_from_parts(buf, (size_t)n);
+    return hg_string_from_parts(buf, (size_t)n);
 }
-size_t hg_string_len(HgString s) { return s.len; }
-bool hg_string_is_empty(HgString s) { return s.len == 0; }
-bool hg_string_eq(HgString a, HgString b) {
-    return a.len == b.len && memcmp(a.data, b.data, a.len) == 0;
+HgString hg_string_pad(HgString s, const char *fmt) {
+    if (!fmt || (fmt[0] != '>' && fmt[0] != '<')) return s;
+    int width = atoi(fmt + 1);
+    if (width <= 0 || (size_t)width <= s.len) return s;
+    size_t pad = (size_t)width - s.len;
+    HgStrBuf *b = strbuf_new((size_t)width);
+    if (fmt[0] == '>') {
+        memset(b->data, ' ', pad);
+        memcpy(b->data + pad, s.data, s.len);
+    } else {
+        memcpy(b->data, s.data, s.len);
+        memset(b->data + s.len, ' ', pad);
+    }
+    b->len = (size_t)width;
+    b->data[b->len] = 0;
+    hg_string_drop(s);
+    return string_wrap(b);
 }
-void hg_string_drop(HgString s) { free(s.data); }
-bool hg_parse_f64(HgString s, double *out) {
-    if (s.len == 0) return false;
-    char *end = NULL;
-    double v = strtod(s.data, &end);
-    if (end != s.data + s.len) return false;
-    *out = v;
+HgString hg_string_debug(HgString s) {
+    HgString out = hg_string_from_cstr("\"");
+    for (size_t i = 0; i < s.len; i++) {
+        char c = s.data[i];
+        const char *esc = c == '"' ? "\\\"" : c == '\\' ? "\\\\" :
+                          c == '\n' ? "\\n" : c == '\r' ? "\\r" : c == '\t' ? "\\t" : NULL;
+        if (esc) hg_string_push_str(&out, (HgString){ (char *)esc, strlen(esc), NULL });
+        else hg_string_push_str(&out, (HgString){ &c, 1, NULL });
+    }
+    hg_string_push_str(&out, (HgString){ (char *)"\"", 1, NULL });
+    return out;
+}
+
+/* ---------------- List COW ---------------- */
+static HgList list_wrap(HgListBuf *b) {
+    HgList l = { b ? b->items : NULL, b ? b->len : 0, b ? b->cap : 0, b };
+    return l;
+}
+static HgListBuf *listbuf_new(size_t cap, size_t elem_size, HgCloneFn clone, HgDropFn drop) {
+    HgListBuf *b = xmalloc(sizeof *b);
+    b->rc = 1; b->len = 0; b->cap = cap;
+    b->elem_size = elem_size; b->clone_elem = clone; b->drop_elem = drop;
+    b->items = cap ? xmalloc(cap * sizeof(void *)) : NULL;
+    return b;
+}
+HgList hg_list_new(void) { return list_wrap(NULL); }
+HgList hg_list_new_typed(size_t elem_size, HgCloneFn clone, HgDropFn drop) {
+    return list_wrap(listbuf_new(0, elem_size, clone, drop));
+}
+HgList hg_list_clone(HgList l) {
+    if (l.buf) l.buf->rc++;
+    return list_wrap(l.buf);
+}
+static void listbuf_free(HgListBuf *b) {
+    for (size_t i = 0; i < b->len; i++) {
+        if (b->drop_elem) b->drop_elem(b->items[i]);
+        free(b->items[i]);
+    }
+    free(b->items);
+    free(b);
+}
+void hg_list_drop(HgList l) {
+    if (l.buf && --l.buf->rc == 0) listbuf_free(l.buf);
+}
+void hg_list_ensure_unique(HgList *l) {
+    if (!l->buf) {
+        l->buf = listbuf_new(0, 0, NULL, NULL);
+        *l = list_wrap(l->buf);
+        return;
+    }
+    if (l->buf->rc > 1) {
+        HgListBuf *old = l->buf;
+        HgListBuf *b = listbuf_new(old->cap, old->elem_size, old->clone_elem, old->drop_elem);
+        b->len = old->len;
+        for (size_t i = 0; i < old->len; i++) {
+            b->items[i] = xmalloc(old->elem_size ? old->elem_size : 1);
+            memcpy(b->items[i], old->items[i], old->elem_size);
+            if (b->clone_elem) b->clone_elem(b->items[i]);
+        }
+        old->rc--;
+        l->buf = b;
+    }
+    *l = list_wrap(l->buf);
+}
+void hg_list_push_copy(HgList *list, const void *elem, size_t elem_size) {
+    if (!list->buf) {
+        list->buf = listbuf_new(8, elem_size, NULL, NULL);
+        *list = list_wrap(list->buf);
+    } else {
+        hg_list_ensure_unique(list);
+        if (list->buf->elem_size == 0) list->buf->elem_size = elem_size;
+    }
+    HgListBuf *b = list->buf;
+    if (b->len == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 8;
+        b->items = xrealloc(b->items, b->cap * sizeof(void *));
+    }
+    void *copy = xmalloc(elem_size ? elem_size : 1);
+    memcpy(copy, elem, elem_size);
+    b->items[b->len++] = copy;
+    *list = list_wrap(b);
+}
+void *hg_list_get_at(HgList list, size_t i, const char *file, int line, int col) {
+    if (i >= list.len) hg_panic_at(file, line, col, "index out of bounds");
+    return list.items[i];
+}
+void *hg_list_get(HgList list, size_t i) { return hg_list_get_at(list, i, "<runtime>", 0, 0); }
+void *hg_list_get_opt(HgList list, size_t i) {
+    return i < list.len ? list.items[i] : NULL;
+}
+size_t hg_list_len(HgList list) { return list.len; }
+bool hg_list_is_empty(HgList list) { return list.len == 0; }
+HgSpan hg_list_span(HgList list) {
+    /* Span over boxed elements: data is void** array, elem_size = sizeof(void*) */
+    HgSpan s = { list.items, list.len, sizeof(void *) };
+    return s;
+}
+HgSpan hg_string_span(HgString s) {
+    HgSpan sp = { s.data, s.len, 1 };
+    return sp;
+}
+void *hg_span_get_at(HgSpan span, size_t i, const char *file, int line, int col) {
+    if (i >= span.len) hg_panic_at(file, line, col, "index out of bounds");
+    return (char *)span.data + i * span.elem_size;
+}
+void *hg_span_get_opt(HgSpan span, size_t i) {
+    return i < span.len ? (char *)span.data + i * span.elem_size : NULL;
+}
+HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
+                     const char *file, int line, int col) {
+    if (start > end || end > span.len)
+        hg_panic_at(file, line, col, "slice out of bounds");
+    HgSpan s = { (char *)span.data + start * span.elem_size, end - start, span.elem_size };
+    return s;
+}
+
+/* ---------------- Shared ---------------- */
+typedef struct { size_t rc; size_t elem_size; HgDropFn drop_elem; char data[]; } HgSharedBox;
+void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem) {
+    HgSharedBox *b = xmalloc(sizeof *b + elem_size);
+    b->rc = 1; b->elem_size = elem_size; b->drop_elem = drop_elem;
+    memcpy(b->data, elem, elem_size);
+    return b;
+}
+void *hg_shared_new(const void *elem, size_t elem_size) {
+    return hg_shared_new_typed(elem, elem_size, NULL);
+}
+void *hg_shared_clone(void *p) {
+    if (p) ((HgSharedBox *)p)->rc++;
+    return p;
+}
+void hg_shared_drop(void *p) {
+    if (!p) return;
+    HgSharedBox *b = p;
+    if (--b->rc == 0) {
+        if (b->drop_elem) b->drop_elem(b->data);
+        free(b);
+    }
+}
+void *hg_shared_data(void *p) { return p ? ((HgSharedBox *)p)->data : NULL; }
+
+/* ---------------- checked arithmetic ---------------- */
+#define HG_CHECKED_IMPL(T, NAME, SIGNED, BITS) \
+    T hg_checked_add_##NAME(T a, T b, const char *f, int l, int c) { \
+        T r; if (__builtin_add_overflow(a, b, &r)) hg_panic_at(f, l, c, "overflow"); return r; } \
+    T hg_checked_sub_##NAME(T a, T b, const char *f, int l, int c) { \
+        T r; if (__builtin_sub_overflow(a, b, &r)) hg_panic_at(f, l, c, "overflow"); return r; } \
+    T hg_checked_mul_##NAME(T a, T b, const char *f, int l, int c) { \
+        T r; if (__builtin_mul_overflow(a, b, &r)) hg_panic_at(f, l, c, "overflow"); return r; } \
+    T hg_checked_div_##NAME(T a, T b, const char *f, int l, int c) { \
+        if (b == 0) hg_panic_at(f, l, c, "division by zero"); \
+        if (SIGNED && a == (T)((uint64_t)1 << (BITS - 1)) && b == (T)-1) \
+            hg_panic_at(f, l, c, "overflow"); \
+        return (T)(a / b); } \
+    T hg_checked_mod_##NAME(T a, T b, const char *f, int l, int c) { \
+        if (b == 0) hg_panic_at(f, l, c, "division by zero"); \
+        if (SIGNED && a == (T)((uint64_t)1 << (BITS - 1)) && b == (T)-1) return 0; \
+        return (T)(a % b); } \
+    T hg_checked_neg_##NAME(T a, const char *f, int l, int c) { \
+        if (SIGNED && a == (T)((uint64_t)1 << (BITS - 1))) hg_panic_at(f, l, c, "overflow"); \
+        if (!SIGNED && a != 0) hg_panic_at(f, l, c, "overflow"); \
+        return (T)(-a); } \
+    T hg_checked_shl_##NAME(T a, int64_t b, const char *f, int l, int c) { \
+        if (b < 0 || b >= BITS) hg_panic_at(f, l, c, "shift out of bounds"); \
+        if (SIGNED) { __int128 r = (__int128)a << b; \
+            __int128 lo = -((__int128)1 << (BITS - 1)); \
+            __int128 hi = (((__int128)1 << (BITS - 1)) - 1); \
+            if (r < lo || r > hi) hg_panic_at(f, l, c, "overflow"); \
+            return (T)r; } \
+        unsigned __int128 r = (unsigned __int128)(uint64_t)a << b; \
+        if (r > (unsigned __int128)(((unsigned __int128)1 << BITS) - 1)) \
+            hg_panic_at(f, l, c, "overflow"); \
+        return (T)r; } \
+    T hg_checked_shr_##NAME(T a, int64_t b, const char *f, int l, int c) { \
+        if (b < 0 || b >= BITS) hg_panic_at(f, l, c, "shift out of bounds"); \
+        return (T)(a >> b); }
+HG_CHECKED_IMPL(int64_t, i64, 1, 64)
+HG_CHECKED_IMPL(int32_t, i32, 1, 32)
+HG_CHECKED_IMPL(int16_t, i16, 1, 16)
+HG_CHECKED_IMPL(int8_t, i8, 1, 8)
+HG_CHECKED_IMPL(uint64_t, u64, 0, 64)
+HG_CHECKED_IMPL(uint32_t, u32, 0, 32)
+HG_CHECKED_IMPL(uint16_t, u16, 0, 16)
+HG_CHECKED_IMPL(uint8_t, u8, 0, 8)
+#undef HG_CHECKED_IMPL
+
+void hg_elem_clone_string(void *elem) { *(HgString *)elem = hg_string_clone(*(HgString *)elem); }
+void hg_elem_drop_string(void *elem) { hg_string_drop(*(HgString *)elem); }
+void hg_elem_clone_list(void *elem) { *(HgList *)elem = hg_list_clone(*(HgList *)elem); }
+void hg_elem_drop_list(void *elem) { hg_list_drop(*(HgList *)elem); }
+void hg_elem_clone_shared(void *elem) { *(void **)elem = hg_shared_clone(*(void **)elem); }
+void hg_elem_drop_shared(void *elem) { hg_shared_drop(*(void **)elem); }
+
+/* ---------------- io primitives ---------------- */
+void hg_print(HgString s) { if (s.len) fwrite(s.data, 1, s.len, stdout); }
+void hg_println(HgString s) { hg_print(s); fputc('\n', stdout); }
+void hg_println_owned(HgString s, bool drop) {
+    hg_println(s);
+    if (drop) hg_string_drop(s);
+}
+void hg_eprintln(HgString s) {
+    if (s.len) fwrite(s.data, 1, s.len, stderr);
+    fputc('\n', stderr);
+}
+void hg_rt_print(HgString s) { hg_print(s); }
+void hg_rt_println(HgString s) { hg_println(s); }
+void hg_rt_eprintln(HgString s) { hg_eprintln(s); }
+
+static bool set_err(HgString *err_msg, int64_t *err_code) {
+    int e = errno;
+    *err_code = e;
+    *err_msg = hg_string_from_cstr(strerror(e));
+    return false;
+}
+bool hg_rt_read_line(HgString *out, HgString *err_msg, int64_t *err_code) {
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n = getline(&line, &cap, stdin);
+    if (n < 0) {
+        free(line);
+        if (feof(stdin)) {
+            *err_code = 0;
+            *err_msg = hg_string_from_cstr("end of input");
+            return false;
+        }
+        return set_err(err_msg, err_code);
+    }
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
+    *out = hg_string_from_parts(line, (size_t)n);
+    free(line);
     return true;
 }
 
-HgList hg_list_new(void) { HgList l = { NULL, 0, 0 }; return l; }
-void hg_list_push_copy(HgList *list, const void *elem, size_t elem_size) {
-    if (list->len == list->cap) {
-        list->cap = list->cap ? list->cap * 2 : 8;
-        list->items = realloc(list->items, list->cap * sizeof(void *));
-        if (!list->items) hg_panic("out of memory");
+/* ---------------- file registry (handles are small integers) ---------------- */
+#define HG_MAX_FILES 256
+static FILE *g_files[HG_MAX_FILES];
+static FILE *file_of(int64_t handle) {
+    if (handle <= 0 || handle > HG_MAX_FILES) return NULL;
+    return g_files[handle - 1];
+}
+bool hg_rt_file_open(HgString path, bool create, int64_t *out_handle,
+                     HgString *err_msg, int64_t *err_code) {
+    FILE *fp = fopen(path.data, create ? "wb" : "rb");
+    if (!fp) return set_err(err_msg, err_code);
+    for (int i = 0; i < HG_MAX_FILES; i++) {
+        if (!g_files[i]) {
+            g_files[i] = fp;
+            *out_handle = i + 1;
+            return true;
+        }
     }
-    void *copy = xmalloc(elem_size);
-    memcpy(copy, elem, elem_size);
-    list->items[list->len++] = copy;
+    fclose(fp);
+    *err_code = 0;
+    *err_msg = hg_string_from_cstr("too many open files");
+    return false;
 }
-void *hg_list_get(HgList list, size_t i) {
-    if (i >= list.len) hg_panic("index out of bounds");
-    return list.items[i];
+static bool read_all(FILE *fp, HgString *out, HgString *err_msg, int64_t *err_code) {
+    HgString s = hg_string_new();
+    char chunk[8192];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, fp)) > 0)
+        hg_string_push_str(&s, (HgString){ chunk, n, NULL });
+    if (ferror(fp)) {
+        hg_string_drop(s);
+        return set_err(err_msg, err_code);
+    }
+    *out = s;
+    return true;
 }
-size_t hg_list_len(HgList list) { return list.len; }
-void hg_list_drop(HgList list) {
-    for (size_t i = 0; i < list.len; i++) free(list.items[i]);
-    free(list.items);
+bool hg_rt_file_read_to_string(int64_t handle, HgString *out,
+                               HgString *err_msg, int64_t *err_code) {
+    FILE *fp = file_of(handle);
+    if (!fp) {
+        *err_code = 0;
+        *err_msg = hg_string_from_cstr("file is closed");
+        return false;
+    }
+    return read_all(fp, out, err_msg, err_code);
 }
-void *hg_shared_new(const void *elem, size_t elem_size) {
-    void *copy = xmalloc(elem_size);
-    memcpy(copy, elem, elem_size);
-    return copy;
+bool hg_rt_file_write(int64_t handle, HgString data, uint64_t *out_written,
+                      HgString *err_msg, int64_t *err_code) {
+    FILE *fp = file_of(handle);
+    if (!fp) {
+        *err_code = 0;
+        *err_msg = hg_string_from_cstr("file is closed");
+        return false;
+    }
+    size_t n = data.len ? fwrite(data.data, 1, data.len, fp) : 0;
+    *out_written = n;
+    if (n != data.len) return set_err(err_msg, err_code);
+    return true;
 }
-void hg_print(HgString s) { fwrite(s.data, 1, s.len, stdout); }
-void hg_println(HgString s) { fwrite(s.data, 1, s.len, stdout); fputc('\n', stdout); }
-void hg_println_owned(HgString s, bool drop) {
-    hg_println(s);
-    if (drop) free(s.data);
+bool hg_rt_file_sync(int64_t handle, HgString *err_msg, int64_t *err_code) {
+    FILE *fp = file_of(handle);
+    if (!fp) {
+        *err_code = 0;
+        *err_msg = hg_string_from_cstr("file is closed");
+        return false;
+    }
+    if (fflush(fp) != 0) return set_err(err_msg, err_code);
+    if (fsync(fileno(fp)) != 0) return set_err(err_msg, err_code);
+    return true;
 }
-void hg_eprintln(HgString s) { fwrite(s.data, 1, s.len, stderr); fputc('\n', stderr); }
+bool hg_rt_file_close(int64_t handle, HgString *err_msg, int64_t *err_code) {
+    FILE *fp = file_of(handle);
+    if (!fp) return true; /* idempotent: deinit after explicit close is fine */
+    g_files[handle - 1] = NULL;
+    if (fclose(fp) != 0) return set_err(err_msg, err_code);
+    return true;
+}
+bool hg_rt_fs_read_to_string(HgString path, HgString *out,
+                             HgString *err_msg, int64_t *err_code) {
+    FILE *fp = fopen(path.data, "rb");
+    if (!fp) return set_err(err_msg, err_code);
+    bool ok = read_all(fp, out, err_msg, err_code);
+    fclose(fp);
+    return ok;
+}
+bool hg_rt_fs_write_string(HgString path, HgString data,
+                           HgString *err_msg, int64_t *err_code) {
+    FILE *fp = fopen(path.data, "wb");
+    if (!fp) return set_err(err_msg, err_code);
+    size_t n = data.len ? fwrite(data.data, 1, data.len, fp) : 0;
+    bool ok = n == data.len;
+    if (!ok) set_err(err_msg, err_code);
+    if (fclose(fp) != 0 && ok) ok = set_err(err_msg, err_code);
+    return ok;
+}
+bool hg_rt_fs_exists(HgString path) {
+    return access(path.data, F_OK) == 0;
+}

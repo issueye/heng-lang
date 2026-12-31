@@ -1,39 +1,167 @@
 #ifndef HENG_RT_H
 #define HENG_RT_H
 /* Runtime ABI: contract between seed codegen and generated C (M1-PLAN §2).
-   Changes must stay in sync with stage1. */
+   Changes must stay in sync with stage1.
+
+   S3 COW representation: HgString/HgList values are small headers pointing at
+   a reference-counted buffer. Copying a value shares the buffer (clone =
+   retain); the first mutation through a place calls *_ensure_unique, which
+   copies the buffer (cloning elements for lists) when it is shared, giving
+   value semantics. `data`/`items`+`len` are cached views of the buffer at
+   the time this header was produced; after a COW mutation only the mutated
+   place's header is refreshed, aliases keep viewing their snapshot buffer. */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <setjmp.h>
 
-typedef struct { char *data; size_t len; } HgString;   /* UTF-8, NUL-terminated */
-typedef struct { void **items; size_t len, cap; } HgList; /* boxed elements */
+typedef struct HgStrBuf {
+    size_t rc;
+    size_t len;
+    size_t cap;        /* capacity of data[] excluding NUL */
+    char data[];
+} HgStrBuf;
+typedef struct { char *data; size_t len; HgStrBuf *buf; } HgString; /* UTF-8, NUL-terminated; Bytes shares layout */
 
+typedef void (*HgCloneFn)(void *elem);  /* retain/clone nested owned fields in place */
+typedef void (*HgDropFn)(void *elem);   /* drop nested owned fields in place */
+typedef struct HgListBuf {
+    size_t rc;
+    size_t len;
+    size_t cap;
+    size_t elem_size;
+    HgCloneFn clone_elem;
+    HgDropFn drop_elem;
+    void **items;      /* boxed elements, each elem_size bytes */
+} HgListBuf;
+typedef struct { void **items; size_t len; size_t cap; HgListBuf *buf; } HgList;
+
+/* Borrowed view (Span[T]); data points into a String/List buffer. */
+typedef struct { void *data; size_t len; size_t elem_size; } HgSpan;
+
+/* ---- panic + unwinding ----
+   Generated functions push a frame; hg_panic_* longjmps to the innermost
+   frame, whose cleanup label runs defer/drop guards, then rethrows.
+   With no frame, the panic is printed and the process exits 101. */
+typedef struct HgPanicFrame {
+    jmp_buf buf;
+    struct HgPanicFrame *prev;
+} HgPanicFrame;
+void hg_panic_push(HgPanicFrame *frame);
+void hg_panic_pop(HgPanicFrame *frame);
+void hg_panic_rethrow(void); /* after cleanup: propagate to next frame or exit 101 */
+void hg_panic(const char *msg);
+void hg_panic_at(const char *file, int line, int col, const char *msg);
+void hg_panic_msg_at(const char *file, int line, int col, HgString msg); /* takes ownership */
+
+/* ---- String / Bytes (COW) ---- */
+HgString hg_string_new(void);
 HgString hg_string_from_cstr(const char *s);
-HgString hg_string_concat(HgString a, HgString b);
+HgString hg_string_from_parts(const char *data, size_t len);
+HgString hg_string_clone(HgString s);          /* retain shared buffer */
+void hg_string_drop(HgString s);               /* release; frees at rc 0 */
+void hg_string_ensure_unique(HgString *s);     /* COW: copy buffer if shared */
+HgString hg_string_concat(HgString a, HgString b); /* borrows inputs */
 HgString hg_string_concat2(HgString a, HgString b, bool drop_a, bool drop_b);
+void hg_string_push_str(HgString *s, HgString other); /* borrows other */
+void hg_string_push_char(HgString *s, int32_t cp);
+void hg_string_clear(HgString *s);
+HgString hg_string_slice(HgString s, size_t start, size_t end,
+                         const char *file, int line, int col); /* byte range, panics OOB */
 HgString hg_string_from_i64(int64_t v);
+HgString hg_string_from_i64_fmt(int64_t v, const char *fmt);
 HgString hg_string_from_u64(uint64_t v);
+HgString hg_string_from_u64_fmt(uint64_t v, const char *fmt);
 HgString hg_string_from_f64(double v, const char *fmt); /* fmt: NULL/.2/>10/04/x/? */
 HgString hg_string_from_bool(bool v);
 HgString hg_string_from_char(int32_t cp);
+HgString hg_string_pad(HgString s, const char *fmt); /* width/align spec; takes ownership */
+HgString hg_string_debug(HgString s);                /* quoted+escaped; borrows */
 size_t hg_string_len(HgString s);
 bool hg_string_is_empty(HgString s);
 bool hg_string_eq(HgString a, HgString b);
-void hg_string_drop(HgString s);
+bool hg_string_contains(HgString s, HgString needle);
 bool hg_parse_f64(HgString s, double *out);
+int32_t hg_utf8_decode(const char *data, size_t len, size_t *advance); /* -1 at end/invalid */
 
+/* ---- List (COW) ---- */
 HgList hg_list_new(void);
-void hg_list_push_copy(HgList *list, const void *elem, size_t elem_size);
-void *hg_list_get(HgList list, size_t i); /* panics on OOB */
+HgList hg_list_new_typed(size_t elem_size, HgCloneFn clone_elem, HgDropFn drop_elem);
+HgList hg_list_clone(HgList l);                /* retain shared buffer */
+void hg_list_drop(HgList l);                   /* release; drops elements at rc 0 */
+void hg_list_ensure_unique(HgList *l);         /* COW: copy buffer+clone elements if shared */
+void hg_list_push_copy(HgList *list, const void *elem, size_t elem_size); /* takes ownership of *elem contents */
+void *hg_list_get(HgList list, size_t i);      /* panics on OOB (no location) */
+void *hg_list_get_at(HgList list, size_t i, const char *file, int line, int col);
+void *hg_list_get_opt(HgList list, size_t i);  /* NULL on OOB */
 size_t hg_list_len(HgList list);
-void hg_list_drop(HgList list);
+bool hg_list_is_empty(HgList list);
+HgSpan hg_list_span(HgList list);
+HgSpan hg_string_span(HgString s);             /* Span[u8] over bytes */
+void *hg_span_get_at(HgSpan span, size_t i, const char *file, int line, int col);
+void *hg_span_get_opt(HgSpan span, size_t i);
+HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
+                     const char *file, int line, int col);
 
+/* ---- Shared (reference-counted box; Weak/cycle collection land later) ---- */
 void *hg_shared_new(const void *elem, size_t elem_size);
+void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem);
+void *hg_shared_clone(void *p);
+void hg_shared_drop(void *p);
+void *hg_shared_data(void *p);
+
+/* ---- checked integer arithmetic (panic with location, SPEC §12.2) ---- */
+#define HG_CHECKED_DECL(T, NAME) \
+    T hg_checked_add_##NAME(T a, T b, const char *f, int l, int c); \
+    T hg_checked_sub_##NAME(T a, T b, const char *f, int l, int c); \
+    T hg_checked_mul_##NAME(T a, T b, const char *f, int l, int c); \
+    T hg_checked_div_##NAME(T a, T b, const char *f, int l, int c); \
+    T hg_checked_mod_##NAME(T a, T b, const char *f, int l, int c); \
+    T hg_checked_neg_##NAME(T a, const char *f, int l, int c); \
+    T hg_checked_shl_##NAME(T a, int64_t b, const char *f, int l, int c); \
+    T hg_checked_shr_##NAME(T a, int64_t b, const char *f, int l, int c)
+HG_CHECKED_DECL(int64_t, i64);
+HG_CHECKED_DECL(int32_t, i32);
+HG_CHECKED_DECL(int16_t, i16);
+HG_CHECKED_DECL(int8_t, i8);
+HG_CHECKED_DECL(uint64_t, u64);
+HG_CHECKED_DECL(uint32_t, u32);
+HG_CHECKED_DECL(uint16_t, u16);
+HG_CHECKED_DECL(uint8_t, u8);
+#undef HG_CHECKED_DECL
+
+/* element callbacks for List[T] COW clone/drop of common element types */
+void hg_elem_clone_string(void *elem);
+void hg_elem_drop_string(void *elem);
+void hg_elem_clone_list(void *elem);
+void hg_elem_drop_list(void *elem);
+void hg_elem_clone_shared(void *elem);
+void hg_elem_drop_shared(void *elem);
+
+/* ---- io primitives (std Heng wrappers live in lib/std) ---- */
 void hg_print(HgString s);
 void hg_println(HgString s);
 void hg_println_owned(HgString s, bool drop);
 void hg_eprintln(HgString s);
-void hg_panic(const char *msg);
+
+/* ---- std intrinsics called from lib/std Heng wrappers (__rt_*) ----
+   Fallible ops return bool; on false, *err_msg (owned) + *err_code are set. */
+void hg_rt_print(HgString s);
+void hg_rt_println(HgString s);
+void hg_rt_eprintln(HgString s);
+bool hg_rt_read_line(HgString *out, HgString *err_msg, int64_t *err_code);
+bool hg_rt_file_open(HgString path, bool create, int64_t *out_handle,
+                     HgString *err_msg, int64_t *err_code);
+bool hg_rt_file_read_to_string(int64_t handle, HgString *out,
+                               HgString *err_msg, int64_t *err_code);
+bool hg_rt_file_write(int64_t handle, HgString data, uint64_t *out_written,
+                      HgString *err_msg, int64_t *err_code);
+bool hg_rt_file_sync(int64_t handle, HgString *err_msg, int64_t *err_code);
+bool hg_rt_file_close(int64_t handle, HgString *err_msg, int64_t *err_code); /* idempotent */
+bool hg_rt_fs_read_to_string(HgString path, HgString *out,
+                             HgString *err_msg, int64_t *err_code);
+bool hg_rt_fs_write_string(HgString path, HgString data,
+                           HgString *err_msg, int64_t *err_code);
+bool hg_rt_fs_exists(HgString path);
 
 #endif
