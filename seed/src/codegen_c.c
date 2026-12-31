@@ -26,6 +26,8 @@ typedef struct Binding {
     char *ty;
     bool mut_param;    /* C value is a pointer to caller's place */
     char *guard;       /* cleanup guard for owned binding, or NULL */
+    bool cell;         /* shared capture cell: cname is data pointer expr */
+    char *cell_cname;  /* hoisted cell handle variable */
 } Binding;
 
 typedef struct {
@@ -69,11 +71,16 @@ typedef struct {
 } Gen;
 
 static void emit(Gen *g, const char *fmt, ...) {
-    char tmp[8192];
     va_list ap; va_start(ap, fmt);
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_list aq; va_copy(aq, ap);
+    int need = vsnprintf(NULL, 0, fmt, aq);
+    va_end(aq);
+    if (need < 0) { va_end(ap); return; }
+    char *tmp = malloc((size_t)need + 1);
+    if (!tmp) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
+    vsnprintf(tmp, (size_t)need + 1, fmt, ap);
     va_end(ap);
-    size_t n = strlen(tmp);
+    size_t n = (size_t)need;
     if (g->len + n + 1 > g->cap) {
         g->cap = (g->len + n + 1) * 2 + 4096;
         g->buf = realloc(g->buf, g->cap);
@@ -81,13 +88,21 @@ static void emit(Gen *g, const char *fmt, ...) {
     }
     memcpy(g->buf + g->len, tmp, n + 1);
     g->len += n;
+    free(tmp);
 }
 static char *arena_printf(Gen *g, const char *fmt, ...) {
-    char tmp[4096];
     va_list ap; va_start(ap, fmt);
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_list aq; va_copy(aq, ap);
+    int need = vsnprintf(NULL, 0, fmt, aq);
+    va_end(aq);
+    if (need < 0) { va_end(ap); return hg_arena_strdup(g->arena, ""); }
+    char *tmp = malloc((size_t)need + 1);
+    if (!tmp) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
+    vsnprintf(tmp, (size_t)need + 1, fmt, ap);
     va_end(ap);
-    return hg_arena_strdup(g->arena, tmp);
+    char *out = hg_arena_strdup(g->arena, tmp);
+    free(tmp);
+    return out;
 }
 static void unsupported(Gen *g, HgNode *n, const char *what) {
     if (!g->failed)
@@ -172,6 +187,7 @@ static char *repr_ty(Gen *g, const char *ty) {
         return repr_ty(g, hg_arena_strdup(g->arena, buf));
     }
     if (strncmp(ty, "dyn ", 4) == 0) return hg_arena_strdup(g->arena, "dyn");
+    if (strncmp(ty, "fn(", 3) == 0) return hg_arena_strdup(g->arena, "fn");
     {
         char base[128]; hg_type_base(ty, base, sizeof base);
         HgNode *decl = hg_decl_lookup(base);
@@ -182,7 +198,11 @@ static char *repr_ty(Gen *g, const char *ty) {
     char base[128]; hg_type_base(ty, base, sizeof base);
     if (strcmp(base, "List") == 0 || strcmp(base, "Option") == 0 ||
         strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
-        strcmp(base, "Span") == 0) {
+        strcmp(base, "Weak") == 0 || strcmp(base, "Mutex") == 0 ||
+        strcmp(base, "Boxed") == 0 || strcmp(base, "Map") == 0 ||
+        strcmp(base, "Set") == 0 || strcmp(base, "Deque") == 0 ||
+        strcmp(base, "Sender") == 0 || strcmp(base, "Receiver") == 0 ||
+        strcmp(base, "JoinHandle") == 0 || strcmp(base, "Span") == 0) {
         char a[256] = "?"; ty_arg(ty, 0, a, sizeof a);
         return arena_printf(g, "%s[%s]", base, repr_ty(g, a));
     }
@@ -319,13 +339,16 @@ static const char *c_type(Gen *g, const char *ty) {
         return "HgList";
     if (strcmp(base, "Span") == 0) return "HgSpan";
     if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
-        strcmp(base, "Weak") == 0)
+        strcmp(base, "Weak") == 0 || strcmp(base, "Mutex") == 0 ||
+        strcmp(base, "Boxed") == 0 || strcmp(base, "Sender") == 0 ||
+        strcmp(base, "Receiver") == 0 || strcmp(base, "JoinHandle") == 0 ||
+        strcmp(base, "Scope") == 0 || strcmp(base, "Channel") == 0)
         return "void *";
     if (strcmp(base, "Option") == 0 || strcmp(base, "Result") == 0)
         return arena_printf(g, "Hg_%s", mangle(g, repr_ty(g, ty)));
     if (ty[0] == '*') return "void *";
     if (ty[0] == '(') return arena_printf(g, "Hg_Tuple_%s", mangle(g, repr_ty(g, ty)));
-    if (strncmp(ty, "fn(", 3) == 0) return "void *"; /* closures: E0901 at use */
+    if (strncmp(ty, "fn(", 3) == 0 || strcmp(ty, "fn") == 0) return "HgClosure";
     HgNode *decl = hg_decl_lookup(base);
     if (decl && (decl->kind == ND_STRUCT || decl->kind == ND_ENUM))
         return hg_arena_strdup(g->arena, base);
@@ -347,10 +370,12 @@ static const char *checked_suffix(const char *ty) {
 static bool decl_has_deinit(const char *base) {
     return hg_method_lookup(base, "deinit") != NULL;
 }
+static const char *stored_field_ty(Gen *g, HgNode *decl, HgNode *field);
 static bool is_droppable_rec(Gen *g, const char *ty, int depth) {
     if (!ty || depth > 16) return false;
     if (is_var_ty(g, ty) || strcmp(ty, "Box") == 0) return true;
     if (strncmp(ty, "dyn ", 4) == 0) return true;
+    if (strncmp(ty, "fn(", 3) == 0 || strcmp(ty, "fn") == 0) return true;
     if (ty[0] == '(') {
         /* tuple: droppable if any element is */
         const char *q = ty + 1; int d = 0; const char *start = q;
@@ -374,8 +399,13 @@ static bool is_droppable_rec(Gen *g, const char *ty, int depth) {
     }
     if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0) return true;
     char base[128]; hg_type_base(ty, base, sizeof base);
-    if (strcmp(base, "List") == 0 || strcmp(base, "Shared") == 0 ||
-        strcmp(base, "SyncShared") == 0 || strcmp(base, "Span") == 0)
+    if (strcmp(base, "List") == 0 || strcmp(base, "Map") == 0 ||
+        strcmp(base, "Set") == 0 || strcmp(base, "Deque") == 0 ||
+        strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
+        strcmp(base, "Weak") == 0 || strcmp(base, "Mutex") == 0 ||
+        strcmp(base, "Boxed") == 0 || strcmp(base, "Sender") == 0 ||
+        strcmp(base, "Receiver") == 0 || strcmp(base, "JoinHandle") == 0 ||
+        strcmp(base, "Span") == 0)
         return true; /* Span retains COW buffer via owner (S5 snapshot) */
     if (strcmp(base, "Option") == 0 || strcmp(base, "Result") == 0) {
         char a[256];
@@ -389,7 +419,7 @@ static bool is_droppable_rec(Gen *g, const char *ty, int depth) {
         for (size_t i = 0; i < decl->kids.len; i++) {
             HgNode *f = hg_node_kid(decl, i);
             if (f->kind == ND_FIELD &&
-                is_droppable_rec(g, hg_type_string(g->arena, hg_node_kid(f, 0)), depth + 1))
+                is_droppable_rec(g, stored_field_ty(g, decl, f), depth + 1))
                 return true;
         }
     }
@@ -400,7 +430,7 @@ static bool is_droppable_rec(Gen *g, const char *ty, int depth) {
             for (size_t j = 0; j < v->kids.len; j++) {
                 HgNode *f = hg_node_kid(v, j);
                 if (f->kind == ND_FIELD &&
-                    is_droppable_rec(g, hg_type_string(g->arena, hg_node_kid(f, 0)), depth + 1))
+                    is_droppable_rec(g, stored_field_ty(g, decl, f), depth + 1))
                     return true;
             }
         }
@@ -411,22 +441,206 @@ static bool is_droppable(Gen *g, const char *ty) { return is_droppable_rec(g, ty
 static char *clone_fn(Gen *g, const char *ty) {
     if (is_var_ty(g, ty) || strcmp(ty, "Box") == 0) return hg_arena_strdup(g->arena, "hg_box_retain");
     if (strncmp(ty, "dyn ", 4) == 0) return hg_arena_strdup(g->arena, "hg_dyn_clone");
+    if (strncmp(ty, "fn(", 3) == 0 || strcmp(ty, "fn") == 0)
+        return hg_arena_strdup(g->arena, "hg_closure_clone");
+    {
+        char base[128]; hg_type_base(ty, base, sizeof base);
+        if (strcmp(base, "Weak") == 0) return hg_arena_strdup(g->arena, "hg_weak_clone");
+        if (strcmp(base, "Mutex") == 0) return hg_arena_strdup(g->arena, "hg_mutex_clone");
+    }
     return arena_printf(g, "hg_clone_%s", mangle(g, repr_ty(g, ty)));
 }
 static char *drop_fn(Gen *g, const char *ty) {
     if (is_var_ty(g, ty) || strcmp(ty, "Box") == 0) return hg_arena_strdup(g->arena, "hg_box_release");
     if (strncmp(ty, "dyn ", 4) == 0) return hg_arena_strdup(g->arena, "hg_dyn_drop");
+    if (strncmp(ty, "fn(", 3) == 0 || strcmp(ty, "fn") == 0)
+        return hg_arena_strdup(g->arena, "hg_closure_drop");
+    {
+        char base[128]; hg_type_base(ty, base, sizeof base);
+        if (strcmp(base, "Weak") == 0) return hg_arena_strdup(g->arena, "hg_weak_drop");
+        if (strcmp(base, "Mutex") == 0) return hg_arena_strdup(g->arena, "hg_mutex_drop");
+    }
     return arena_printf(g, "hg_drop_%s", mangle(g, repr_ty(g, ty)));
 }
 static char *clone_elem_fn(Gen *g, const char *ty) {
     if (is_var_ty(g, ty) || strcmp(ty, "Box") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_box");
     if (strncmp(ty, "dyn ", 4) == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_dyn");
+    if (strncmp(ty, "fn(", 3) == 0 || strcmp(ty, "fn") == 0)
+        return hg_arena_strdup(g->arena, "hg_elem_clone_closure");
+    {
+        char base[128]; hg_type_base(ty, base, sizeof base);
+        if (strcmp(base, "Weak") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_weak");
+        if (strcmp(base, "Mutex") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_mutex");
+    }
     return is_droppable(g, ty) ? arena_printf(g, "hg_clone_elem_%s", mangle(g, repr_ty(g, ty))) : NULL;
 }
 static char *drop_elem_fn(Gen *g, const char *ty) {
     if (is_var_ty(g, ty) || strcmp(ty, "Box") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_box");
     if (strncmp(ty, "dyn ", 4) == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_dyn");
+    if (strncmp(ty, "fn(", 3) == 0 || strcmp(ty, "fn") == 0)
+        return hg_arena_strdup(g->arena, "hg_elem_drop_closure");
+    {
+        char base[128]; hg_type_base(ty, base, sizeof base);
+        if (strcmp(base, "Weak") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_weak");
+        if (strcmp(base, "Mutex") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_mutex");
+    }
     return is_droppable(g, ty) ? arena_printf(g, "hg_drop_elem_%s", mangle(g, repr_ty(g, ty))) : NULL;
+}
+
+
+/* ---- fn type parsing / recursive boxing / tracing (S6) ---- */
+static bool parse_fn_ty_gen(const char *ty, char params[][256], int *convs,
+                            int *nparams, char *ret, size_t ret_cap) {
+    *nparams = 0;
+    snprintf(ret, ret_cap, "()");
+    if (!ty || strncmp(ty, "fn(", 3) != 0) return false;
+    const char *p = ty + 3;
+    int depth = 0;
+    const char *start = p;
+    const char *close = NULL;
+    for (const char *q = p; *q; q++) {
+        if (*q == '(' || *q == '[') depth++;
+        else if (*q == ')' || *q == ']') {
+            if (depth == 0 && *q == ')') { close = q; break; }
+            depth--;
+        } else if (*q == ',' && depth == 0) {
+            if (*nparams < 8) {
+                char raw[256];
+                snprintf(raw, sizeof raw, "%.*s", (int)(q - start), start);
+                const char *v = raw;
+                convs[*nparams] = 0;
+                if (strncmp(v, "mut ", 4) == 0) { convs[*nparams] = 1; v += 4; }
+                else if (strncmp(v, "take ", 5) == 0) { convs[*nparams] = 2; v += 5; }
+                snprintf(params[*nparams], 256, "%s", v);
+                (*nparams)++;
+            }
+            start = q + 1;
+        }
+    }
+    if (!close) return false;
+    if (close > start && *nparams < 8) {
+        char raw[256];
+        snprintf(raw, sizeof raw, "%.*s", (int)(close - start), start);
+        const char *v = raw;
+        convs[*nparams] = 0;
+        if (strncmp(v, "mut ", 4) == 0) { convs[*nparams] = 1; v += 4; }
+        else if (strncmp(v, "take ", 5) == 0) { convs[*nparams] = 2; v += 5; }
+        snprintf(params[*nparams], 256, "%s", v);
+        (*nparams)++;
+    }
+    if (strncmp(close + 1, "->", 2) == 0) {
+        snprintf(ret, ret_cap, "%s", close + 3);
+        for (;;) {
+            char *bang = strrchr(ret, '!');
+            if (!bang || bang == ret) break;
+            bool eff = bang[1] != 0;
+            for (const char *q = bang + 1; *q; q++)
+                if (!isalpha((unsigned char)*q) && *q != '_') eff = false;
+            if (!eff) break;
+            *bang = 0;
+        }
+    }
+    return true;
+}
+static bool contains_unboxed_self_gen(const char *ty, const char *base) {
+    if (strcmp(ty, base) == 0) return true;
+    char fb[128]; hg_type_base(ty, fb, sizeof fb);
+    static const char *heap[] = {"List","Map","Set","Deque","Shared",
+        "SyncShared","Weak","Span","Channel","Sender","Receiver",NULL};
+    for (int i = 0; heap[i]; i++) if (strcmp(fb, heap[i]) == 0) return false;
+    if (strncmp(ty, "fn(", 3) == 0 || strncmp(ty, "dyn ", 4) == 0) return false;
+    if (strcmp(fb, "Option") == 0 || strcmp(fb, "Result") == 0) {
+        char a[256];
+        for (int i = 0; i < 2; i++)
+            if (ty_arg(ty, i, a, sizeof a) && contains_unboxed_self_gen(a, base))
+                return true;
+        return false;
+    }
+    if (ty[0] == '(') {
+        const char *q = ty + 1; int d = 0; const char *start = q;
+        if (*q == ')') return false;
+        for (;; q++) {
+            if (*q == '[' || *q == '(') d++;
+            else if (*q == ']' || *q == ')') {
+                if (d == 0) {
+                    char e[256];
+                    snprintf(e, sizeof e, "%.*s", (int)(q - start), start);
+                    return contains_unboxed_self_gen(e, base);
+                }
+                d--;
+            } else if (*q == ',' && d == 0) {
+                char e[256];
+                snprintf(e, sizeof e, "%.*s", (int)(q - start), start);
+                if (contains_unboxed_self_gen(e, base)) return true;
+                start = q + 1;
+            }
+        }
+    }
+    return false;
+}
+/* stored representation of a decl field: recursive fields heap-boxed (A6) */
+static const char *stored_field_ty(Gen *g, HgNode *decl, HgNode *field) {
+    const char *ft = field->kids.len
+        ? hg_type_string(g->arena, hg_node_kid(field, 0)) : "?";
+    if (decl && decl->kind == ND_STRUCT && strcmp(ft, decl->name) == 0)
+        return ft; /* direct self-contain: E0405 in checker */
+    if (decl && contains_unboxed_self_gen(ft, decl->name))
+        return arena_printf(g, "Boxed[%s]", ft);
+    return ft;
+}
+static char *trace_fn_name(Gen *g, const char *ty) {
+    return arena_printf(g, "hg_trace_%s", mangle(g, repr_ty(g, ty)));
+}
+static bool contains_shared_rec(Gen *g, const char *ty, int depth) {
+    if (!ty || depth > 16) return false;
+    if (is_var_ty(g, ty) || strcmp(ty, "Box") == 0) return true;
+    if (strncmp(ty, "dyn ", 4) == 0) return true;
+    if (strncmp(ty, "fn(", 3) == 0 || strcmp(ty, "fn") == 0) return true;
+    char base[128]; hg_type_base(ty, base, sizeof base);
+    if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0)
+        return true;
+    if (strcmp(base, "Weak") == 0) return false;
+    if (strcmp(base, "Mutex") == 0 || strcmp(base, "Boxed") == 0 ||
+        strcmp(base, "List") == 0 || strcmp(base, "Map") == 0 ||
+        strcmp(base, "Set") == 0 || strcmp(base, "Deque") == 0 ||
+        strcmp(base, "Option") == 0 || strcmp(base, "Result") == 0) {
+        char a[256];
+        for (int i = 0; i < 2; i++)
+            if (ty_arg(ty, i, a, sizeof a) && contains_shared_rec(g, a, depth + 1))
+                return true;
+        return false;
+    }
+    if (ty[0] == '(') {
+        for (int i = 0; i < 8; i++) {
+            const char *e = declared_field_ty(g, ty, arena_printf(g, "%d", i));
+            if (!e) break;
+            if (contains_shared_rec(g, e, depth + 1)) return true;
+        }
+        return false;
+    }
+    HgNode *decl = hg_decl_lookup(base);
+    if (decl && (decl->kind == ND_STRUCT || decl->kind == ND_ENUM)) {
+        for (size_t i = 0; i < decl->kids.len; i++) {
+            HgNode *k = hg_node_kid(decl, i);
+            if (k->kind == ND_FIELD && k->kids.len &&
+                contains_shared_rec(g, hg_type_string(g->arena, hg_node_kid(k, 0)), depth + 1))
+                return true;
+            if (k->kind == ND_VARIANT)
+                for (size_t j = 0; j < k->kids.len; j++) {
+                    HgNode *f = hg_node_kid(k, j);
+                    if (f->kind == ND_FIELD && f->kids.len &&
+                        contains_shared_rec(g, hg_type_string(g->arena, hg_node_kid(f, 0)), depth + 1))
+                        return true;
+                }
+        }
+    }
+    return false;
+}
+static bool contains_shared(Gen *g, const char *ty) {
+    return contains_shared_rec(g, ty, 0);
+}
+static char *trace_elem_fn(Gen *g, const char *ty) {
+    return contains_shared(g, ty) ? trace_fn_name(g, ty) : NULL;
 }
 
 /* ---- scopes, bindings, cleanups ---- */
@@ -512,13 +726,30 @@ static void gen_stmt_expr_discard(Gen *g, HgNode *e);
 static void gen_loop(Gen *g, HgNode *e);
 static void gen_assign_expr(Gen *g, const char *target, const char *target_ty,
                             HgNode *n, const char *expected);
-static bool is_place(HgNode *n) {
-    return n->kind == ND_PATH || n->kind == ND_FIELD_ACCESS || n->kind == ND_INDEX;
+static bool is_place(Gen *g, HgNode *n) {
+    if (n->kind == ND_PATH || n->kind == ND_INDEX) return true;
+    if (n->kind == ND_FIELD_ACCESS) {
+        HgNode *obj = hg_node_kid(n, 0);
+        char base[128]; hg_type_base(obj->ty ? obj->ty : "?", base, sizeof base);
+        /* SyncShared field reads are locked snapshots (owned), not places;
+           stored/surface representation conversion also yields owned */
+        if (strcmp(base, "SyncShared") == 0) return false;
+        const char *dty = declared_field_ty(g, obj->ty, n->name);
+        if (dty && n->ty && !repr_equal(g, dty, n->ty)) return false;
+        return true;
+    }
+    return false;
+}
+static bool is_sync_field(HgNode *n) {
+    if (n->kind != ND_FIELD_ACCESS) return false;
+    HgNode *obj = hg_node_kid(n, 0);
+    char base[128]; hg_type_base(obj->ty ? obj->ty : "?", base, sizeof base);
+    return strcmp(base, "SyncShared") == 0;
 }
 /* Emit an owned value: places are cloned (COW retain), temporaries transfer. */
 static void gen_owned(Gen *g, HgNode *n, const char *ty) {
     const char *t = ty ? ty : (n->ty ? n->ty : "?");
-    if (is_place(n) && is_droppable(g, t)) {
+    if (is_place(g, n) && is_droppable(g, t)) {
         emit(g, "%s(", clone_fn(g, t));
         gen_expr(g, n, t);
         emit(g, ")");
@@ -711,20 +942,64 @@ static void gen_convert_temp(Gen *g, const char *temp, const char *src_ty,
         emit(g, "%s; })", r.name);
         return;
     }
+    if (strcmp(dbase, "Boxed") == 0) {
+        char de[256] = "?"; ty_arg(dst_ty, 0, de, sizeof de);
+        Temp et = new_temp(g, de, true);
+        Temp r = new_temp(g, "Box", false);
+        emit(g, "({ %s = ", et.name);
+        gen_convert_temp(g, temp, src_ty, de, n);
+        emit(g, "; ");
+        temp_activate(g, et);
+        emit(g, "%s = hg_recbox_new(&%s, sizeof %s); ", r.name, et.name, et.name);
+        if (et.guard) emit(g, "%s = 0; ", et.guard);
+        emit(g, "%s; })", r.name);
+        return;
+    }
+    if (strcmp(sbase, "Boxed") == 0) {
+        char se[256] = "?"; ty_arg(src_ty, 0, se, sizeof se);
+        Temp et = new_temp(g, se, true);
+        Temp r = new_temp(g, dst_ty, false);
+        emit(g, "({ %s = ", et.name);
+        if (is_droppable(g, se))
+            emit(g, "%s(*(%s *)%s)", clone_fn(g, se), c_type(g, se), temp);
+        else
+            emit(g, "*(%s *)%s", c_type(g, se), temp);
+        emit(g, "; ");
+        temp_activate(g, et);
+        emit(g, "hg_recbox_drop(%s, %s); ",
+             temp, is_droppable(g, se) ? drop_elem_fn(g, se) : "NULL");
+        emit(g, "%s = ", r.name);
+        gen_convert_temp(g, et.name, se, dst_ty, n);
+        emit(g, "; ");
+        if (et.guard) emit(g, "%s = 0; ", et.guard);
+        emit(g, "%s; })", r.name);
+        return;
+    }
     if ((strcmp(sbase, "Shared") == 0 || strcmp(sbase, "SyncShared") == 0) &&
-        strcmp(sbase, dbase) == 0) {
+        (strcmp(dbase, "Shared") == 0 || strcmp(dbase, "SyncShared") == 0)) {
+        char se0[256] = "?", de0[256] = "?";
+        ty_arg(src_ty, 0, se0, sizeof se0);
+        ty_arg(dst_ty, 0, de0, sizeof de0);
+        if (repr_equal(g, se0, de0)) {
+            /* same payload: upgrade in place, identity preserved (A8) */
+            if (strcmp(dbase, "SyncShared") == 0)
+                emit(g, "hg_shared_upgrade_sync(%s)", temp);
+            else
+                emit(g, "%s", temp);
+            return;
+        }
         char se[256] = "?", de[256] = "?";
         ty_arg(src_ty, 0, se, sizeof se);
         ty_arg(dst_ty, 0, de, sizeof de);
         Temp et = new_temp(g, se, true);
         Temp dt = new_temp(g, de, true);
         Temp r = new_temp(g, "Box", false);
-        emit(g, "({ %s = ", et.name);
+        emit(g, "({ hg_shared_lock(%s); %s = ", temp, et.name);
         if (is_droppable(g, se))
             emit(g, "%s(*(%s *)hg_shared_data(%s))", clone_fn(g, se), c_type(g, se), temp);
         else
             emit(g, "*(%s *)hg_shared_data(%s)", c_type(g, se), temp);
-        emit(g, "; ");
+        emit(g, "; hg_shared_unlock(%s); ", temp);
         temp_activate(g, et);
         emit(g, "%s = ", dt.name);
         gen_convert_temp(g, et.name, se, de, n);
@@ -732,8 +1007,10 @@ static void gen_convert_temp(Gen *g, const char *temp, const char *src_ty,
         if (et.guard) emit(g, "%s = 0; ", et.guard);
         temp_activate(g, dt);
         char *df = drop_elem_fn(g, de);
-        emit(g, "%s = hg_shared_new_typed(&%s, sizeof %s, %s); ",
-             r.name, dt.name, dt.name, df ? df : "NULL");
+        char *tf = trace_elem_fn(g, de);
+        emit(g, "%s = hg_shared_new_traced(&%s, sizeof %s, %s, %s, %s); ",
+             r.name, dt.name, dt.name, df ? df : "NULL", tf ? tf : "NULL",
+             strcmp(dbase, "SyncShared") == 0 ? "true" : "false");
         if (dt.guard) emit(g, "%s = 0; ", dt.guard);
         emit(g, "hg_shared_drop(%s); %s; })", temp, r.name);
         return;
@@ -799,7 +1076,7 @@ static void gen_place_ptr(Gen *g, HgNode *n) {
     if (n->kind == ND_INDEX) {
         HgNode *obj = hg_node_kid(n, 0);
         char base[128]; hg_type_base(obj->ty ? obj->ty : "?", base, sizeof base);
-        bool uniq = strcmp(base, "List") == 0 && is_place(obj);
+        bool uniq = strcmp(base, "List") == 0 && is_place(g, obj);
         if (uniq) {
             emit(g, "({ hg_list_ensure_unique(");
             gen_place_ptr(g, obj);
@@ -826,6 +1103,7 @@ typedef struct {
     bool use_temp;
     bool drop_after;
     bool writeback;        /* mut param with representation conversion */
+    bool sync_field;       /* mut SyncShared field: locked writeback */
 } ArgPlan;
 
 static void emit_call_plans(Gen *g, HgNode *call, const char *fn_name,
@@ -896,15 +1174,42 @@ static void emit_call_plans(Gen *g, HgNode *call, const char *fn_name,
                 emit(g, "; ");
                 if (p->temp.guard) emit(g, "%s = 0; ", p->temp.guard);
                 temp_activate(g, wb);
-                if (is_droppable(g, p->node->ty)) {
-                    emit(g, "%s(*(", drop_fn(g, p->node->ty));
+                if (p->sync_field) {
+                    HgNode *obj = hg_node_kid(p->node, 0);
+                    char inner[256] = "?"; ty_arg(obj->ty, 0, inner, sizeof inner);
+                    Temp sh = new_temp(g, obj->ty, true);
+                    emit(g, "%s = ", sh.name);
+                    gen_owned(g, obj, obj->ty);
+                    emit(g, "; ");
+                    temp_activate(g, sh);
+                    emit(g, "hg_shared_lock(%s); ", sh.name);
+                    const char *dty = declared_field_ty(g, obj->ty, p->node->name);
+                    Temp sv = new_temp(g, dty ? dty : p->node->ty, true);
+                    emit(g, "%s = ", sv.name);
+                    gen_convert_temp(g, wb.name, p->node->ty, dty ? dty : p->node->ty, call);
+                    emit(g, "; ");
+                    if (wb.guard) emit(g, "%s = 0; ", wb.guard);
+                    temp_activate(g, sv);
+                    if (is_droppable(g, dty ? dty : p->node->ty))
+                        emit(g, "%s(((%s *)hg_shared_data(%s))->%s); ",
+                             drop_fn(g, dty ? dty : p->node->ty), c_type(g, inner),
+                             sh.name, p->node->name);
+                    emit(g, "((%s *)hg_shared_data(%s))->%s = %s; ",
+                         c_type(g, inner), sh.name, p->node->name, sv.name);
+                    if (sv.guard) emit(g, "%s = 0; ", sv.guard);
+                    emit(g, "hg_shared_unlock(%s); ", sh.name);
+                    temp_drop_now(g, sh, obj->ty);
+                } else {
+                    if (is_droppable(g, p->node->ty)) {
+                        emit(g, "%s(*(", drop_fn(g, p->node->ty));
+                        gen_place_ptr(g, p->node);
+                        emit(g, ")); ");
+                    }
+                    emit(g, "*(");
                     gen_place_ptr(g, p->node);
-                    emit(g, ")); ");
+                    emit(g, ") = %s; ", wb.name);
+                    if (wb.guard) emit(g, "%s = 0; ", wb.guard);
                 }
-                emit(g, "*(");
-                gen_place_ptr(g, p->node);
-                emit(g, ") = %s; ", wb.name);
-                if (wb.guard) emit(g, "%s = 0; ", wb.guard);
             } else if (p->drop_after) {
                 temp_drop_now(g, p->temp, p->ty);
             } else if (p->conv == 2 && p->temp.guard) {
@@ -934,8 +1239,10 @@ static ArgPlan make_plan(Gen *g, HgNode *node, const char *ty, int conv) {
     p.conv = conv;
     bool converted = !repr_equal(g, node->ty, p.ty);
     if (conv == 1 || conv == 3) {
-        p.use_temp = !is_place(node) || converted;
-        p.writeback = converted && is_place(node) && conv == 1;
+        p.sync_field = conv == 1 && is_sync_field(node);
+        p.use_temp = !is_place(g, node) || converted || p.sync_field;
+        p.writeback = conv == 1 && (p.sync_field ||
+                                    (converted && is_place(g, node)));
         p.drop_after = p.use_temp && !p.writeback;
     } else if (conv == 2) {
         p.use_temp = true;
@@ -943,7 +1250,7 @@ static ArgPlan make_plan(Gen *g, HgNode *node, const char *ty, int conv) {
     } else {
         /* S5 snapshot clone inserted by ownership pass: borrow arg that
            conflicts with a mut borrow of the same root gets cloned. */
-        p.use_temp = converted || (!is_place(node) && is_droppable(g, p.ty)) ||
+        p.use_temp = converted || (!is_place(g, node) && is_droppable(g, p.ty)) ||
                      (node->flags & HG_FLAG_AUTOFIX_CLONE) != 0;
         p.drop_after = p.use_temp;
     }
@@ -1086,10 +1393,10 @@ static void gen_string_part(Gen *g, HgNode *part) {
         if (strcmp(ety, "String") == 0 || strcmp(ety, "Bytes") == 0) {
             if (fmt) {
                 emit(g, "hg_string_pad(");
-                if (is_place(e)) { emit(g, "%s(", clone_fn(g, "String")); gen_expr(g, e, NULL); emit(g, ")"); }
+                if (is_place(g, e)) { emit(g, "%s(", clone_fn(g, "String")); gen_expr(g, e, NULL); emit(g, ")"); }
                 else gen_expr(g, e, NULL);
                 emit(g, ", \"%s\")", fmt);
-            } else if (is_place(e)) {
+            } else if (is_place(g, e)) {
                 emit(g, "%s(", clone_fn(g, "String")); gen_expr(g, e, NULL); emit(g, ")");
             } else gen_expr(g, e, NULL);
         } else if (strcmp(ety, "f64") == 0 || strcmp(ety, "f32") == 0) {
@@ -1235,7 +1542,7 @@ static bool gen_trait_dispatch(Gen *g, HgNode *n, HgNode *obj, const char *recv_
     emit(g, ")(");
     if (tm->self_conv == 1) {
         if (is_dyn) emit(g, "&%s.data", recv.name);
-        else if (is_place(obj)) gen_place_ptr(g, obj);
+        else if (is_place(g, obj)) gen_place_ptr(g, obj);
         else emit(g, "&%s", recv.name);
     } else if (is_dyn) {
         emit(g, "%s.data", recv.name);
@@ -1258,7 +1565,7 @@ static bool gen_trait_dispatch(Gen *g, HgNode *n, HgNode *obj, const char *recv_
         else if (plans[i].use_temp && plans[i].conv == 2 && plans[i].temp.guard)
             emit(g, "%s = 0; ", plans[i].temp.guard);
     }
-    if (tm->self_conv == 1 && is_dyn && is_place(obj)) {
+    if (tm->self_conv == 1 && is_dyn && is_place(g, obj)) {
         /* write back possibly-replaced box */
         emit(g, "hg_dyn_drop(*(");
         gen_place_ptr(g, obj);
@@ -1343,19 +1650,30 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
                     return;
                 }
             }
-            if ((strcmp(mod, "Shared") == 0 || strcmp(mod, "SyncShared") == 0) &&
-                strcmp(method, "new") == 0) {
+            if ((strcmp(mod, "Shared") == 0 || strcmp(mod, "SyncShared") == 0 ||
+                 strcmp(mod, "Mutex") == 0) && strcmp(method, "new") == 0) {
                 HgNode *arg = hg_node_kid(n, 1);
                 ArgPlan p = make_plan(g, arg, arg->ty, 2);
                 char *df = drop_elem_fn(g, arg->ty);
+                char *tf = trace_elem_fn(g, arg->ty);
                 emit(g, "({ %s = ", p.temp.name);
                 gen_take_into(g, arg, arg->ty);
                 emit(g, "; ");
                 temp_activate(g, p.temp);
-                emit(g, "void *__sh = hg_shared_new_typed(&%s, sizeof %s, %s); ",
-                     p.temp.name, p.temp.name, df ? df : "NULL");
+                if (strcmp(mod, "Mutex") == 0)
+                    emit(g, "void *__sh = hg_mutex_new_typed(&%s, sizeof %s, %s, %s); ",
+                         p.temp.name, p.temp.name, df ? df : "NULL", tf ? tf : "NULL");
+                else
+                    emit(g, "void *__sh = hg_shared_new_traced(&%s, sizeof %s, %s, %s, %s); ",
+                         p.temp.name, p.temp.name, df ? df : "NULL", tf ? tf : "NULL",
+                         strcmp(mod, "SyncShared") == 0 ? "true" : "false");
                 if (p.temp.guard) emit(g, "%s = 0; ", p.temp.guard);
                 emit(g, "__sh; })");
+                return;
+            }
+            if (strcmp(mod, "task") == 0 || strcmp(mod, "Channel") == 0) {
+                unsupported(g, n, "并发运行时 task/chan（S7）");
+                emit(g, "0");
                 return;
             }
             if (strcmp(mod, "String") == 0 && strcmp(method, "new") == 0) {
@@ -1410,6 +1728,70 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             unsupported(g, n, "dyn 方法分发");
             emit(g, "0");
             return;
+        }
+        /* Shared/SyncShared inner-type method: lock, clone self out,
+           call, write back on mut self, unlock (panic-safe via guard) */
+        if ((strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) &&
+            !hg_method_lookup(base, method) &&
+            strcmp(method, "get") != 0 && strcmp(method, "downgrade") != 0 &&
+            strcmp(method, "clone") != 0 && strcmp(method, "copy") != 0 &&
+            strcmp(method, "with_lock") != 0) {
+            char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
+            char ib[128]; hg_type_base(inner, ib, sizeof ib);
+            HgNode *im = hg_method_lookup(ib, method);
+            if (im) {
+                int self_conv = 0;
+                for (size_t i = 0; i < im->kids.len; i++) {
+                    HgNode *k = hg_node_kid(im, i);
+                    if (k->kind == ND_PARAM && k->name && strcmp(k->name, "self") == 0)
+                        self_conv = (k->flags & HG_FLAG_MUT) ? 1 : (k->flags & HG_FLAG_TAKE) ? 2 : 0;
+                }
+                Temp sh = new_temp(g, recv_ty, true);
+                Temp self_t = new_temp(g, inner, true);
+                bool is_void = !n->ty || strcmp(n->ty, "()") == 0;
+                Temp r = new_temp(g, is_void ? "i64" : n->ty, false);
+                char *lock_guard = register_cleanup(g, arena_printf(g,
+                    "hg_shared_unlock(%s); hg_shared_drop(%s);", sh.name, sh.name));
+                emit(g, "({ %s = ", sh.name);
+                gen_owned(g, obj, recv_ty);
+                emit(g, "; ");
+                temp_activate(g, sh);
+                emit(g, "hg_shared_lock(%s); %s = 1; ", sh.name, lock_guard);
+                emit(g, "%s = ", self_t.name);
+                if (is_droppable(g, inner))
+                    emit(g, "%s(*(%s *)hg_shared_data(%s))", clone_fn(g, inner),
+                         c_type(g, inner), sh.name);
+                else
+                    emit(g, "*(%s *)hg_shared_data(%s)", c_type(g, inner), sh.name);
+                emit(g, "; ");
+                temp_activate(g, self_t);
+                HgNode *self_node = hg_arena_alloc(g->arena, sizeof *self_node);
+                memset(self_node, 0, sizeof *self_node);
+                self_node->kind = ND_PATH;
+                self_node->name = self_t.name;
+                self_node->ty = hg_arena_strdup(g->arena, inner);
+                self_node->span = n->span;
+                if (!is_void) emit(g, "%s = ", r.name);
+                emit_decl_call(g, n, arena_printf(g, "hg_%s_%s", ib, method), im,
+                               self_node, inner, hg_method_impl_lookup(ib, method));
+                emit(g, "; ");
+                if (self_conv == 1) {
+                    if (is_droppable(g, inner))
+                        emit(g, "%s(*(%s *)hg_shared_data(%s)); ",
+                             drop_fn(g, inner), c_type(g, inner), sh.name);
+                    emit(g, "*(%s *)hg_shared_data(%s) = %s; ",
+                         c_type(g, inner), sh.name, self_t.name);
+                    if (self_t.guard) emit(g, "%s = 0; ", self_t.guard);
+                } else if (self_conv == 2) {
+                    if (self_t.guard) emit(g, "%s = 0; ", self_t.guard);
+                } else {
+                    temp_drop_now(g, self_t, inner);
+                }
+                emit(g, "hg_shared_unlock(%s); %s = 0; ", sh.name, lock_guard);
+                temp_drop_now(g, sh, recv_ty);
+                emit(g, "%s; })", is_void ? "0" : r.name);
+                return;
+            }
         }
         /* user/lib method first (File/BufWriter/struct methods) */
         HgNode *m = hg_method_lookup(base, method);
@@ -1485,18 +1867,53 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             emit(g, "(("); gen_expr(g, obj, NULL); emit(g, ").tag == %d)", want);
             return;
         }
+        if ((strcmp(method, "spawn") == 0 && strcmp(base, "Scope") == 0) ||
+            (strcmp(method, "join") == 0 && strcmp(base, "JoinHandle") == 0) ||
+            (strcmp(method, "send") == 0 && strcmp(base, "Sender") == 0) ||
+            (strcmp(method, "recv") == 0 && strcmp(base, "Receiver") == 0)) {
+            unsupported(g, n, "并发运行时 task/chan（S7）");
+            emit(g, "0");
+            return;
+        }
+        if (strcmp(method, "downgrade") == 0 &&
+            (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0)) {
+            emit(g, "hg_weak_new(");
+            gen_owned(g, obj, recv_ty);
+            emit(g, ")");
+            return;
+        }
+        if (strcmp(method, "upgrade") == 0 && strcmp(base, "Weak") == 0) {
+            char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
+            Temp t = new_temp(g, recv_ty, true);
+            Temp r = new_temp(g, n->ty, false);
+            emit(g, "({ %s = ", t.name);
+            gen_owned(g, obj, recv_ty);
+            emit(g, "; ");
+            temp_activate(g, t);
+            emit(g, "void *__up = hg_weak_upgrade(%s); ", t.name);
+            temp_drop_now(g, t, recv_ty);
+            emit(g, "%s = __up ? (%s){ .tag = 1, .val = __up } : (%s){ .tag = 0 }; %s; })",
+                 r.name, c_type(g, n->ty), c_type(g, n->ty), r.name);
+            return;
+        }
         if (strcmp(method, "get") == 0 &&
             (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0)) {
             char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
-            if (is_droppable(g, inner)) {
-                emit(g, "%s(*(%s *)hg_shared_data(", clone_fn(g, inner), c_type(g, inner));
-                gen_expr(g, obj, NULL);
-                emit(g, "))");
-            } else {
-                emit(g, "(*(%s *)hg_shared_data(", c_type(g, inner));
-                gen_expr(g, obj, NULL);
-                emit(g, "))");
-            }
+            Temp t = new_temp(g, recv_ty, true);
+            Temp r = new_temp(g, inner, false);
+            emit(g, "({ %s = ", t.name);
+            gen_owned(g, obj, recv_ty);
+            emit(g, "; ");
+            temp_activate(g, t);
+            emit(g, "hg_shared_lock(%s); %s = ", t.name, r.name);
+            if (is_droppable(g, inner))
+                emit(g, "%s(*(%s *)hg_shared_data(%s))", clone_fn(g, inner),
+                     c_type(g, inner), t.name);
+            else
+                emit(g, "*(%s *)hg_shared_data(%s)", c_type(g, inner), t.name);
+            emit(g, "; hg_shared_unlock(%s); ", t.name);
+            temp_drop_now(g, t, recv_ty);
+            emit(g, "%s; })", r.name);
             return;
         }
         if (strcmp(method, "get") == 0) {
@@ -1718,7 +2135,7 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
                         HgNode *f = hg_node_kid(variant, q);
                         if (f->kind != ND_FIELD) continue;
                         if (fi == i - 1)
-                            fty = f->kids.len ? hg_type_string(g->arena, hg_node_kid(f, 0)) : fty;
+                            fty = f->kids.len ? stored_field_ty(g, decl, f) : fty;
                         fi++;
                     }
                 }
@@ -1799,12 +2216,16 @@ static const char *declared_field_ty(Gen *g, const char *obj_ty, const char *fie
         }
     }
     char base[128]; hg_type_base(obj_ty, base, sizeof base);
+    if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+        char inner[256] = "?"; ty_arg(obj_ty, 0, inner, sizeof inner);
+        return declared_field_ty(g, inner, field);
+    }
     HgNode *decl = hg_decl_lookup(base);
     if (!decl || decl->kind != ND_STRUCT) return NULL;
     for (size_t i = 0; i < decl->kids.len; i++) {
         HgNode *f = hg_node_kid(decl, i);
         if (f->kind == ND_FIELD && strcmp(f->name, field) == 0)
-            return f->kids.len ? hg_type_string(g->arena, hg_node_kid(f, 0)) : NULL;
+            return f->kids.len ? stored_field_ty(g, decl, f) : NULL;
     }
     return NULL;
 }
@@ -1875,7 +2296,7 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
         char base[128]; hg_type_base(obj->ty ? obj->ty : "?", base, sizeof base);
         if (obj->ty && obj->ty[0] == '(') {
             /* tuple field .0 */
-            if (!is_place(obj) && is_droppable(g, obj->ty)) {
+            if (!is_place(g, obj) && is_droppable(g, obj->ty)) {
                 Temp t = new_temp(g, obj->ty, true);
                 Temp r = new_temp(g, n->ty, false);
                 emit(g, "({ %s = ", t.name);
@@ -1923,30 +2344,40 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
         }
         if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
             char inner[256] = "?"; ty_arg(obj->ty, 0, inner, sizeof inner);
-            if (!is_place(obj)) {
-                /* temporary Shared (e.g. unwrap result): own it, copy the
-                   field out, then drop -- otherwise the retain leaks */
-                Temp t = new_temp(g, obj->ty, true);
-                Temp r = new_temp(g, n->ty, false);
-                emit(g, "({ %s = ", t.name);
-                gen_expr(g, obj, NULL);
-                emit(g, "; ");
-                temp_activate(g, t);
-                emit(g, "%s = ", r.name);
-                if (is_droppable(g, n->ty))
-                    emit(g, "%s(((%s *)hg_shared_data(%s))->%s); ",
-                         clone_fn(g, n->ty), c_type(g, inner), t.name, n->name);
-                else
-                    emit(g, "((%s *)hg_shared_data(%s))->%s; ",
-                         c_type(g, inner), t.name, n->name);
-                temp_drop_now(g, t, obj->ty);
-                emit(g, "%s; })", r.name);
-            } else {
+            const char *dty = declared_field_ty(g, obj->ty, n->name);
+            if (!dty) dty = n->ty;
+            bool sync = strcmp(base, "SyncShared") == 0;
+            if (!sync && is_place(g, obj) && repr_equal(g, dty, n->ty)) {
                 emit(g, "((%s *)hg_shared_data(", c_type(g, inner));
                 gen_expr(g, obj, NULL);
                 emit(g, "))->%s", n->name);
+            } else {
+                /* own the handle, copy the field out under the lock
+                   (SyncShared), convert stored -> surface, drop handle */
+                Temp t = new_temp(g, obj->ty, true);
+                Temp ft = new_temp(g, dty, true);
+                Temp r = new_temp(g, n->ty, false);
+                emit(g, "({ %s = ", t.name);
+                gen_owned(g, obj, obj->ty);
+                emit(g, "; ");
+                temp_activate(g, t);
+                emit(g, "hg_shared_lock(%s); %s = ", t.name, ft.name);
+                if (is_droppable(g, dty))
+                    emit(g, "%s(((%s *)hg_shared_data(%s))->%s); ",
+                         clone_fn(g, dty), c_type(g, inner), t.name, n->name);
+                else
+                    emit(g, "((%s *)hg_shared_data(%s))->%s; ",
+                         c_type(g, inner), t.name, n->name);
+                emit(g, "hg_shared_unlock(%s); ", t.name);
+                temp_activate(g, ft);
+                temp_drop_now(g, t, obj->ty);
+                emit(g, "%s = ", r.name);
+                gen_convert_temp(g, ft.name, dty, n->ty, n);
+                emit(g, "; ");
+                if (ft.guard) emit(g, "%s = 0; ", ft.guard);
+                emit(g, "%s; })", r.name);
             }
-        } else if (!is_place(obj) && is_droppable(g, obj->ty)) {
+        } else if (!is_place(g, obj) && is_droppable(g, obj->ty)) {
             Temp t = new_temp(g, obj->ty, true);
             emit(g, "({ %s = ", t.name);
             gen_expr(g, obj, NULL);
@@ -2166,7 +2597,7 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
                 if (variant) for (size_t q = 0; q < variant->kids.len; q++) {
                     HgNode *f = hg_node_kid(variant, q);
                     if (f->kind == ND_FIELD && strcmp(f->name, fi->name) == 0)
-                        fty = f->kids.len ? hg_type_string(g->arena, hg_node_kid(f, 0)) : fty;
+                        fty = f->kids.len ? stored_field_ty(g, decl, f) : fty;
                 }
                 gen_convert_owned(g, hg_node_kid(fi, 0), fty);
             }
@@ -2368,21 +2799,25 @@ static void gen_assign_expr(Gen *g, const char *target, const char *target_ty,
                                 if (f->kind != ND_FIELD) continue;
                                 if (fi == j)
                                     stored_ty = f->kids.len
-                                        ? hg_type_string(g->arena, hg_node_kid(f, 0)) : bty;
+                                        ? stored_field_ty(g, sdecl, f) : bty;
                                 fi++;
                             }
                         }
                     }
                     if (!repr_equal(g, stored_ty, bty)) {
                         Temp ft = new_temp(g, stored_ty, true);
+                        Temp rt = new_temp(g, bty, false);
                         emit(g, "({ %s = ", ft.name);
                         if (is_droppable(g, stored_ty))
                             emit(g, "%s(%s)", clone_fn(g, stored_ty), access);
                         else emit(g, "%s", access);
                         emit(g, "; ");
                         temp_activate(g, ft);
+                        emit(g, "%s = ", rt.name);
                         gen_convert_temp(g, ft.name, stored_ty, bty, sub);
-                        emit(g, "; })");
+                        emit(g, "; ");
+                        if (ft.guard) emit(g, "%s = 0; ", ft.guard);
+                        emit(g, "%s; })", rt.name);
                     } else if (is_droppable(g, bty))
                         emit(g, "%s(%s)", clone_fn(g, bty), access);
                     else emit(g, "%s", access);
@@ -2485,7 +2920,7 @@ static void gen_stmt_expr_discard(Gen *g, HgNode *e) {
         gen_loop(g, e);
         return;
     }
-    if (is_droppable(g, e->ty) && !is_place(e)) {
+    if (is_droppable(g, e->ty) && !is_place(g, e)) {
         Temp t = new_temp(g, e->ty, true);
         emit(g, "%s = ", t.name);
         gen_expr(g, e, NULL);
@@ -2708,7 +3143,29 @@ static void gen_stmt(Gen *g, HgNode *n) {
             const char *dty = declared_field_ty(g, pobj->ty, place->name);
             if (dty) ty = dty;
         }
-        if (strcmp(n->name, "=") == 0) {
+        if (strcmp(n->name, "=") == 0 && is_sync_field(place)) {
+            HgNode *pobj = hg_node_kid(place, 0);
+            char inner[256] = "?"; ty_arg(pobj->ty, 0, inner, sizeof inner);
+            Temp t = new_temp(g, ty, true);
+            emit(g, "%s = ", t.name);
+            gen_convert_owned(g, rhs, ty);
+            emit(g, ";\n");
+            temp_activate(g, t);
+            Temp sh = new_temp(g, pobj->ty, true);
+            emit(g, "%s = ", sh.name);
+            gen_owned(g, pobj, pobj->ty);
+            emit(g, ";\n");
+            temp_activate(g, sh);
+            emit(g, "hg_shared_lock(%s);\n", sh.name);
+            if (is_droppable(g, ty))
+                emit(g, "%s(((%s *)hg_shared_data(%s))->%s);\n",
+                     drop_fn(g, ty), c_type(g, inner), sh.name, place->name);
+            emit(g, "((%s *)hg_shared_data(%s))->%s = %s;\n",
+                 c_type(g, inner), sh.name, place->name, t.name);
+            if (t.guard) emit(g, "%s = 0;\n", t.guard);
+            emit(g, "hg_shared_unlock(%s);\n", sh.name);
+            temp_drop_now(g, sh, pobj->ty);
+        } else if (strcmp(n->name, "=") == 0) {
             Temp t = new_temp(g, ty, true);
             emit(g, "%s = ", t.name);
             gen_convert_owned(g, rhs, ty);
@@ -2727,6 +3184,68 @@ static void gen_stmt(Gen *g, HgNode *n) {
                 Binding *b = lookup(g, place->name);
                 if (b && b->guard) emit(g, "%s = 1;\n", b->guard);
             }
+        } else if (is_sync_field(place)) {
+            /* locked snapshot, compute, locked writeback (single-task S6;
+               S7 keeps the lock across the update) */
+            char op[4];
+            snprintf(op, sizeof op, "%.*s", (int)strlen(n->name) - 1, n->name);
+            const char *sty = place->ty ? place->ty : ty;
+            Temp cur = new_temp(g, sty, true);
+            emit(g, "%s = ", cur.name);
+            gen_expr(g, place, NULL); /* locked snapshot */
+            emit(g, ";\n");
+            temp_activate(g, cur);
+            Temp nv = new_temp(g, sty, true);
+            emit(g, "%s = ", nv.name);
+            if (strcmp(op, "+") == 0 && (strcmp(sty, "String") == 0 || strcmp(sty, "Bytes") == 0)) {
+                Temp rt = new_temp(g, "String", true);
+                emit(g, "hg_string_clone(%s); %s = ", cur.name, rt.name);
+                gen_owned(g, rhs, "String");
+                emit(g, "; ");
+                temp_activate(g, rt);
+                emit(g, "hg_string_push_str(&%s, %s); ", nv.name, rt.name);
+                temp_drop_now(g, rt, "String");
+                emit(g, "%s", nv.name);
+            } else if (is_int_ty(sty)) {
+                const char *fn = strcmp(op, "+") == 0 ? "add" : strcmp(op, "-") == 0 ? "sub" :
+                                 strcmp(op, "*") == 0 ? "mul" : strcmp(op, "/") == 0 ? "div" :
+                                 strcmp(op, "%") == 0 ? "mod" : strcmp(op, "<<") == 0 ? "shl" : "shr";
+                emit(g, "hg_checked_%s_%s(%s, ", fn, checked_suffix(sty), cur.name);
+                if (strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) emit(g, "(int64_t)(");
+                gen_expr(g, rhs, NULL);
+                if (strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) emit(g, ")");
+                emit(g, ", \"%s\", %d, %d)", n->span.file, n->span.line, n->span.col);
+            } else {
+                emit(g, "%s %s (", cur.name, op);
+                gen_expr(g, rhs, NULL);
+                emit(g, ")");
+            }
+            emit(g, ";\n");
+            temp_activate(g, nv);
+            temp_drop_now(g, cur, sty);
+            /* write back through the locked assignment path */
+            HgNode *pobj = hg_node_kid(place, 0);
+            char inner[256] = "?"; ty_arg(pobj->ty, 0, inner, sizeof inner);
+            Temp sv = new_temp(g, ty, true);
+            emit(g, "%s = ", sv.name);
+            gen_convert_temp(g, nv.name, sty, ty, n);
+            emit(g, ";\n");
+            if (nv.guard) emit(g, "%s = 0;\n", nv.guard);
+            temp_activate(g, sv);
+            Temp sh = new_temp(g, pobj->ty, true);
+            emit(g, "%s = ", sh.name);
+            gen_owned(g, pobj, pobj->ty);
+            emit(g, ";\n");
+            temp_activate(g, sh);
+            emit(g, "hg_shared_lock(%s);\n", sh.name);
+            if (is_droppable(g, ty))
+                emit(g, "%s(((%s *)hg_shared_data(%s))->%s);\n",
+                     drop_fn(g, ty), c_type(g, inner), sh.name, place->name);
+            emit(g, "((%s *)hg_shared_data(%s))->%s = %s;\n",
+                 c_type(g, inner), sh.name, place->name, sv.name);
+            if (sv.guard) emit(g, "%s = 0;\n", sv.guard);
+            emit(g, "hg_shared_unlock(%s);\n", sh.name);
+            temp_drop_now(g, sh, pobj->ty);
         } else {
             /* compound assignment: a op= b  ==  a = a op b (place evaluated once
                for the common path/field cases) */
@@ -2737,7 +3256,7 @@ static void gen_stmt(Gen *g, HgNode *n) {
                 emit(g, "hg_string_push_str(");
                 gen_place_ptr(g, place);
                 emit(g, ", ");
-                if (is_place(rhs)) gen_expr(g, rhs, NULL);
+                if (is_place(g, rhs)) gen_expr(g, rhs, NULL);
                 else {
                     Temp t = new_temp(g, "String", true);
                     emit(g, "({ %s = ", t.name);
@@ -2836,6 +3355,21 @@ static void gen_block(Gen *g, HgNode *block, const char *tail_target, const char
 static void collect_type(Gen *g, HgHash *seen, HgVec *out, const char *ty) {
     if (!ty || strstr(ty, "?")) return;
     if (is_var_ty(g, ty) || strncmp(ty, "dyn ", 4) == 0) return;
+    if (strncmp(ty, "fn(", 3) == 0) {
+        char params[8][256], ret[256]; int convs[8], np = 0;
+        parse_fn_ty_gen(ty, params, convs, &np, ret, sizeof ret);
+        for (int i = 0; i < np; i++) collect_type(g, seen, out, params[i]);
+        collect_type(g, seen, out, ret);
+        return;
+    }
+    {
+        char b0[128]; hg_type_base(ty, b0, sizeof b0);
+        if (strcmp(b0, "Weak") == 0 || strcmp(b0, "Mutex") == 0) {
+            char a[256];
+            if (ty_arg(ty, 0, a, sizeof a)) collect_type(g, seen, out, a);
+            return;
+        }
+    }
     if (!is_droppable(g, ty)) return;
     char *repr = repr_ty(g, ty);
     if (hg_hash_get(seen, repr)) return;
@@ -2857,12 +3391,12 @@ static void collect_type(Gen *g, HgHash *seen, HgVec *out, const char *ty) {
         for (size_t i = 0; i < decl->kids.len; i++) {
             HgNode *k = hg_node_kid(decl, i);
             if (k->kind == ND_FIELD)
-                collect_type(g, seen, out, hg_type_string(g->arena, hg_node_kid(k, 0)));
+                collect_type(g, seen, out, stored_field_ty(g, decl, k));
             if (k->kind == ND_VARIANT)
                 for (size_t j = 0; j < k->kids.len; j++) {
                     HgNode *f = hg_node_kid(k, j);
                     if (f->kind == ND_FIELD)
-                        collect_type(g, seen, out, hg_type_string(g->arena, hg_node_kid(f, 0)));
+                        collect_type(g, seen, out, stored_field_ty(g, decl, f));
                 }
         }
     }
@@ -2871,6 +3405,14 @@ static void collect_from_node(Gen *g, HgHash *seen, HgVec *out, HgNode *n) {
     if (!n) return;
     collect_type(g, seen, out, n->ty);
     if (n->kind == ND_TYPE) collect_type(g, seen, out, hg_type_string(g->arena, n));
+    if (n->kind == ND_CLOSURE && n->aux) {
+        char *copy = hg_arena_strdup(g->arena, n->aux);
+        for (char *line = strtok(copy, "\n"); line; line = strtok(NULL, "\n")) {
+            if (strncmp(line, "cap\t", 4) != 0) continue;
+            char *last = strrchr(line, '\t');
+            if (last) collect_type(g, seen, out, last + 1);
+        }
+    }
     if (n->aux && strchr(n->aux, '=')) {
         /* substitution aux T=Concrete;U=... */
         char buf[1024]; snprintf(buf, sizeof buf, "%s", n->aux);
@@ -2890,13 +3432,19 @@ static void collect_all_type(Gen *g, HgHash *seen, HgVec *out, const char *ty) {
                                 containers keep args normalized recursively */
     if (strstr(ty, "io.") || strstr(ty, "fs.")) return;
     if (is_var_ty(g, ty) || strncmp(ty, "dyn ", 4) == 0) return;
-    if (strncmp(ty, "fn(", 3) == 0 || strncmp(ty, "Span[", 5) == 0) return;
+    if (strncmp(ty, "Span[", 5) == 0) return;
     char base[128]; hg_type_base(ty, base, sizeof base);
     if (!hg_is_primitive(base) && strcmp(base, "String") != 0 &&
         strcmp(base, "Bytes") != 0 && strcmp(base, "List") != 0 &&
         strcmp(base, "Option") != 0 && strcmp(base, "Result") != 0 &&
         strcmp(base, "Shared") != 0 && strcmp(base, "SyncShared") != 0 &&
-        strcmp(base, "Ordering") != 0 && ty[0] != '(' && !hg_decl_lookup(base))
+        strcmp(base, "Weak") != 0 && strcmp(base, "Mutex") != 0 &&
+        strcmp(base, "Boxed") != 0 && strcmp(base, "Sender") != 0 &&
+        strcmp(base, "Receiver") != 0 && strcmp(base, "JoinHandle") != 0 &&
+        strcmp(base, "Scope") != 0 && strcmp(base, "PanicError") != 0 &&
+        strcmp(base, "SendError") != 0 &&
+        strcmp(base, "Ordering") != 0 && ty[0] != '(' && ty[0] != 'f' &&
+        !hg_decl_lookup(base))
         return;
     if (hg_hash_get(seen, ty)) return;
     hg_hash_put(seen, hg_arena_strdup(g->arena, ty), (void *)1);
@@ -2904,6 +3452,12 @@ static void collect_all_type(Gen *g, HgHash *seen, HgVec *out, const char *ty) {
     char a[256];
     for (int i = 0; i < 2; i++)
         if (ty_arg(ty, i, a, sizeof a)) collect_all_type(g, seen, out, a);
+    if (strncmp(ty, "fn(", 3) == 0) {
+        char params[8][256], ret[256]; int convs[8], np = 0;
+        parse_fn_ty_gen(ty, params, convs, &np, ret, sizeof ret);
+        for (int i = 0; i < np; i++) collect_all_type(g, seen, out, params[i]);
+        collect_all_type(g, seen, out, ret);
+    }
     if (ty[0] == '(') {
         for (int i = 0; i < 8; i++) {
             const char *e = declared_field_ty(g, ty, arena_printf(g, "%d", i));
@@ -2916,12 +3470,12 @@ static void collect_all_type(Gen *g, HgHash *seen, HgVec *out, const char *ty) {
         for (size_t i = 0; i < decl->kids.len; i++) {
             HgNode *k = hg_node_kid(decl, i);
             if (k->kind == ND_FIELD && k->kids.len)
-                collect_all_type(g, seen, out, hg_type_string(g->arena, hg_node_kid(k, 0)));
+                collect_all_type(g, seen, out, stored_field_ty(g, decl, k));
             if (k->kind == ND_VARIANT)
                 for (size_t j = 0; j < k->kids.len; j++) {
                     HgNode *f = hg_node_kid(k, j);
                     if (f->kind == ND_FIELD && f->kids.len)
-                        collect_all_type(g, seen, out, hg_type_string(g->arena, hg_node_kid(f, 0)));
+                        collect_all_type(g, seen, out, stored_field_ty(g, decl, f));
                 }
         }
     }
@@ -2958,6 +3512,10 @@ static void gen_clone_drop_helpers(Gen *g, HgVec *types) {
             emit(g, "  return hg_list_clone(v);\n");
         } else if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
             emit(g, "  return hg_shared_clone(v);\n");
+        } else if (strcmp(base, "Boxed") == 0) {
+            char a[256] = "?"; ty_arg(ty, 0, a, sizeof a);
+            emit(g, "  return hg_recbox_clone(v, sizeof(%s), %s);\n",
+                 c_type(g, a), is_droppable(g, a) ? clone_elem_fn(g, a) : "NULL");
         } else if (strcmp(base, "Span") == 0) {
             emit(g, "  return hg_span_clone(v);\n");
         } else if (strcmp(base, "Option") == 0) {
@@ -2987,7 +3545,7 @@ static void gen_clone_drop_helpers(Gen *g, HgVec *types) {
                 for (size_t j = 0; j < decl->kids.len; j++) {
                     HgNode *f = hg_node_kid(decl, j);
                     if (f->kind != ND_FIELD) continue;
-                    const char *fty = hg_type_string(g->arena, hg_node_kid(f, 0));
+                    const char *fty = stored_field_ty(g, decl, f);
                     if (!is_droppable(g, fty)) continue;
                     const char *fname = decl->aux && strcmp(decl->aux, "tuple") == 0
                         ? arena_printf(g, "v%s", f->name) : f->name;
@@ -3003,7 +3561,7 @@ static void gen_clone_drop_helpers(Gen *g, HgVec *types) {
                     for (size_t k = 0; k < var->kids.len; k++) {
                         HgNode *f = hg_node_kid(var, k);
                         if (f->kind != ND_FIELD) continue;
-                        const char *fty = hg_type_string(g->arena, hg_node_kid(f, 0));
+                        const char *fty = stored_field_ty(g, decl, f);
                         if (!is_droppable(g, fty)) continue;
                         const char *fname = var->aux && strcmp(var->aux, "named") == 0
                             ? f->name : arena_printf(g, "v%s", f->name);
@@ -3025,6 +3583,10 @@ static void gen_clone_drop_helpers(Gen *g, HgVec *types) {
             emit(g, "  hg_list_drop(v);\n");
         } else if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
             emit(g, "  hg_shared_drop(v);\n");
+        } else if (strcmp(base, "Boxed") == 0) {
+            char a[256] = "?"; ty_arg(ty, 0, a, sizeof a);
+            emit(g, "  hg_recbox_drop(v, %s);\n",
+                 is_droppable(g, a) ? drop_elem_fn(g, a) : "NULL");
         } else if (strcmp(base, "Span") == 0) {
             emit(g, "  hg_span_drop(v);\n");
         } else if (strcmp(base, "Option") == 0) {
@@ -3051,7 +3613,7 @@ static void gen_clone_drop_helpers(Gen *g, HgVec *types) {
                 for (size_t j = decl->kids.len; j-- > 0;) {
                     HgNode *f = hg_node_kid(decl, j);
                     if (f->kind != ND_FIELD) continue;
-                    const char *fty = hg_type_string(g->arena, hg_node_kid(f, 0));
+                    const char *fty = stored_field_ty(g, decl, f);
                     if (!is_droppable(g, fty)) continue;
                     const char *fname = decl->aux && strcmp(decl->aux, "tuple") == 0
                         ? arena_printf(g, "v%s", f->name) : f->name;
@@ -3066,7 +3628,7 @@ static void gen_clone_drop_helpers(Gen *g, HgVec *types) {
                     for (size_t k = var->kids.len; k-- > 0;) {
                         HgNode *f = hg_node_kid(var, k);
                         if (f->kind != ND_FIELD) continue;
-                        const char *fty = hg_type_string(g->arena, hg_node_kid(f, 0));
+                        const char *fty = stored_field_ty(g, decl, f);
                         if (!is_droppable(g, fty)) continue;
                         const char *fname = var->aux && strcmp(var->aux, "named") == 0
                             ? f->name : arena_printf(g, "v%s", f->name);
@@ -3117,7 +3679,7 @@ static int helper_fields(Gen *g, const char *ty, HgNode *variant,
                 snprintf(access[n], 160, ".v%s", f->name);
             else
                 snprintf(access[n], 160, ".%s", f->name);
-            ftys[n++] = hg_type_string(g->arena, hg_node_kid(f, 0));
+            ftys[n++] = stored_field_ty(g, decl, f);
         }
     } else if (variant) {
         for (size_t i = 0; i < variant->kids.len && n < cap; i++) {
@@ -3127,11 +3689,99 @@ static int helper_fields(Gen *g, const char *ty, HgNode *variant,
                 snprintf(access[n], 160, ".u.%s.%s", variant->name, f->name);
             else
                 snprintf(access[n], 160, ".u.%s.v%s", variant->name, f->name);
-            ftys[n++] = hg_type_string(g->arena, hg_node_kid(f, 0));
+            ftys[n++] = stored_field_ty(g, decl, f);
         }
     }
     return n;
 }
+
+/* trace helpers: enumerate strong Shared edges for cycle collection */
+static void gen_trace_helpers(Gen *g, HgVec *types) {
+    emit(g, "static __attribute__((unused)) void hg_trace_Box(void *p, HgTraceVisit visit, void *ctx) { (void)p; (void)visit; (void)ctx; }\n");
+    emit(g, "static __attribute__((unused)) void hg_trace_dyn(void *p, HgTraceVisit visit, void *ctx) { HgDyn *d = p; if (d->dict && d->dict->trace) d->dict->trace(d->data, visit, ctx); }\n");
+    emit(g, "static __attribute__((unused)) void hg_trace_fn(void *p, HgTraceVisit visit, void *ctx) { hg_closure_trace(*(HgClosure *)p, visit, ctx); }\n");
+    HgHash *seen = hg_hash_new();
+    HgVec uniq = {0};
+    for (size_t i = 0; i < types->len; i++) {
+        const char *ty = types->items[i];
+        if (!ty || ty_has_var_token(g, ty)) continue;
+        char *repr = repr_ty(g, ty);
+        if (hg_hash_get(seen, repr)) continue;
+        hg_hash_put(seen, repr, (void *)1);
+        hg_vec_push(&uniq, (void *)ty);
+    }
+    for (size_t i = 0; i < uniq.len; i++) {
+        const char *ty = uniq.items[i];
+        emit(g, "static __attribute__((unused)) void %s(void *p, HgTraceVisit visit, void *ctx);\n",
+             trace_fn_name(g, ty));
+    }
+    for (size_t i = 0; i < uniq.len; i++) {
+        const char *ty = uniq.items[i];
+        char base[128]; hg_type_base(ty, base, sizeof base);
+        HgNode *decl = hg_decl_lookup(base);
+        emit(g, "static __attribute__((unused)) void %s(void *p, HgTraceVisit visit, void *ctx) {\n",
+             trace_fn_name(g, ty));
+        if (!contains_shared(g, ty)) {
+            emit(g, "  (void)p; (void)visit; (void)ctx;\n");
+        } else if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+            emit(g, "  if (*(void **)p) visit(*(void **)p, ctx);\n");
+        } else if (strcmp(base, "Mutex") == 0) {
+            emit(g, "  hg_mutex_trace(*(void **)p, visit, ctx);\n");
+        } else if (strcmp(base, "Boxed") == 0) {
+            char a[256] = "?"; ty_arg(ty, 0, a, sizeof a);
+            emit(g, "  if (*(void **)p) %s(*(void **)p, visit, ctx);\n",
+                 trace_fn_name(g, a));
+        } else if (strncmp(ty, "fn(", 3) == 0) {
+            emit(g, "  hg_closure_trace(*(HgClosure *)p, visit, ctx);\n");
+        } else if (strcmp(base, "List") == 0) {
+            char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+            if (contains_shared(g, e)) {
+                emit(g, "  HgList l = *(HgList *)p;\n");
+                emit(g, "  for (size_t i = 0; i < hg_list_len(l); i++) %s(hg_list_get(l, i), visit, ctx);\n",
+                     trace_fn_name(g, e));
+            } else emit(g, "  (void)p; (void)visit; (void)ctx;\n");
+        } else if (strcmp(base, "Option") == 0) {
+            char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+            emit(g, "  %s *v = p;\n", c_type(g, ty));
+            if (contains_shared(g, e))
+                emit(g, "  if (v->tag == 1) %s(&v->val, visit, ctx);\n", trace_fn_name(g, e));
+        } else if (strcmp(base, "Result") == 0) {
+            char e[256] = "?", e2[256] = "?";
+            ty_arg(ty, 0, e, sizeof e); ty_arg(ty, 1, e2, sizeof e2);
+            emit(g, "  %s *v = p;\n", c_type(g, ty));
+            if (contains_shared(g, e))
+                emit(g, "  if (v->tag == 1) %s(&v->ok, visit, ctx);\n", trace_fn_name(g, e));
+            if (contains_shared(g, e2))
+                emit(g, "  if (v->tag == 0) %s(&v->err, visit, ctx);\n", trace_fn_name(g, e2));
+        } else if (ty[0] == '(' || (decl && decl->kind == ND_STRUCT)) {
+            emit(g, "  %s *v = p;\n", c_type(g, ty));
+            char access[16][160]; const char *ftys[16];
+            int nf = helper_fields(g, ty, NULL, access, ftys, 16);
+            for (int f = 0; f < nf; f++)
+                if (contains_shared(g, ftys[f]))
+                    emit(g, "  %s(&(*v)%s, visit, ctx);\n", trace_fn_name(g, ftys[f]), access[f]);
+        } else if (decl && decl->kind == ND_ENUM) {
+            emit(g, "  %s *v = p;\n  switch (v->tag) {\n", c_type(g, ty));
+            for (size_t v = 0; v < decl->kids.len; v++) {
+                HgNode *var = hg_node_kid(decl, v);
+                if (var->kind != ND_VARIANT) continue;
+                char access[16][160]; const char *ftys[16];
+                int nf = helper_fields(g, ty, var, access, ftys, 16);
+                emit(g, "  case %zu:\n", v);
+                for (int f = 0; f < nf; f++)
+                    if (contains_shared(g, ftys[f]))
+                        emit(g, "    %s(&(*v)%s, visit, ctx);\n", trace_fn_name(g, ftys[f]), access[f]);
+                emit(g, "    break;\n");
+            }
+            emit(g, "  }\n");
+        } else {
+            emit(g, "  (void)p; (void)visit; (void)ctx;\n");
+        }
+        emit(g, "}\n");
+    }
+    hg_hash_free(seen); hg_vec_free(&uniq);
+}
+
 static void gen_trait_helpers(Gen *g, HgVec *types) {
     /* Box/dyn wrappers always */
     emit(g, "static __attribute__((unused)) bool hg_eq_Box(void *a, void *b) { return hg_box_eq(a, b); }\n");
@@ -3179,7 +3829,29 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
         /* eq */
         if (hg_type_has_trait("Eq", ty)) {
             emit(g, "static __attribute__((unused)) bool hg_eq_%s(%s a, %s b) {\n", m, c_type(g, ty), c_type(g, ty));
-            if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0)
+            if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  if (a == b) return true;\n");
+                emit(g, "  void *lo = a < b ? a : b, *hi = a < b ? b : a;\n");
+                emit(g, "  hg_shared_lock(lo); hg_shared_lock(hi);\n");
+                emit(g, "  bool r = hg_eq_%s(*(%s *)hg_shared_data(a), *(%s *)hg_shared_data(b));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e), c_type(g, e));
+                emit(g, "  hg_shared_unlock(hi); hg_shared_unlock(lo); return r;\n");
+            } else if (strcmp(base, "Weak") == 0) {
+                emit(g, "  return a == b;\n");
+            } else if (strcmp(base, "Mutex") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  if (a == b) return true;\n");
+                emit(g, "  void *lo = a < b ? a : b, *hi = a < b ? b : a;\n");
+                emit(g, "  hg_mutex_lock(lo); hg_mutex_lock(hi);\n");
+                emit(g, "  bool r = hg_eq_%s(*(%s *)hg_mutex_data(a), *(%s *)hg_mutex_data(b));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e), c_type(g, e));
+                emit(g, "  hg_mutex_unlock(hi); hg_mutex_unlock(lo); return r;\n");
+            } else if (strcmp(base, "Boxed") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  return hg_eq_%s(*(%s *)a, *(%s *)b);\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e), c_type(g, e));
+            } else if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0)
                 emit(g, "  return hg_string_eq(a, b);\n");
             else if (strcmp(base, "List") == 0) {
                 char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
@@ -3237,7 +3909,19 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
         /* cmp */
         if (hg_type_has_trait("Ord", ty)) {
             emit(g, "static __attribute__((unused)) int hg_cmp_%s(%s a, %s b) {\n", m, c_type(g, ty), c_type(g, ty));
-            if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0) {
+            if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  if (a == b) return 0;\n");
+                emit(g, "  void *lo = a < b ? a : b, *hi = a < b ? b : a;\n");
+                emit(g, "  hg_shared_lock(lo); hg_shared_lock(hi);\n");
+                emit(g, "  int r = hg_cmp_%s(*(%s *)hg_shared_data(a), *(%s *)hg_shared_data(b));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e), c_type(g, e));
+                emit(g, "  hg_shared_unlock(hi); hg_shared_unlock(lo); return r;\n");
+            } else if (strcmp(base, "Boxed") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  return hg_cmp_%s(*(%s *)a, *(%s *)b);\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e), c_type(g, e));
+            } else if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0) {
                 emit(g, "  int c = strcmp(a.data, b.data);\n  return c < 0 ? -1 : (c > 0 ? 1 : 0);\n");
             } else if (is_enum || decl || ty[0] == '(') {
                 if (is_enum) {
@@ -3270,7 +3954,17 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
         /* hash */
         if (hg_type_has_trait("Hash", ty)) {
             emit(g, "static __attribute__((unused)) uint64_t hg_hash_%s(%s a) {\n", m, c_type(g, ty));
-            if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0)
+            if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  hg_shared_lock(a);\n");
+                emit(g, "  uint64_t r = hg_hash_%s(*(%s *)hg_shared_data(a));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e));
+                emit(g, "  hg_shared_unlock(a); return r;\n");
+            } else if (strcmp(base, "Boxed") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  return hg_hash_%s(*(%s *)a);\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e));
+            } else if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0)
                 emit(g, "  return hg_hash_string(a);\n");
             else if (decl || ty[0] == '(') {
                 emit(g, "  uint64_t h = 1469598103934665603ULL;\n");
@@ -3306,7 +4000,17 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
         /* display (primitive/String only; impl fmt not wired) */
         if (hg_type_has_trait("Display", ty) && !hg_impl_lookup("Display", ty)) {
             emit(g, "static __attribute__((unused)) HgString hg_display_%s(%s a) {\n", m, c_type(g, ty));
-            if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0)
+            if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  hg_shared_lock(a);\n");
+                emit(g, "  HgString r = hg_display_%s(*(%s *)hg_shared_data(a));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e));
+                emit(g, "  hg_shared_unlock(a); return r;\n");
+            } else if (strcmp(base, "Boxed") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  return hg_display_%s(*(%s *)a);\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e));
+            } else if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0)
                 emit(g, "  return hg_string_clone(a);\n");
             else if (ty_is_float(ty))
                 emit(g, "  return hg_string_from_f64(a, NULL);\n");
@@ -3323,7 +4027,25 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
         /* debug */
         if (hg_type_has_trait("Debug", ty)) {
             emit(g, "static __attribute__((unused)) HgString hg_debug_%s(%s a) {\n", m, c_type(g, ty));
-            if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0) {
+            if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  hg_shared_lock(a);\n");
+                emit(g, "  HgString r = hg_debug_%s(*(%s *)hg_shared_data(a));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e));
+                emit(g, "  hg_shared_unlock(a); return r;\n");
+            } else if (strcmp(base, "Weak") == 0) {
+                emit(g, "  return hg_string_from_cstr(\"Weak\");\n");
+            } else if (strcmp(base, "Mutex") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  hg_mutex_lock(a);\n");
+                emit(g, "  HgString r = hg_debug_%s(*(%s *)hg_mutex_data(a));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e));
+                emit(g, "  hg_mutex_unlock(a); return r;\n");
+            } else if (strcmp(base, "Boxed") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  return hg_debug_%s(*(%s *)a);\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e));
+            } else if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0) {
                 emit(g, "  return hg_string_debug(a);\n");
             } else if (strcmp(base, "List") == 0) {
                 char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
@@ -3596,6 +4318,7 @@ static void gen_dict_for_type(Gen *g, const char *ty, HgVec *user_traits) {
         emit(g, "  .eq = %s,\n", hg_type_has_trait("Eq", ty) ? arena_printf(g, "hg_dicteq_%s", m) : "NULL");
         emit(g, "  .hash = %s,\n", hg_type_has_trait("Hash", ty) ? arena_printf(g, "hg_dicthash_%s", m) : "NULL");
         emit(g, "  .display = %s,\n", has_display ? arena_printf(g, "hg_dictdisplay_%s", m) : "NULL");
+        emit(g, "  .trace = %s,\n", contains_shared(g, ty) ? trace_fn_name(g, ty) : "NULL");
         if (trait && nt > 0)
             emit(g, "  .methods = hg_methods_%s_%s, .method_count = %d,\n", m, trait, nt);
         else
@@ -3800,7 +4523,7 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
                         HgNode *f = hg_node_kid(item, j);
                         if (f->kind != ND_FIELD) continue;
                         any = true;
-                        const char *fty = hg_type_string(arena, hg_node_kid(f, 0));
+                        const char *fty = stored_field_ty(&g, item, f);
                         if (item->aux && strcmp(item->aux, "tuple") == 0)
                             emit(&g, "  %s v%s;\n", c_type(&g, fty), f->name);
                         else
@@ -3817,7 +4540,7 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
                         if (v->kids.len == 0) emit(&g, " char _empty;");
                         for (size_t f = 0; f < v->kids.len; f++) {
                             HgNode *fld = hg_node_kid(v, f);
-                            const char *fty = hg_type_string(arena, hg_node_kid(fld, 0));
+                            const char *fty = stored_field_ty(&g, item, fld);
                             if (v->aux && strcmp(v->aux, "named") == 0)
                                 emit(&g, " %s %s;", c_type(&g, fty), fld->name);
                             else
@@ -3841,10 +4564,14 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
                           (hg_is_primitive(b0) || strcmp(b0, "String") == 0 ||
                            strcmp(b0, "Bytes") == 0 || strcmp(b0, "Shared") == 0 ||
                            strcmp(b0, "SyncShared") == 0 || strcmp(b0, "List") == 0 ||
+                           strcmp(b0, "Weak") == 0 || strcmp(b0, "Mutex") == 0 ||
+                           strcmp(b0, "Boxed") == 0 || strncmp(a0, "fn(", 3) == 0 ||
                            strcmp(a0, "()") == 0) &&
                           (hg_is_primitive(b1) || strcmp(b1, "String") == 0 ||
                            strcmp(b1, "Bytes") == 0 || strcmp(b1, "Shared") == 0 ||
                            strcmp(b1, "SyncShared") == 0 || strcmp(b1, "List") == 0 ||
+                           strcmp(b1, "Weak") == 0 || strcmp(b1, "Mutex") == 0 ||
+                           strcmp(b1, "Boxed") == 0 || strncmp(a1, "fn(", 3) == 0 ||
                            strcmp(a1, "()") == 0 || strcmp(a1, "int64_t") == 0);
             if ((pass == 0) != simple) continue;
             if (ty[0] == '(') {
@@ -3895,6 +4622,13 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
         collect_type(&g, seen2, &types, "String");
         collect_type(&g, seen2, &types, "List[String]");
         gen_clone_drop_helpers(&g, &types);
+        {
+            HgVec tt = {0};
+            for (size_t i = 0; i < types.len; i++) hg_vec_push(&tt, types.items[i]);
+            for (size_t i = 0; i < all_types.len; i++) hg_vec_push(&tt, all_types.items[i]);
+            gen_trace_helpers(&g, &tt);
+            hg_vec_free(&tt);
+        }
         hg_hash_free(seen2); hg_vec_free(&types);
     }
     /* eq/cmp/hash/display/debug helpers */
@@ -3946,13 +4680,13 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
     const char *mret = fn_ret_ty(&g, main_fn);
     emit(&g, "int main(void) {\n");
     if (strcmp(mret, "()") == 0) {
-        emit(&g, "  hg_main();\n  return 0;\n");
+        emit(&g, "  hg_main();\n  hg_shared_collect_cycles();\n  return 0;\n");
     } else {
         char ebase[128];
         char err_ty[256] = "?";
         ty_arg(mret, 1, err_ty, sizeof err_ty);
         hg_type_base(err_ty, ebase, sizeof ebase);
-        emit(&g, "  %s __r = hg_main();\n", c_type(&g, mret));
+        emit(&g, "  %s __r = hg_main();\n  hg_shared_collect_cycles();\n", c_type(&g, mret));
         emit(&g, "  if (__r.tag == 1) { %s(__r); return 0; }\n",
              is_droppable(&g, mret) ? drop_fn(&g, mret) : "/* no drop */ (void)");
         if (strcmp(ebase, "Error") == 0)

@@ -464,7 +464,7 @@ void hg_list_sort_string(HgList *l) {
 }
 
 /* ---------------- Box / dictionary / dyn (S4 erasure) ---------------- */
-typedef struct { size_t rc; const HgDict *dict; char data[]; } HgBox;
+typedef struct { size_t rc; const HgDict *dict; _Alignas(16) unsigned char data[]; } HgBox;
 void *hg_box_new(const HgDict *dict, const void *src) {
     HgBox *b = xmalloc(sizeof *b + (dict->size ? dict->size : 1));
     b->rc = 1;
@@ -597,7 +597,7 @@ typedef struct HgSharedBox {
     size_t internal;               /* collector scratch: internal in-edges */
     int mark;                      /* collector scratch: 0 ?, 1 live, 2 garbage */
     bool data_dropped;
-    char data[];
+    _Alignas(16) unsigned char data[];
 } HgSharedBox;
 
 static pthread_mutex_t g_shared_reg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -865,7 +865,7 @@ typedef struct {
     HgDropFn drop_elem;
     HgTraceFn trace_elem;
     pthread_mutex_t mutex;
-    char data[];
+    _Alignas(16) unsigned char data[];
 } HgMutexBox;
 void *hg_mutex_new_typed(const void *elem, size_t elem_size,
                          HgDropFn drop_elem, HgTraceFn trace_elem) {
@@ -906,7 +906,7 @@ typedef struct {
     size_t env_size;
     HgDropFn drop_env;
     HgTraceFn trace_env;
-    char env[];
+    _Alignas(16) unsigned char env[];
 } HgClosureObj;
 HgClosure hg_closure_new(void *fn, size_t env_size,
                          HgDropFn drop_env, HgTraceFn trace_env) {
@@ -946,7 +946,7 @@ typedef struct {
     HgTraceFn trace_elem;
     bool with_mutex;
     pthread_mutex_t mutex;
-    char data[];
+    _Alignas(16) unsigned char data[];
 } HgCell;
 void *hg_cell_new_typed(const void *elem, size_t elem_size,
                         HgDropFn drop_elem, HgTraceFn trace_elem, bool with_mutex) {

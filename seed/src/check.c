@@ -1317,6 +1317,18 @@ static const char *check_call(Check *c, HgNode *n) {
                 expect_compat(c, hg_node_kid(n, ai + 1), params[ai], arg_tys[ai], "参数");
             return rt;
         }
+        /* Shared/SyncShared: methods of the inner type are direct (SPEC §6.6) */
+        if ((strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) &&
+            !hg_method_lookup(base, method) &&
+            strcmp(method, "get") != 0 && strcmp(method, "downgrade") != 0 &&
+            strcmp(method, "clone") != 0 && strcmp(method, "copy") != 0 &&
+            strcmp(method, "with_lock") != 0) {
+            char inner[256];
+            if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) {
+                recv_ty = hg_arena_strdup(g_arena, inner);
+                hg_type_base(recv_ty, base, sizeof base);
+            }
+        }
         /* user method (inherent or trait impl), with impl/fn generic subst */
         HgNode *m = hg_method_lookup(base, method);
         if (m) {
