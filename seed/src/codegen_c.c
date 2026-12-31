@@ -1734,7 +1734,7 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
         }
         Binding *b = lookup(g, path);
         if (b) {
-            unsupported(g, n, "闭包调用（S5）");
+            unsupported(g, n, "闭包调用（S6）");
             emit(g, "0");
             return;
         }
@@ -2243,7 +2243,7 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
         break;
     case ND_BREAK: emit(g, "({ "); emit_break_continue(g, true); emit(g, "0; })"); break;
     case ND_CONTINUE: emit(g, "({ "); emit_break_continue(g, false); emit(g, "0; })"); break;
-    case ND_CLOSURE: unsupported(g, n, "闭包（S5）"); emit(g, "0"); break;
+    case ND_CLOSURE: unsupported(g, n, "闭包（S6）"); emit(g, "0"); break;
     case ND_RANGE: unsupported(g, n, "范围值（仅 for 迭代）"); emit(g, "0"); break;
     case ND_UNSAFE: {
         Temp t = new_temp(g, n->ty, false);
