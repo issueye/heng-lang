@@ -79,6 +79,36 @@ int main(void) {
     assert(content.len == 4);
     hg_string_drop(content);
 
+    /* Box/dict/dyn erasure (S4): retain/release, COW unique, dyn clone/drop */
+    {
+        static const HgDict str_dict = {
+            .size = sizeof(HgString), .clone = clone_string_elem,
+            .drop = drop_string_elem, .type_name = "String",
+        };
+        HgString v = hg_string_from_cstr("衡");
+        void *box = hg_box_new(&str_dict, &v); /* clones in */
+        hg_string_drop(v);
+        void *alias = hg_box_retain(box);
+        hg_box_ensure_unique(&alias); /* shared -> deep copy */
+        assert(alias != box);
+        hg_string_push_str((HgString *)hg_box_data(alias),
+                           (HgString){ (char *)"!", 1, NULL });
+        assert(strcmp(((HgString *)hg_box_data(box))->data, "衡") == 0);
+        assert(strcmp(((HgString *)hg_box_data(alias))->data, "衡!") == 0);
+        assert(!hg_box_eq(box, alias));
+        hg_box_release(box);
+        hg_box_release(alias);
+
+        HgString w = hg_string_from_cstr("dyn");
+        HgDyn d = hg_dyn_new(&str_dict, &w);
+        hg_string_drop(w);
+        HgDyn d2 = hg_dyn_clone(d);
+        assert(hg_box_eq(d.data, d2.data));
+        hg_dyn_drop(d);
+        hg_dyn_drop(d2);
+
+    }
+
     printf("test_runtime ok\n");
     return 0;
 }

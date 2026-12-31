@@ -107,6 +107,51 @@ void hg_list_sort_i64(HgList *l);
 void hg_list_sort_f64(HgList *l);
 void hg_list_sort_string(HgList *l);
 
+/* ---- generic erasure: Box + dictionary passing + dyn (S4) ----
+   Layout frozen in docs/DICT-LAYOUT.md. A type parameter value is a
+   reference-counted Box (void*) carrying its concrete type dictionary;
+   clone = retain, drop = release, mut access COW-unique-ifies.
+   A trait dictionary adds a method thunk table (trait declaration order).
+   dyn Trait is the fat pointer { Box, trait dictionary }. */
+#define HG_DICT_ABI_VERSION 1
+typedef struct HgDict {
+    size_t size;                                   /* concrete value bytes */
+    void (*clone)(void *v);                        /* in-place clone */
+    void (*drop)(void *v);                         /* in-place drop (no free) */
+    int (*cmp)(const void *a, const void *b);      /* -1/0/1, NULL: no Ord */
+    bool (*eq)(const void *a, const void *b);      /* NULL: no Eq */
+    uint64_t (*hash)(const void *v);               /* NULL: no Hash */
+    HgString (*display)(const void *v);            /* owned; NULL: no Display */
+    const void *const *methods;                    /* trait thunks; NULL: type dict */
+    size_t method_count;
+    const char *type_name;
+    const char *trait_name;                        /* NULL: type dict */
+} HgDict;
+typedef struct { void *data; const HgDict *dict; } HgDyn; /* data is a Box */
+
+void *hg_box_new(const HgDict *dict, const void *src); /* deep-clones *src in */
+void *hg_box_retain(void *box);
+void hg_box_release(void *box);
+void *hg_box_data(void *box);
+const HgDict *hg_box_dict(void *box);
+void hg_box_ensure_unique(void **box);   /* COW: copy if shared */
+bool hg_box_eq(void *a, void *b);        /* via type dict eq (fallback memcmp) */
+int hg_box_cmp(void *a, void *b);        /* via type dict cmp, -1/0/1 */
+uint64_t hg_box_hash(void *box);
+HgString hg_box_display(void *box);      /* owned string */
+void hg_elem_clone_box(void *elem);      /* List[Box] callbacks */
+void hg_elem_drop_box(void *elem);
+void hg_elem_clone_dyn(void *elem);      /* List[dyn Trait] callbacks */
+void hg_elem_drop_dyn(void *elem);
+
+HgDyn hg_dyn_new(const HgDict *trait_dict, const void *src);
+HgDyn hg_dyn_clone(HgDyn d);             /* internal deep clone of box content */
+void hg_dyn_drop(HgDyn d);
+
+/* sort via dictionary cmp: concrete elements vs Box elements */
+void hg_list_sort_dict(HgList *l, const HgDict *dict);
+void hg_list_sort_boxed(HgList *l);      /* elements are Boxes */
+
 /* ---- Shared (reference-counted box; Weak/cycle collection land later) ---- */
 void *hg_shared_new(const void *elem, size_t elem_size);
 void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem);

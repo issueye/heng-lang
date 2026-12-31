@@ -434,6 +434,102 @@ void hg_list_sort_string(HgList *l) {
     *l = list_wrap(l->buf);
 }
 
+/* ---------------- Box / dictionary / dyn (S4 erasure) ---------------- */
+typedef struct { size_t rc; const HgDict *dict; char data[]; } HgBox;
+void *hg_box_new(const HgDict *dict, const void *src) {
+    HgBox *b = xmalloc(sizeof *b + (dict->size ? dict->size : 1));
+    b->rc = 1;
+    b->dict = dict;
+    if (dict->size) memcpy(b->data, src, dict->size);
+    if (dict->clone) dict->clone(b->data);
+    return b;
+}
+void *hg_box_retain(void *box) {
+    if (box) ((HgBox *)box)->rc++;
+    return box;
+}
+void hg_box_release(void *box) {
+    if (!box) return;
+    HgBox *b = box;
+    if (--b->rc == 0) {
+        if (b->dict->drop) b->dict->drop(b->data);
+        free(b);
+    }
+}
+void *hg_box_data(void *box) { return box ? ((HgBox *)box)->data : NULL; }
+const HgDict *hg_box_dict(void *box) { return box ? ((HgBox *)box)->dict : NULL; }
+void hg_box_ensure_unique(void **box) {
+    if (!*box) return;
+    HgBox *b = *box;
+    if (b->rc > 1) {
+        void *copy = hg_box_new(b->dict, b->data);
+        hg_box_release(b);
+        *box = copy;
+    }
+}
+bool hg_box_eq(void *a, void *b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    const HgDict *d = ((HgBox *)a)->dict;
+    if (d->eq) return d->eq(((HgBox *)a)->data, ((HgBox *)b)->data);
+    return d->size == 0 || memcmp(((HgBox *)a)->data, ((HgBox *)b)->data, d->size) == 0;
+}
+int hg_box_cmp(void *a, void *b) {
+    const HgDict *d = ((HgBox *)a)->dict;
+    if (d->cmp) return d->cmp(((HgBox *)a)->data, ((HgBox *)b)->data);
+    hg_panic("cmp on type without Ord");
+    return 0;
+}
+uint64_t hg_box_hash(void *box) {
+    const HgDict *d = ((HgBox *)box)->dict;
+    if (d->hash) return d->hash(((HgBox *)box)->data);
+    hg_panic("hash on type without Hash");
+    return 0;
+}
+HgString hg_box_display(void *box) {
+    const HgDict *d = ((HgBox *)box)->dict;
+    if (d->display) return d->display(((HgBox *)box)->data);
+    return hg_string_from_cstr(d->type_name ? d->type_name : "<value>");
+}
+void hg_elem_clone_box(void *elem) { *(void **)elem = hg_box_retain(*(void **)elem); }
+void hg_elem_drop_box(void *elem) { hg_box_release(*(void **)elem); }
+
+HgDyn hg_dyn_new(const HgDict *trait_dict, const void *src) {
+    HgDyn d = { hg_box_new(trait_dict, src), trait_dict };
+    return d;
+}
+HgDyn hg_dyn_clone(HgDyn d) {
+    HgDyn out = { NULL, d.dict };
+    if (d.data) out.data = hg_box_new(d.dict, hg_box_data(d.data));
+    return out;
+}
+void hg_dyn_drop(HgDyn d) { hg_box_release(d.data); }
+void hg_elem_clone_dyn(void *elem) { *(HgDyn *)elem = hg_dyn_clone(*(HgDyn *)elem); }
+void hg_elem_drop_dyn(void *elem) { hg_dyn_drop(*(HgDyn *)elem); }
+
+static const HgDict *g_sort_dict;
+static int cmp_dict_elem(const void *a, const void *b) {
+    return g_sort_dict->cmp(*(void *const *)a, *(void *const *)b);
+}
+void hg_list_sort_dict(HgList *l, const HgDict *dict) {
+    hg_list_ensure_unique(l);
+    if (l->buf && l->buf->len > 1) {
+        g_sort_dict = dict;
+        qsort(l->buf->items, l->buf->len, sizeof(void *), cmp_dict_elem);
+        g_sort_dict = NULL;
+    }
+    *l = list_wrap(l->buf);
+}
+static int cmp_boxed_elem(const void *a, const void *b) {
+    return hg_box_cmp(*(void *const *)a, *(void *const *)b);
+}
+void hg_list_sort_boxed(HgList *l) {
+    hg_list_ensure_unique(l);
+    if (l->buf && l->buf->len > 1)
+        qsort(l->buf->items, l->buf->len, sizeof(void *), cmp_boxed_elem);
+    *l = list_wrap(l->buf);
+}
+
 /* ---------------- Shared ---------------- */
 typedef struct { size_t rc; size_t elem_size; HgDropFn drop_elem; char data[]; } HgSharedBox;
 void *hg_shared_new_typed(const void *elem, size_t elem_size, HgDropFn drop_elem) {
