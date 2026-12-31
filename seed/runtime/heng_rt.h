@@ -11,6 +11,7 @@ typedef struct { void **items; size_t len, cap; } HgList; /* boxed elements */
 
 HgString hg_string_from_cstr(const char *s);
 HgString hg_string_concat(HgString a, HgString b);
+HgString hg_string_concat2(HgString a, HgString b, bool drop_a, bool drop_b);
 HgString hg_string_from_i64(int64_t v);
 HgString hg_string_from_u64(uint64_t v);
 HgString hg_string_from_f64(double v, const char *fmt); /* fmt: NULL/.2/>10/04/x/? */
@@ -31,6 +32,7 @@ void hg_list_drop(HgList list);
 void *hg_shared_new(const void *elem, size_t elem_size);
 void hg_print(HgString s);
 void hg_println(HgString s);
+void hg_println_owned(HgString s, bool drop);
 void hg_eprintln(HgString s);
 void hg_panic(const char *msg);
 

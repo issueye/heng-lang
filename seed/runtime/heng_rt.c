@@ -31,6 +31,12 @@ HgString hg_string_concat(HgString a, HgString b) {
     s.data[s.len] = 0;
     return s;
 }
+HgString hg_string_concat2(HgString a, HgString b, bool drop_a, bool drop_b) {
+    HgString s = hg_string_concat(a, b);
+    if (drop_a) free(a.data);
+    if (drop_b) free(b.data);
+    return s;
+}
 HgString hg_string_from_i64(int64_t v) {
     char buf[32]; snprintf(buf, sizeof buf, "%lld", (long long)v);
     return hg_string_from_cstr(buf);
@@ -108,4 +114,8 @@ void *hg_shared_new(const void *elem, size_t elem_size) {
 }
 void hg_print(HgString s) { fwrite(s.data, 1, s.len, stdout); }
 void hg_println(HgString s) { fwrite(s.data, 1, s.len, stdout); fputc('\n', stdout); }
+void hg_println_owned(HgString s, bool drop) {
+    hg_println(s);
+    if (drop) free(s.data);
+}
 void hg_eprintln(HgString s) { fwrite(s.data, 1, s.len, stderr); fputc('\n', stderr); }

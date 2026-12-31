@@ -254,7 +254,10 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
              strcmp(obj->name, "Channel") == 0);
         if (is_module) {
             if (strcmp(obj->name, "io") == 0 && strcmp(method, "println") == 0) {
-                emit(g, "hg_println("); gen_expr(g, hg_node_kid(n, 1), "String"); emit(g, ")");
+                HgNode *arg = hg_node_kid(n, 1);
+                bool temp = arg->kind == ND_STRING || arg->kind == ND_CALL;
+                emit(g, "hg_println_owned("); gen_expr(g, arg, "String");
+                emit(g, ", %s)", temp ? "true" : "false");
                 return;
             }
             if (strcmp(obj->name, "io") == 0 && strcmp(method, "print") == 0) {
@@ -447,13 +450,20 @@ static void gen_string_part(Gen *g, HgNode *part) {
         emit(g, "hg_string_from_cstr("); c_escape(g, part->name); emit(g, ")");
     }
 }
+static bool part_is_temp(HgNode *part) {
+    if (!part->kids.len) return true; /* literal chunk */
+    HgNode *e = hg_node_kid(part, 0);
+    /* formatted scalars and calls produce owned temporaries; places are borrowed */
+    return !(e->kind == ND_PATH || e->kind == ND_FIELD_ACCESS || e->kind == ND_INDEX) ||
+           !(e->ty && strcmp(e->ty, "String") == 0);
+}
 static void gen_string_from(Gen *g, HgNode *n, size_t idx) {
     if (idx + 1 >= n->kids.len) { gen_string_part(g, hg_node_kid(n, idx)); return; }
-    emit(g, "hg_string_concat(");
+    emit(g, "hg_string_concat2(");
     gen_string_part(g, hg_node_kid(n, idx));
     emit(g, ", ");
     gen_string_from(g, n, idx + 1);
-    emit(g, ")");
+    emit(g, ", %s, true)", part_is_temp(hg_node_kid(n, idx)) ? "true" : "false");
 }
 
 static void gen_expr(Gen *g, HgNode *n, const char *expected) {
