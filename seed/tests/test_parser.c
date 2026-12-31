@@ -33,6 +33,19 @@ int main(void) {
     m = parse(a, &d, "fn f(x: &i64) {}");
     assert(strcmp(hg_diags_first_error_code(&d), "E0403") == 0);
     hg_vec_free(&d.diags);
+    /* return must not swallow a next-line expression (SPEC §2.1) */
+    m = parse(a, &d, "fn f() { return\n 42 }");
+    assert(!hg_diags_has_errors(&d));
+    {
+        HgNode *fn = hg_node_kid(m, 0);
+        HgNode *body = NULL;
+        for (size_t i = 0; i < fn->kids.len; i++)
+            if (hg_node_kid(fn, i)->kind == ND_BLOCK) body = hg_node_kid(fn, i);
+        assert(body && body->kids.len == 2);
+        HgNode *ret = hg_node_kid(hg_node_kid(body, 0), 0);
+        assert(ret->kind == ND_RETURN && ret->kids.len == 0);
+    }
+    hg_vec_free(&d.diags);
     hg_arena_free(a);
     printf("test_parser ok\n");
     return 0;

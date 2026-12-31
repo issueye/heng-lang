@@ -564,7 +564,10 @@ static HgNode *parse_primary(Parser *p) {
     if (is_kw(p, "return") || is_kw(p, "break")) {
         bool is_ret = is_kw(p, "return");
         HgNode *n = node(p, is_ret ? ND_RETURN : ND_BREAK, t->span); advance(p);
-        if (expr_can_start(p) && !is_punct(p, "}")) hg_node_add(n, parse_expr(p));
+        /* statement termination by newline: an expression starting on the
+           next line is a new statement, not the return/break value */
+        if (expr_can_start(p) && !is_punct(p, "}") && cur(p)->span.line == t->span.line)
+            hg_node_add(n, parse_expr(p));
         return n;
     }
     if (eat_kw(p, "continue")) return node(p, ND_CONTINUE, t->span);

@@ -16,7 +16,7 @@ static const char *PRELUDE[] = {
     "String","Bytes","List","Map","Set","Deque","Shared","SyncShared","Weak","Span",
     "Option","Result","Ordering","Channel","BufWriter","Formatter","FmtError",
     "Some","None","Ok","Err","Ord","Eq","Hash","Display","Debug","Iterator","Error",
-    "Sender","Receiver","Mutex","RwLock","JoinHandle","Duration","Instant", NULL
+    "Sender","Receiver","Mutex","RwLock","JoinHandle","Duration","Instant","File","Chars", NULL
 };
 bool hg_is_primitive(const char *name) {
     for (int i = 0; PRIMITIVES[i]; i++) if (strcmp(name, PRIMITIVES[i]) == 0) return true;
@@ -119,6 +119,9 @@ static void bind_pattern(Resolve *r, HgNode *pat) {
 static bool root_known(Resolve *r, const char *root) {
     return scope_has(r, root) || hg_decl_lookup(root) || hg_is_prelude_type(root) ||
            (g_imports && hg_hash_get(g_imports, root)) ||
+           strncmp(root, "__rt_", 5) == 0 ||
+           strcmp(root, "panic") == 0 || strcmp(root, "assert") == 0 ||
+           strcmp(root, "unreachable") == 0 ||
            strcmp(root, "self") == 0 || strcmp(root, "Self") == 0;
 }
 static void resolve_node(Resolve *r, HgNode *n);
@@ -547,6 +550,7 @@ static const char *check_call(Check *c, HgNode *n) {
             arg_tys[nargs++] = check_expr(c, hg_node_kid(n, i), NULL);
         if (is_module) {
             if (strcmp(obj->name, "io") == 0) {
+                if (strcmp(method, "read_line") == 0) return "Result[String,io.Error]";
                 if (c->cur_fn && (c->cur_fn->flags & HG_FLAG_PUB) && !fn_has_effect(c->cur_fn, "io"))
                     hg_diag_add(c->diags, "E0601", n->span,
                                 "公开函数缺少效应标注 !io（SPEC §8.2）");
@@ -569,9 +573,25 @@ static const char *check_call(Check *c, HgNode *n) {
             }
             if (strcmp(obj->name, "String") == 0 && strcmp(method, "from_char") == 0) return "String";
             if (strcmp(obj->name, "Channel") == 0) return "(Sender[?],Receiver[?])";
-            if (strcmp(obj->name, "fs") == 0) return "Result[?,io.Error]";
+            if (strcmp(obj->name, "fs") == 0) {
+                if (strcmp(method, "read_to_string") == 0) return "Result[String,io.Error]";
+                if (strcmp(method, "write_string") == 0) return "Result[(),io.Error]";
+                if (strcmp(method, "exists") == 0) return "bool";
+                return "Result[?,io.Error]";
+            }
+            if (strcmp(obj->name, "String") == 0 && strcmp(method, "new") == 0) return "String";
+            if (strcmp(obj->name, "List") == 0 && strcmp(method, "new") == 0)
+                return nargs ? arg_tys[0] : "List[?]";
             if (strcmp(obj->name, "task") == 0) return "()";
             return "?";
+        }
+        /* nested module type path: fs.File.create(...) / io.Error... */
+        if (obj->kind == ND_FIELD_ACCESS && hg_node_kid(obj, 0)->kind == ND_PATH &&
+            hg_hash_get(g_imports, hg_node_kid(obj, 0)->name)) {
+            HgNode *mm = hg_method_lookup(obj->name, method);
+            if (mm) return fn_return_ty(mm);
+            if (strcmp(obj->name, "File") == 0)
+                return "Result[File,io.Error]";
         }
         /* user method */
         HgNode *m = hg_method_lookup(base, method);
@@ -619,6 +639,17 @@ static const char *check_call(Check *c, HgNode *n) {
             return "Span[?]";
         }
         if (strcmp(method, "chars") == 0) return "Chars";
+        if (strcmp(method, "as_bytes") == 0) return "Bytes";
+        if (strcmp(method, "as_string") == 0) return "String";
+        if (strcmp(method, "slice") == 0) return recv_ty;
+        if (strcmp(method, "is_none") == 0 || strcmp(method, "is_err") == 0) return "bool";
+        if (strcmp(method, "expect") == 0) {
+            if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) return hg_arena_strdup(g_arena, inner);
+            return "?";
+        }
+        if (strcmp(method, "read_to_string") == 0) return "Result[String,io.Error]";
+        if (strcmp(method, "write") == 0) return "Result[usize,io.Error]";
+        if (strcmp(method, "write_line") == 0) return "Result[(),io.Error]";
         if (strcmp(method, "collect") == 0) return "List[char]";
         if (strcmp(method, "copy") == 0) return recv_ty;
         if (strcmp(method, "clone") == 0) return recv_ty;
@@ -659,6 +690,20 @@ static const char *check_call(Check *c, HgNode *n) {
             const char *a = n->kids.len > 1 ? check_expr(c, hg_node_kid(n, 1), NULL) : "?";
             char buf[300]; snprintf(buf, sizeof buf, "Result[?,%s]", a);
             return hg_arena_strdup(g_arena, buf);
+        }
+        if (strncmp(path, "__rt_", 5) == 0) {
+            for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+            if (strcmp(path, "__rt_fs_exists") == 0) return "bool";
+            if (strstr(path, "print")) return "()";
+            return "bool";
+        }
+        if (strcmp(path, "panic") == 0 || strcmp(path, "unreachable") == 0) {
+            for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+            return "!";
+        }
+        if (strcmp(path, "assert") == 0) {
+            for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+            return "()";
         }
         const char *local = env_get(c, path);
         if (local) { /* closure variable call */
@@ -749,9 +794,24 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
     }
     case ND_INDEX: {
         const char *recv = check_expr(c, hg_node_kid(n, 0), NULL);
-        check_expr(c, hg_node_kid(n, 1), "usize");
+        HgNode *idx = hg_node_kid(n, 1);
         char inner[256];
-        ty = ty_arg_fwd(recv, 0, inner, sizeof inner) ? hg_arena_strdup(g_arena, inner) : "?";
+        if (idx->kind == ND_RANGE) {
+            check_expr(c, idx, NULL);
+            if (strcmp(recv, "String") == 0 || strcmp(recv, "Bytes") == 0) ty = "Span[u8]";
+            else if (ty_arg_fwd(recv, 0, inner, sizeof inner)) {
+                char buf[300]; snprintf(buf, sizeof buf, "Span[%s]", inner);
+                ty = hg_arena_strdup(g_arena, buf);
+            } else ty = "Span[?]";
+            break;
+        }
+        check_expr(c, idx, "usize");
+        if (strcmp(recv, "String") == 0) {
+            hg_diag_add(c->diags, "E0200", n->span,
+                        "String 不能按字节索引（SPEC §4.5）；用 chars() 或 slice(a, b)");
+            ty = "u8";
+        } else if (strcmp(recv, "Bytes") == 0) ty = "u8";
+        else ty = ty_arg_fwd(recv, 0, inner, sizeof inner) ? hg_arena_strdup(g_arena, inner) : "?";
         break;
     }
     case ND_QUESTION: {
@@ -974,7 +1034,13 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
     }
     case ND_STRUCT_LIT: {
         char root[128]; snprintf(root, sizeof root, "%s", n->name);
-        char *dot = strchr(root, '.'); if (dot) *dot = 0;
+        char *dot = strchr(root, '.');
+        if (dot && !hg_decl_lookup(root)) {
+            /* module-qualified struct lit io.Error {..} vs enum variant Shape.Circle {..} */
+            char head[128]; snprintf(head, sizeof head, "%.*s", (int)(dot - root), root);
+            if (hg_decl_lookup(head) && hg_decl_lookup(head)->kind == ND_ENUM) *dot = 0;
+            else memmove(root, dot + 1, strlen(dot + 1) + 1);
+        } else if (dot) *dot = 0;
         for (size_t i = 0; i < n->kids.len; i++) {
             HgNode *fi = hg_node_kid(n, i);
             const char *ft = field_ty(root, fi->name);

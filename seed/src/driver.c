@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct {
     const char *cmd;
@@ -32,6 +33,49 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
     *src_out = src;
     hg_diags_init(diags, arena, src);
     HgNode *mod = hg_parse(arena, o->file, src, len, diags);
+    /* S3 std layer: lib/std Heng wrappers merged when std.io/std.fs imported
+       (full module compilation lands in S8; API surface is SPEC §12.3). */
+    bool want_std = false;
+    for (size_t i = 0; i < mod->kids.len; i++) {
+        HgNode *item = hg_node_kid(mod, i);
+        if (item->kind == ND_IMPORT && item->name &&
+            (strcmp(item->name, "std.io") == 0 || strcmp(item->name, "std.fs") == 0))
+            want_std = true;
+    }
+    if (want_std && !hg_diags_has_errors(diags)) {
+        const char *env_dir = getenv("HENG_LIB_DIR");
+        const char *candidates[] = { env_dir, "lib/std", "../lib/std", "seed/../lib/std", NULL };
+        const char *lib_dir = NULL;
+        for (int i = 0; i < 4; i++) {
+            if (!candidates[i]) continue;
+            char probe[1024];
+            snprintf(probe, sizeof probe, "%s/io.heng", candidates[i]);
+            if (access(probe, R_OK) == 0) { lib_dir = candidates[i]; break; }
+        }
+        if (!lib_dir) {
+            hg_diag_add(diags, "E0901", mod->span,
+                        "找不到 std 源码层 lib/std（设置 HENG_LIB_DIR）");
+        } else {
+            const char *names[] = { "io.heng", "fs.heng", NULL };
+            HgVec merged = {0};
+            for (int i = 0; names[i]; i++) {
+                char path[1024];
+                snprintf(path, sizeof path, "%s/%s", lib_dir, names[i]);
+                size_t llen; char *lsrc = hg_read_file(path, &llen);
+                if (!lsrc) continue;
+                HgNode *lmod = hg_parse(arena, hg_arena_strdup(arena, path), lsrc, llen, diags);
+                for (size_t j = 0; j < lmod->kids.len; j++) {
+                    HgNode *item = hg_node_kid(lmod, j);
+                    if (item->kind != ND_IMPORT) hg_vec_push(&merged, item);
+                }
+                /* lsrc intentionally kept: AST spans reference file name only,
+                   but literal text was duplicated into arena by parser. */
+            }
+            for (size_t i = 0; i < mod->kids.len; i++) hg_vec_push(&merged, hg_node_kid(mod, i));
+            hg_vec_free(&mod->kids);
+            mod->kids = merged;
+        }
+    }
     if (o->dump_ast) hg_ast_print(mod, stdout, 0);
     if (!hg_diags_has_errors(diags)) {
         hg_resolve(arena, mod, diags);
