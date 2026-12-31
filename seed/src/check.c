@@ -466,9 +466,10 @@ static void bind_pattern_ty(Check *c, HgNode *pat, const char *ty) {
     if (!pat || pat->kind != ND_PATTERN) return;
     const char *aux = pat->aux ? pat->aux : "";
     char base[128]; hg_type_base(ty ? ty : "?", base, sizeof base);
-    if (strcmp(aux, "binding") == 0) { env_add(c, pat->name, ty ? ty : "?"); return; }
+    if (strcmp(aux, "binding") == 0) { pat->ty = hg_arena_strdup(g_arena, ty ? ty : "?"); env_add(c, pat->name, ty ? ty : "?"); return; }
     if (strcmp(aux, "field") == 0) {
         const char *ft = field_ty(base, pat->name);
+        pat->ty = hg_arena_strdup(g_arena, ft ? ft : "?");
         if (pat->kids.len) bind_pattern_ty(c, hg_node_kid(pat, 0), ft ? ft : "?");
         else env_add(c, pat->name, ft ? ft : "?");
         return;

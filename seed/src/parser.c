@@ -42,7 +42,11 @@ static HgNode *parse_fn(Parser *p, int flags);
 static char *parse_path_text(Parser *p) {
     HgToken *t = advance(p); /* ident/keyword Self */
     char buf[512]; snprintf(buf, sizeof buf, "%s", t->text);
-    while (is_punct(p, ".") && (peekn(p, 1)->kind == TK_IDENT || peekn(p, 1)->kind == TK_KEYWORD)) {
+    /* Only Capitalized segments join the path (Shape.Circle, fs.File);
+       lowercase segments are field/method access via postfix (io.println, x.area). */
+    while (is_punct(p, ".") && (peekn(p, 1)->kind == TK_IDENT || peekn(p, 1)->kind == TK_KEYWORD) &&
+           (isupper((unsigned char)peekn(p, 1)->text[0]) ||
+            strcmp(buf, "std") == 0 || strncmp(buf, "std.", 4) == 0)) {
         advance(p); HgToken *seg = advance(p);
         strncat(buf, ".", sizeof buf - strlen(buf) - 1);
         strncat(buf, seg->text, sizeof buf - strlen(buf) - 1);
