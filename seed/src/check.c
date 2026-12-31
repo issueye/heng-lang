@@ -331,6 +331,794 @@ void hg_resolve(HgArena *arena, HgNode *mod, HgDiags *diags) {
     resolve_node(&r, mod);
 }
 
+
+/* ---------------- type checker (S2 basic) ---------------- */
+typedef struct {
+    HgDiags *diags;
+    HgHash *scopes[64]; int depth;
+    const char *ret_ty;
+    const char *self_ty;
+    HgNode *cur_fn;
+    int unsafe_depth;
+} Check;
+
+static bool ty_arg_fwd(const char *ty, int idx, char *buf, size_t cap);
+static bool ty_unknown(const char *t) { return !t || strcmp(t, "?") == 0; }
+static bool ty_compat(const char *a, const char *b) {
+    if (ty_unknown(a) || ty_unknown(b)) return true;
+    if (strcmp(a, "!") == 0 || strcmp(b, "!") == 0) return true; /* bottom type */
+    if (strcmp(a, b) == 0) return true;
+    /* bare generic variable matches anything (erasure-stage inference) */
+    if (strlen(a) == 1 && isupper((unsigned char)a[0])) return true;
+    if (strlen(b) == 1 && isupper((unsigned char)b[0])) return true;
+    /* structural: Base[args] pairwise, '?' arg matches anything */
+    char ba[128], bb[128];
+    hg_type_base(a, ba, sizeof ba); hg_type_base(b, bb, sizeof bb);
+    if (strcmp(ba, bb) != 0) return false;
+    if (!strchr(a, '[') || !strchr(b, '[')) return false;
+    for (int i = 0; i < 4; i++) {
+        char aa[256], ab[256];
+        bool ha = ty_arg_fwd(a, i, aa, sizeof aa);
+        bool hb = ty_arg_fwd(b, i, ab, sizeof ab);
+        if (!ha && !hb) return true;
+        if (!ha || !hb) return false;
+        if (!ty_compat(aa, ab)) return false;
+    }
+    return true;
+}
+static bool is_int_ty(const char *t) {
+    static const char *ints[] = {"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize",NULL};
+    for (int i = 0; ints[i]; i++) if (strcmp(t, ints[i]) == 0) return true;
+    return false;
+}
+static bool is_float_ty(const char *t) { return strcmp(t,"f32")==0 || strcmp(t,"f64")==0; }
+static bool is_numeric(const char *t) { return is_int_ty(t) || is_float_ty(t); }
+
+/* extract i-th type argument from "Base[A,B]" into buf; false if none */
+static bool ty_arg_fwd(const char *ty, int idx, char *buf, size_t cap) {
+    const char *lb = strchr(ty, '[');
+    if (!lb) return false;
+    const char *p = lb + 1;
+    int depth = 0, cur = 0;
+    const char *start = p;
+    for (; *p; p++) {
+        if (*p == '[' || *p == '(') depth++;
+        else if (*p == ']' || *p == ')') { if (depth == 0) break; depth--; }
+        else if (*p == ',' && depth == 0) {
+            if (cur == idx) { snprintf(buf, cap, "%.*s", (int)(p - start), start); return true; }
+            cur++; start = p + 1;
+        }
+    }
+    if (cur == idx) { snprintf(buf, cap, "%.*s", (int)(p - start), start); return true; }
+    return false;
+}
+static void env_push(Check *c) { c->scopes[c->depth++] = hg_hash_new(); }
+static void env_pop(Check *c) { hg_hash_free(c->scopes[--c->depth]); }
+static void env_add(Check *c, const char *name, const char *ty) {
+    if (c->depth) hg_hash_put(c->scopes[c->depth-1], hg_arena_strdup(g_arena, name),
+                              (void *)hg_arena_strdup(g_arena, ty));
+}
+static const char *env_get(Check *c, const char *name) {
+    for (int i = c->depth - 1; i >= 0; i--) {
+        void *v = hg_hash_get(c->scopes[i], name);
+        if (v) return v;
+    }
+    return NULL;
+}
+static const char *fn_return_ty(HgNode *fn) {
+    for (size_t i = 0; i < fn->kids.len; i++) {
+        HgNode *k = hg_node_kid(fn, i);
+        if (k->kind == ND_TYPE && k->aux && strcmp(k->aux, "return") == 0)
+            return hg_type_string(g_arena, k);
+    }
+    return "()";
+}
+static HgNode *fn_body(HgNode *fn) {
+    for (size_t i = 0; i < fn->kids.len; i++)
+        if (hg_node_kid(fn, i)->kind == ND_BLOCK) return hg_node_kid(fn, i);
+    return NULL;
+}
+static bool fn_has_effect(HgNode *fn, const char *eff) {
+    for (size_t i = 0; i < fn->kids.len; i++) {
+        HgNode *k = hg_node_kid(fn, i);
+        if (k->kind == ND_EFFECT && strcmp(k->name, eff) == 0) return true;
+    }
+    return false;
+}
+static bool fn_has_any_effect(HgNode *fn) {
+    for (size_t i = 0; i < fn->kids.len; i++)
+        if (hg_node_kid(fn, i)->kind == ND_EFFECT) return true;
+    return false;
+}
+/* field type of struct/enum-variant; NULL if not found */
+static const char *field_ty(const char *base, const char *field) {
+    HgNode *decl = hg_decl_lookup(base);
+    if (!decl) return NULL;
+    for (size_t i = 0; i < decl->kids.len; i++) {
+        HgNode *k = hg_node_kid(decl, i);
+        if (k->kind == ND_FIELD && strcmp(k->name, field) == 0)
+            return hg_type_string(g_arena, hg_node_kid(k, 0));
+        if (k->kind == ND_VARIANT) {
+            for (size_t j = 0; j < k->kids.len; j++) {
+                HgNode *f = hg_node_kid(k, j);
+                if (f->kind == ND_FIELD && strcmp(f->name, field) == 0)
+                    return hg_type_string(g_arena, hg_node_kid(f, 0));
+            }
+        }
+    }
+    return NULL;
+}
+static HgNode *variant_decl(const char *base, const char *variant) {
+    HgNode *decl = hg_decl_lookup(base);
+    if (!decl || decl->kind != ND_ENUM) return NULL;
+    for (size_t i = 0; i < decl->kids.len; i++) {
+        HgNode *k = hg_node_kid(decl, i);
+        if (k->kind == ND_VARIANT && strcmp(k->name, variant) == 0) return k;
+    }
+    return NULL;
+}
+
+static const char *check_expr(Check *c, HgNode *n, const char *expected);
+static void check_stmt(Check *c, HgNode *n);
+static const char *check_block(Check *c, HgNode *block);
+
+static void bind_pattern_ty(Check *c, HgNode *pat, const char *ty) {
+    if (!pat || pat->kind != ND_PATTERN) return;
+    const char *aux = pat->aux ? pat->aux : "";
+    char base[128]; hg_type_base(ty ? ty : "?", base, sizeof base);
+    if (strcmp(aux, "binding") == 0) { env_add(c, pat->name, ty ? ty : "?"); return; }
+    if (strcmp(aux, "field") == 0) {
+        const char *ft = field_ty(base, pat->name);
+        if (pat->kids.len) bind_pattern_ty(c, hg_node_kid(pat, 0), ft ? ft : "?");
+        else env_add(c, pat->name, ft ? ft : "?");
+        return;
+    }
+    if (strcmp(aux, "tuple") == 0) {
+        /* tuple type "(A,B)": split naive */
+        for (size_t i = 0; i < pat->kids.len; i++)
+            bind_pattern_ty(c, hg_node_kid(pat, i), "?");
+        return;
+    }
+    if (strcmp(aux, "variant") == 0 || strcmp(aux, "struct") == 0) {
+        /* variant name may be Shape.Circle or Some */
+        const char *vname = strrchr(pat->name, '.');
+        vname = vname ? vname + 1 : pat->name;
+        if (strcmp(vname, "Some") == 0 || strcmp(vname, "Ok") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
+            if (pat->kids.len) bind_pattern_ty(c, hg_node_kid(pat, 0), inner);
+            return;
+        }
+        if (strcmp(vname, "Err") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(ty, 1, inner, sizeof inner);
+            if (pat->kids.len) bind_pattern_ty(c, hg_node_kid(pat, 0), inner);
+            return;
+        }
+        HgNode *var = variant_decl(base, vname);
+        if (var) {
+            for (size_t i = 0; i < pat->kids.len; i++) {
+                HgNode *sub = hg_node_kid(pat, i);
+                if (sub->aux && strcmp(sub->aux, "field") == 0) {
+                    bind_pattern_ty(c, sub, ty);
+                } else if (i < var->kids.len) {
+                    HgNode *f = hg_node_kid(var, i);
+                    const char *ft = f->kind == ND_FIELD
+                        ? hg_type_string(g_arena, hg_node_kid(f, 0)) : "?";
+                    bind_pattern_ty(c, sub, ft);
+                } else bind_pattern_ty(c, sub, "?");
+            }
+            return;
+        }
+        for (size_t i = 0; i < pat->kids.len; i++)
+            bind_pattern_ty(c, hg_node_kid(pat, i), "?");
+        return;
+    }
+    for (size_t i = 0; i < pat->kids.len; i++)
+        bind_pattern_ty(c, hg_node_kid(pat, i), "?");
+}
+
+static void expect_compat(Check *c, HgNode *n, const char *want, const char *got, const char *what) {
+    if (!ty_compat(want, got))
+        hg_diag_add(c->diags, "E0200", n->span, "类型不匹配（%s）: 期望 %s，得到 %s", what, want, got);
+}
+
+/* substitute generic var in type string (exact or inside brackets) */
+static const char *subst_ty(const char *ty, HgHash *map) {
+    if (!map) return ty;
+    void *v = hg_hash_get(map, ty);
+    if (v) return v;
+    return ty;
+}
+
+static const char *check_call(Check *c, HgNode *n) {
+    HgNode *callee = hg_node_kid(n, 0);
+    /* method call */
+    if (callee->kind == ND_FIELD_ACCESS) {
+        const char *recv_ty = check_expr(c, hg_node_kid(callee, 0), NULL);
+        const char *method = callee->name;
+        char base[128]; hg_type_base(recv_ty, base, sizeof base);
+        /* module function: io.println, fs.read_to_string, Shared.new, String.from_char,
+           Channel.bounded, task.scope, BufWriter.new ... */
+        HgNode *obj = hg_node_kid(callee, 0);
+        bool is_module = obj->kind == ND_PATH && !env_get(c, obj->name) &&
+                         (hg_hash_get(g_imports, obj->name) || hg_is_prelude_type(obj->name));
+        const char *arg_tys[16]; int nargs = 0;
+        for (size_t i = 1; i < n->kids.len && nargs < 16; i++)
+            arg_tys[nargs++] = check_expr(c, hg_node_kid(n, i), NULL);
+        if (is_module) {
+            if (strcmp(obj->name, "io") == 0) {
+                if (c->cur_fn && (c->cur_fn->flags & HG_FLAG_PUB) && !fn_has_effect(c->cur_fn, "io"))
+                    hg_diag_add(c->diags, "E0601", n->span,
+                                "公开函数缺少效应标注 !io（SPEC §8.2）");
+                else if (c->cur_fn && fn_has_any_effect(c->cur_fn) && !fn_has_effect(c->cur_fn, "io") &&
+                         !fn_has_effect(c->cur_fn, "pure") == false) { /* pure handled below */ }
+                if (c->cur_fn && fn_has_effect(c->cur_fn, "pure"))
+                    hg_diag_add(c->diags, "E0601", n->span, "pure 函数不能调用 io（SPEC §8.2）");
+                return "()";
+            }
+            if (strcmp(method, "new") == 0) {
+                if (strcmp(obj->name, "Shared") == 0 || strcmp(obj->name, "SyncShared") == 0) {
+                    char buf[300];
+                    snprintf(buf, sizeof buf, "%s[%s]", obj->name, nargs ? arg_tys[0] : "?");
+                    return hg_arena_strdup(g_arena, buf);
+                }
+                if (strcmp(obj->name, "BufWriter") == 0) return "BufWriter";
+                HgNode *m = hg_method_lookup(obj->name, "new");
+                if (m) return fn_return_ty(m);
+                return obj->name;
+            }
+            if (strcmp(obj->name, "String") == 0 && strcmp(method, "from_char") == 0) return "String";
+            if (strcmp(obj->name, "Channel") == 0) return "(Sender[?],Receiver[?])";
+            if (strcmp(obj->name, "fs") == 0) return "Result[?,io.Error]";
+            if (strcmp(obj->name, "task") == 0) return "()";
+            return "?";
+        }
+        /* user method */
+        HgNode *m = hg_method_lookup(base, method);
+        if (m) {
+            /* check arg types against params (skip self) */
+            int ai = 0;
+            for (size_t i = 0; i < m->kids.len; i++) {
+                HgNode *k = hg_node_kid(m, i);
+                if (k->kind != ND_PARAM) continue;
+                if (k->name && strcmp(k->name, "self") == 0) continue;
+                if (ai < nargs && k->kids.len)
+                    expect_compat(c, hg_node_kid(n, ai + 1),
+                                  hg_type_string(g_arena, hg_node_kid(k, 0)), arg_tys[ai], "参数");
+                ai++;
+            }
+            const char *rt = fn_return_ty(m);
+            if (strcmp(rt, "Self") == 0) return recv_ty;
+            return rt;
+        }
+        /* builtin methods */
+        char inner[256];
+        if (strcmp(method, "len") == 0 || strcmp(method, "is_empty") == 0)
+            return strcmp(method, "len") == 0 ? "usize" : "bool";
+        if (strcmp(method, "parse_f64") == 0) return "Option[f64]";
+        if (strcmp(method, "unwrap") == 0) {
+            if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) return hg_arena_strdup(g_arena, inner);
+            return "?";
+        }
+        if (strcmp(method, "is_some") == 0 || strcmp(method, "is_digit") == 0 ||
+            strcmp(method, "is_alphabetic") == 0 || strcmp(method, "contains") == 0) return "bool";
+        if (strcmp(method, "to_digit") == 0) return "i64";
+        if (strcmp(method, "cmp") == 0) return "Ordering";
+        if (strcmp(method, "get") == 0) {
+            if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) {
+                char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", inner);
+                return hg_arena_strdup(g_arena, buf);
+            }
+            return "Option[?]";
+        }
+        if (strcmp(method, "span") == 0) {
+            if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) {
+                char buf[300]; snprintf(buf, sizeof buf, "Span[%s]", inner);
+                return hg_arena_strdup(g_arena, buf);
+            }
+            return "Span[?]";
+        }
+        if (strcmp(method, "chars") == 0) return "Chars";
+        if (strcmp(method, "collect") == 0) return "List[char]";
+        if (strcmp(method, "copy") == 0) return recv_ty;
+        if (strcmp(method, "clone") == 0) return recv_ty;
+        if (strcmp(method, "recv") == 0) return "Option[?]";
+        if (strcmp(method, "send") == 0) return "Result[(),SendError]";
+        if (strcmp(method, "flush") == 0 || strcmp(method, "write_line") == 0 ||
+            strcmp(method, "sync") == 0 || strcmp(method, "close") == 0)
+            return "Result[(),io.Error]";
+        if (strcmp(method, "push") == 0 || strcmp(method, "push_str") == 0 ||
+            strcmp(method, "push_char") == 0 || strcmp(method, "sort") == 0 ||
+            strcmp(method, "spawn") == 0) return "()";
+        return "?";
+    }
+    /* plain function / constructor */
+    if (callee->kind == ND_PATH) {
+        const char *path = callee->name;
+        const char *last = strrchr(path, '.');
+        last = last ? last + 1 : path;
+        /* enum variant constructor Token.Ident(x) / Shape.Circle(...) */
+        if (last != path) {
+            char root[128]; snprintf(root, sizeof root, "%.*s", (int)(last - path - 1), path);
+            HgNode *decl = hg_decl_lookup(root);
+            for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+            if (decl && decl->kind == ND_ENUM) return hg_arena_strdup(g_arena, root);
+            return "?";
+        }
+        if (strcmp(path, "Some") == 0) {
+            const char *a = n->kids.len > 1 ? check_expr(c, hg_node_kid(n, 1), NULL) : "?";
+            char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", a);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(path, "Ok") == 0) {
+            const char *a = n->kids.len > 1 ? check_expr(c, hg_node_kid(n, 1), NULL) : "()";
+            char buf[300]; snprintf(buf, sizeof buf, "Result[%s,?]", a);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(path, "Err") == 0) {
+            const char *a = n->kids.len > 1 ? check_expr(c, hg_node_kid(n, 1), NULL) : "?";
+            char buf[300]; snprintf(buf, sizeof buf, "Result[?,%s]", a);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        const char *local = env_get(c, path);
+        if (local) { /* closure variable call */
+            for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+            return "?";
+        }
+        HgNode *fn = hg_decl_lookup(path);
+        if (fn && fn->kind == ND_FN) {
+            /* generic inference: map type vars from arg types */
+            HgHash *subst = hg_hash_new();
+            int ai = 0;
+            for (size_t i = 0; i < fn->kids.len; i++) {
+                HgNode *k = hg_node_kid(fn, i);
+                if (k->kind != ND_PARAM) continue;
+                const char *pty = k->kids.len ? hg_type_string(g_arena, hg_node_kid(k, 0)) : "?";
+                if (ai + 1 < (int)n->kids.len) {
+                    const char *aty = check_expr(c, hg_node_kid(n, ai + 1), pty);
+                    /* if param type is a bare generic var, bind it */
+                    bool is_var = false;
+                    for (size_t j = 0; j < fn->kids.len; j++) {
+                        HgNode *g = hg_node_kid(fn, j);
+                        if (g->kind == ND_GENERIC && strcmp(g->name, pty) == 0) is_var = true;
+                    }
+                    if (is_var) hg_hash_put(subst, hg_arena_strdup(g_arena, pty), (void *)aty);
+                    else expect_compat(c, hg_node_kid(n, ai + 1), pty, aty, "参数");
+                }
+                ai++;
+            }
+            if (ai != (int)n->kids.len - 1)
+                hg_diag_add(c->diags, "E0200", n->span, "参数个数不匹配: %s 期望 %d 个，得到 %zu 个",
+                            path, ai, n->kids.len - 1);
+            const char *rt = subst_ty(fn_return_ty(fn), subst);
+            hg_hash_free(subst);
+            return rt;
+        }
+        for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+        return "?";
+    }
+    check_expr(c, callee, NULL);
+    for (size_t i = 1; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+    return "?";
+}
+
+static const char *check_expr(Check *c, HgNode *n, const char *expected) {
+    const char *ty = "?";
+    if (!n) return "?";
+    switch (n->kind) {
+    case ND_INT: ty = n->aux && *n->aux ? n->aux : (expected && is_int_ty(expected) ? expected : "i64"); break;
+    case ND_FLOAT: ty = n->aux && *n->aux ? n->aux : (expected && is_float_ty(expected) ? expected : "f64"); break;
+    case ND_BOOL: ty = "bool"; break;
+    case ND_CHAR: ty = "char"; break;
+    case ND_BYTES: ty = "Bytes"; break;
+    case ND_STRING:
+        for (size_t i = 0; i < n->kids.len; i++) {
+            HgNode *part = hg_node_kid(n, i);
+            if (part->kids.len) check_expr(c, hg_node_kid(part, 0), NULL);
+        }
+        ty = "String"; break;
+    case ND_PATH: {
+        const char *local = env_get(c, n->name);
+        if (local) { ty = local; break; }
+        if (strcmp(n->name, "self") == 0) { ty = c->self_ty ? c->self_ty : "?"; break; }
+        if (strcmp(n->name, "None") == 0) { ty = "Option[?]"; break; }
+        const char *last = strrchr(n->name, '.');
+        if (last) {
+            char root[128]; snprintf(root, sizeof root, "%.*s", (int)(last - n->name), n->name);
+            HgNode *decl = hg_decl_lookup(root);
+            if (decl && decl->kind == ND_ENUM) { ty = hg_arena_strdup(g_arena, root); break; }
+            ty = "?"; break;
+        }
+        HgNode *decl = hg_decl_lookup(n->name);
+        if (decl && (decl->kind == ND_CONST || decl->kind == ND_STATIC))
+            ty = hg_type_string(g_arena, hg_node_kid(decl, 0));
+        else ty = "?";
+        break;
+    }
+    case ND_CALL: ty = check_call(c, n); break;
+    case ND_FIELD_ACCESS: {
+        const char *recv = check_expr(c, hg_node_kid(n, 0), NULL);
+        char base[128]; hg_type_base(recv, base, sizeof base);
+        if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(recv, 0, inner, sizeof inner);
+            hg_type_base(inner, base, sizeof base);
+        }
+        const char *ft = field_ty(base, n->name);
+        ty = ft ? ft : "?";
+        break;
+    }
+    case ND_INDEX: {
+        const char *recv = check_expr(c, hg_node_kid(n, 0), NULL);
+        check_expr(c, hg_node_kid(n, 1), "usize");
+        char inner[256];
+        ty = ty_arg_fwd(recv, 0, inner, sizeof inner) ? hg_arena_strdup(g_arena, inner) : "?";
+        break;
+    }
+    case ND_QUESTION: {
+        const char *inner_ty = check_expr(c, hg_node_kid(n, 0), NULL);
+        char base[128]; hg_type_base(inner_ty, base, sizeof base);
+        if (strcmp(base, "Result") != 0 && strcmp(base, "Option") != 0 && !ty_unknown(inner_ty))
+            hg_diag_add(c->diags, "E0304", n->span, "? 只能用于 Result/Option，得到 %s", inner_ty);
+        if (c->ret_ty) {
+            char rbase[128]; hg_type_base(c->ret_ty, rbase, sizeof rbase);
+            if (strcmp(rbase, base) != 0 && !ty_unknown(inner_ty))
+                hg_diag_add(c->diags, "E0304", n->span,
+                            "? 的错误类型与函数返回 %s 不匹配", c->ret_ty);
+        }
+        char inner[256];
+        ty = ty_arg_fwd(inner_ty, 0, inner, sizeof inner) ? hg_arena_strdup(g_arena, inner) : "?";
+        break;
+    }
+    case ND_AS: {
+        const char *from = check_expr(c, hg_node_kid(n, 0), NULL);
+        const char *to = hg_type_string(g_arena, hg_node_kid(n, 1));
+        bool ok = (is_numeric(from) && is_numeric(to)) ||
+                  (strcmp(from, "char") == 0 && is_int_ty(to)) ||
+                  (is_int_ty(to) && hg_decl_lookup(from) && hg_decl_lookup(from)->kind == ND_ENUM) ||
+                  ty_unknown(from);
+        if (!ok) hg_diag_add(c->diags, "E0303", n->span, "非法 as 转换: %s as %s", from, to);
+        ty = to; break;
+    }
+    case ND_UNARY: {
+        const char *inner_ty = check_expr(c, hg_node_kid(n, 0), NULL);
+        ty = strcmp(n->name, "!") == 0 ? "bool" : inner_ty;
+        break;
+    }
+    case ND_BINARY: {
+        const char *lt = check_expr(c, hg_node_kid(n, 0), NULL);
+        const char *rt = check_expr(c, hg_node_kid(n, 1), lt);
+        const char *op = n->name;
+        if (strcmp(op,"&&")==0 || strcmp(op,"||")==0) {
+            expect_compat(c, n, "bool", lt, "逻辑运算");
+            expect_compat(c, n, "bool", rt, "逻辑运算");
+            ty = "bool";
+        } else if (strcmp(op,"==")==0 || strcmp(op,"!=")==0 || strcmp(op,"<")==0 ||
+                   strcmp(op,"<=")==0 || strcmp(op,">")==0 || strcmp(op,">=")==0 ||
+                   strcmp(op,"===")==0 || strcmp(op,"!==")==0) {
+            if (!ty_compat(lt, rt) && !(is_numeric(lt) && is_numeric(rt) && strcmp(lt,rt)==0))
+                expect_compat(c, n, lt, rt, "比较");
+            ty = "bool";
+        } else {
+            if (!ty_compat(lt, rt))
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "算术类型不匹配: %s %s %s（无隐式转换）", lt, op, rt);
+            ty = ty_unknown(lt) ? rt : lt;
+        }
+        break;
+    }
+    case ND_RANGE: {
+        const char *lt = check_expr(c, hg_node_kid(n, 0), NULL);
+        check_expr(c, hg_node_kid(n, 1), lt);
+        char buf[300]; snprintf(buf, sizeof buf, "Range[%s]", lt);
+        ty = hg_arena_strdup(g_arena, buf);
+        break;
+    }
+    case ND_IF: {
+        HgNode *cond = hg_node_kid(n, 0);
+        env_push(c);
+        if (cond->kind == ND_LET) {
+            const char *ct = check_expr(c, hg_node_kid(cond, 1), NULL);
+            bind_pattern_ty(c, hg_node_kid(cond, 0), ct);
+        } else {
+            const char *ct = check_expr(c, cond, "bool");
+            expect_compat(c, cond, "bool", ct, "if 条件");
+        }
+        const char *tt = check_block(c, hg_node_kid(n, 1));
+        env_pop(c);
+        if (n->kids.len > 2) {
+            HgNode *els = hg_node_kid(n, 2);
+            const char *et = els->kind == ND_BLOCK ? check_block(c, els) : check_expr(c, els, tt);
+            if (!ty_compat(tt, et))
+                hg_diag_add(c->diags, "E0200", n->span, "if 分支类型不一致: %s 与 %s", tt, et);
+            ty = ty_unknown(tt) ? et : tt;
+        } else ty = "()";
+        break;
+    }
+    case ND_MATCH: {
+        const char *scrut = check_expr(c, hg_node_kid(n, 0), NULL);
+        char base[128]; hg_type_base(scrut, base, sizeof base);
+        HgHash *covered = hg_hash_new();
+        bool wildcard = false;
+        const char *arm_ty = NULL;
+        for (size_t i = 1; i < n->kids.len; i++) {
+            HgNode *arm = hg_node_kid(n, i);
+            HgNode *pat = hg_node_kid(arm, 0);
+            bool has_guard = arm->kids.len > 2;
+            if (!has_guard && pat->aux) {
+                if (strcmp(pat->aux, "wildcard") == 0 || strcmp(pat->aux, "binding") == 0)
+                    wildcard = true;
+                else if (pat->name) {
+                    const char *vname = strrchr(pat->name, '.');
+                    hg_hash_put(covered, hg_arena_strdup(g_arena, vname ? vname + 1 : pat->name), (void *)1);
+                }
+            }
+            env_push(c);
+            bind_pattern_ty(c, pat, scrut);
+            const char *bt = "?";
+            for (size_t j = 1; j < arm->kids.len; j++) {
+                HgNode *k = hg_node_kid(arm, j);
+                if (k->aux && strcmp(k->aux, "guard") == 0) check_expr(c, k, "bool");
+                else bt = k->kind == ND_BLOCK ? check_block(c, k) : check_expr(c, k, arm_ty);
+            }
+            env_pop(c);
+            if (!arm_ty) arm_ty = bt;
+            else if (!ty_compat(arm_ty, bt))
+                hg_diag_add(c->diags, "E0200", arm->span, "match 臂类型不一致: %s 与 %s", arm_ty, bt);
+        }
+        /* exhaustiveness */
+        if (!wildcard) {
+            HgNode *decl = hg_decl_lookup(base);
+            if (decl && decl->kind == ND_ENUM) {
+                char missing[256] = "";
+                for (size_t i = 0; i < decl->kids.len; i++) {
+                    HgNode *v = hg_node_kid(decl, i);
+                    if (v->kind == ND_VARIANT && !hg_hash_get(covered, v->name)) {
+                        if (*missing) strcat(missing, ", ");
+                        strcat(missing, v->name);
+                    }
+                }
+                if (*missing)
+                    hg_diag_add(c->diags, "E0205", n->span, "match 不穷尽，未覆盖变体: %s", missing);
+            } else if (strcmp(base, "Option") == 0) {
+                if (!hg_hash_get(covered, "Some") || !hg_hash_get(covered, "None"))
+                    hg_diag_add(c->diags, "E0205", n->span, "match 不穷尽，未覆盖 Option 变体");
+            } else if (strcmp(base, "Result") == 0) {
+                if (!hg_hash_get(covered, "Ok") || !hg_hash_get(covered, "Err"))
+                    hg_diag_add(c->diags, "E0205", n->span, "match 不穷尽，未覆盖 Result 变体");
+            }
+        }
+        hg_hash_free(covered);
+        ty = arm_ty ? arm_ty : "()";
+        break;
+    }
+    case ND_WHILE: {
+        HgNode *cond = hg_node_kid(n, 0);
+        env_push(c);
+        if (cond->kind == ND_LET) {
+            const char *ct = check_expr(c, hg_node_kid(cond, 1), NULL);
+            bind_pattern_ty(c, hg_node_kid(cond, 0), ct);
+        } else expect_compat(c, cond, "bool", check_expr(c, cond, "bool"), "while 条件");
+        check_block(c, hg_node_kid(n, 1));
+        env_pop(c);
+        ty = "()"; break;
+    }
+    case ND_FOR: {
+        const char *iter_ty = check_expr(c, hg_node_kid(n, 1), NULL);
+        char base[128]; hg_type_base(iter_ty, base, sizeof base);
+        char elem[256] = "?";
+        if (strcmp(base, "String") == 0) strcpy(elem, "char");
+        else ty_arg_fwd(iter_ty, 0, elem, sizeof elem);
+        env_push(c);
+        bind_pattern_ty(c, hg_node_kid(n, 0), elem);
+        check_block(c, hg_node_kid(n, 2));
+        env_pop(c);
+        ty = "()"; break;
+    }
+    case ND_LOOP: check_block(c, hg_node_kid(n, 0)); ty = "?"; break;
+    case ND_CLOSURE: {
+        env_push(c);
+        for (size_t i = 0; i < n->kids.len; i++) {
+            HgNode *k = hg_node_kid(n, i);
+            if (k->kind == ND_PARAM)
+                env_add(c, k->name, k->kids.len ? hg_type_string(g_arena, hg_node_kid(k, 0)) : "?");
+        }
+        HgNode *body = hg_node_kid(n, n->kids.len - 1);
+        const char *bt = body->kind == ND_BLOCK ? check_block(c, body) : check_expr(c, body, NULL);
+        env_pop(c);
+        char buf[300]; snprintf(buf, sizeof buf, "fn()->%s", bt);
+        ty = hg_arena_strdup(g_arena, buf);
+        break;
+    }
+    case ND_RETURN: {
+        if (n->kids.len) {
+            const char *rt = check_expr(c, hg_node_kid(n, 0), c->ret_ty);
+            if (c->ret_ty) expect_compat(c, n, c->ret_ty, rt, "返回值");
+        }
+        ty = "!"; break;
+    }
+    case ND_BREAK:
+        if (n->kids.len) check_expr(c, hg_node_kid(n, 0), NULL);
+        ty = "!"; break;
+    case ND_CONTINUE: ty = "!"; break;
+    case ND_UNSAFE:
+        c->unsafe_depth++;
+        ty = check_block(c, hg_node_kid(n, 0));
+        c->unsafe_depth--;
+        break;
+    case ND_BLOCK: ty = check_block(c, n); break;
+    case ND_LIST_LIT: {
+        const char *elem = "?";
+        if (expected) { char inner[256]; if (ty_arg_fwd(expected, 0, inner, sizeof inner)) elem = hg_arena_strdup(g_arena, inner); }
+        for (size_t i = 0; i < n->kids.len; i++) {
+            if (n->aux && strcmp(n->aux, "repeat") == 0 && i == 1) {
+                check_expr(c, hg_node_kid(n, i), "usize");
+                break;
+            }
+            const char *et = check_expr(c, hg_node_kid(n, i), ty_unknown(elem) ? NULL : elem);
+            if (ty_unknown(elem)) elem = et;
+            else expect_compat(c, hg_node_kid(n, i), elem, et, "列表元素");
+        }
+        char buf[300]; snprintf(buf, sizeof buf, "List[%s]", elem);
+        ty = hg_arena_strdup(g_arena, buf);
+        break;
+    }
+    case ND_TUPLE_LIT: {
+        char buf[512] = "(";
+        for (size_t i = 0; i < n->kids.len; i++) {
+            if (i) strcat(buf, ",");
+            strcat(buf, check_expr(c, hg_node_kid(n, i), NULL));
+        }
+        strcat(buf, ")");
+        ty = n->kids.len ? hg_arena_strdup(g_arena, buf) : "()";
+        break;
+    }
+    case ND_STRUCT_LIT: {
+        char root[128]; snprintf(root, sizeof root, "%s", n->name);
+        char *dot = strchr(root, '.'); if (dot) *dot = 0;
+        for (size_t i = 0; i < n->kids.len; i++) {
+            HgNode *fi = hg_node_kid(n, i);
+            const char *ft = field_ty(root, fi->name);
+            const char *vt = check_expr(c, hg_node_kid(fi, 0), ft);
+            if (ft) expect_compat(c, fi, ft, vt, "字段");
+        }
+        ty = hg_arena_strdup(g_arena, root);
+        break;
+    }
+    default:
+        for (size_t i = 0; i < n->kids.len; i++) check_expr(c, hg_node_kid(n, i), NULL);
+        ty = "?";
+        break;
+    }
+    n->ty = hg_arena_strdup(g_arena, ty);
+    return n->ty;
+}
+
+static void check_stmt(Check *c, HgNode *n) {
+    switch (n->kind) {
+    case ND_LET: {
+        HgNode *pat = hg_node_kid(n, 0);
+        const char *annot = NULL;
+        HgNode *init = NULL;
+        for (size_t i = 1; i < n->kids.len; i++) {
+            HgNode *k = hg_node_kid(n, i);
+            if (k->kind == ND_TYPE) annot = hg_type_string(g_arena, k);
+            else init = k;
+        }
+        if (annot && annot[0] == '*' && c->unsafe_depth == 0)
+            hg_diag_add(c->diags, "E0701", n->span, "裸指针只能出现在 unsafe/extern 上下文（SPEC §11）");
+        const char *ity = init ? check_expr(c, init, annot) : "?";
+        if (annot) expect_compat(c, n, annot, ity, "变量标注");
+        bind_pattern_ty(c, pat, annot ? annot : ity);
+        break;
+    }
+    case ND_ASSIGN: {
+        const char *lt = check_expr(c, hg_node_kid(n, 0), NULL);
+        const char *rt = check_expr(c, hg_node_kid(n, 1), lt);
+        expect_compat(c, n, lt, rt, "赋值");
+        break;
+    }
+    case ND_DEFER: check_expr(c, hg_node_kid(n, 0), NULL); break;
+    case ND_EXPR_STMT: check_expr(c, hg_node_kid(n, 0), NULL); break;
+    default: check_expr(c, n, NULL); break;
+    }
+}
+
+static const char *check_block(Check *c, HgNode *block) {
+    if (!block) return "()";
+    env_push(c);
+    const char *ty = "()";
+    for (size_t i = 0; i < block->kids.len; i++) {
+        HgNode *s = hg_node_kid(block, i);
+        if (s->kind == ND_EXPR_STMT && (s->flags & HG_FLAG_TAIL))
+            ty = check_expr(c, hg_node_kid(s, 0), NULL);
+        else check_stmt(c, s);
+    }
+    env_pop(c);
+    block->ty = hg_arena_strdup(g_arena, ty);
+    return ty;
+}
+
+static void check_fn(Check *c, HgNode *fn, const char *self_ty) {
+    HgNode *body = fn_body(fn);
+    if ((fn->flags & HG_FLAG_PUB) && !fn_has_any_effect(fn) && body)
+        hg_diag_add(c->diags, "E0601", fn->span,
+                    "公开函数 '%s' 必须标注效应（可为 pure，SPEC §8.2）", fn->name);
+    if (!body) return;
+    const char *save_ret = c->ret_ty, *save_self = c->self_ty;
+    HgNode *save_fn = c->cur_fn;
+    c->ret_ty = fn_return_ty(fn);
+    c->self_ty = self_ty;
+    c->cur_fn = fn;
+    env_push(c);
+    for (size_t i = 0; i < fn->kids.len; i++) {
+        HgNode *k = hg_node_kid(fn, i);
+        if (k->kind == ND_PARAM && k->name) {
+            if (strcmp(k->name, "self") == 0) env_add(c, "self", self_ty ? self_ty : "?");
+            else env_add(c, k->name, k->kids.len ? hg_type_string(g_arena, hg_node_kid(k, 0)) : "?");
+        }
+        if (k->kind == ND_GENERIC) env_add(c, k->name, k->name);
+    }
+    const char *bt = check_block(c, body);
+    if (strcmp(c->ret_ty, "()") != 0 && !ty_compat(c->ret_ty, bt))
+        hg_diag_add(c->diags, "E0200", fn->span, "函数 '%s' 返回类型不匹配: 期望 %s，得到 %s",
+                    fn->name, c->ret_ty, bt);
+    env_pop(c);
+    c->ret_ty = save_ret; c->self_ty = save_self; c->cur_fn = save_fn;
+}
+
 void hg_check(HgArena *arena, HgNode *mod, HgDiags *diags) {
-    (void)arena; (void)mod; (void)diags; /* replaced in type-check commit */
+    g_arena = arena;
+    Check c = { .diags = diags };
+    for (size_t i = 0; i < mod->kids.len; i++) {
+        HgNode *item = hg_node_kid(mod, i);
+        if (item->kind == ND_STRUCT) {
+            for (size_t j = 0; j < item->kids.len; j++) {
+                HgNode *f = hg_node_kid(item, j);
+                if (f->kind != ND_FIELD) continue;
+                const char *ft = hg_type_string(arena, hg_node_kid(f, 0));
+                char base[128]; hg_type_base(ft, base, sizeof base);
+                if (strcmp(base, "Span") == 0)
+                    hg_diag_add(diags, "E0401", f->span,
+                                "Span 不能作字段类型（借用视图，SPEC §5.4）；改用 List");
+                if (ft[0] == '*')
+                    hg_diag_add(diags, "E0701", f->span, "裸指针字段只能在 unsafe/extern 上下文");
+                if (strcmp(ft, item->name) == 0)
+                    hg_diag_add_fix(diags, "E0405", f->span, "经 Option/List/Shared 间接持有",
+                                    "结构体 '%s' 直接自包含，尺寸无限", item->name);
+            }
+        } else if (item->kind == ND_IMPL) {
+            char base[128] = "";
+            for (size_t j = 0; j < item->kids.len; j++) {
+                HgNode *k = hg_node_kid(item, j);
+                if (k->kind == ND_TYPE && k->aux && strcmp(k->aux, "target") == 0)
+                    hg_type_base(hg_type_string(arena, k), base, sizeof base);
+            }
+            if (item->name) { /* trait impl: orphan rule */
+                bool trait_local = hg_decl_lookup(item->name) &&
+                                   hg_decl_lookup(item->name)->kind == ND_TRAIT;
+                bool type_local = hg_decl_lookup(base) != NULL;
+                if (!trait_local && !type_local)
+                    hg_diag_add(diags, "E0207", item->span,
+                                "孤儿规则: impl %s for %s 两者都不在本模块", item->name, base);
+            }
+            for (size_t j = 0; j < item->kids.len; j++) {
+                HgNode *k = hg_node_kid(item, j);
+                if (k->kind == ND_FN) check_fn(&c, k, base);
+            }
+        } else if (item->kind == ND_FN) {
+            check_fn(&c, item, NULL);
+        } else if (item->kind == ND_TRAIT) {
+            for (size_t j = 0; j < item->kids.len; j++) {
+                HgNode *k = hg_node_kid(item, j);
+                if (k->kind == ND_FN) check_fn(&c, k, "Self");
+            }
+        } else if (item->kind == ND_CONST || item->kind == ND_STATIC) {
+            env_push(&c);
+            if (item->kids.len > 1) check_expr(&c, hg_node_kid(item, 1), NULL);
+            env_pop(&c);
+        } else if (item->kind == ND_TEST) {
+            env_push(&c);
+            if (item->kids.len) check_block(&c, hg_node_kid(item, 0));
+            env_pop(&c);
+        }
+    }
 }
