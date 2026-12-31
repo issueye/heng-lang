@@ -68,8 +68,7 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
                     HgNode *item = hg_node_kid(lmod, j);
                     if (item->kind != ND_IMPORT) hg_vec_push(&merged, item);
                 }
-                /* lsrc intentionally kept: AST spans reference file name only,
-                   but literal text was duplicated into arena by parser. */
+                free(lsrc); /* literal text duplicated into arena by parser */
             }
             for (size_t i = 0; i < mod->kids.len; i++) hg_vec_push(&merged, hg_node_kid(mod, i));
             hg_vec_free(&mod->kids);
