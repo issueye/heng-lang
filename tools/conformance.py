@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Conformance runner: reads case headers in docs/conformance/*.heng.
+
+Categories: run | run-panic | check-error | autofix (see docs/conformance/README.md).
+Cases beyond the current compiler stage are reported as SKIP with a reason,
+never silently counted as pass.
+"""
+import os, re, subprocess, sys, glob, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HENG = os.path.join(ROOT, "build", "heng")
+CASES = sorted(glob.glob(os.path.join(ROOT, "docs", "conformance", "*.heng")))
+
+# Cases whose feature stage has not landed yet: name-prefix -> reason.
+# Updated as S3-S8 land; keep honest.
+SKIP_REASONS = {
+    "fix-": "autofix engine lands in S5/S6",
+    "conc-": "concurrency runtime lands in S7",
+    "panic-": "runtime panic checks land in S3",
+    "eff-01": "effect checking lands after S2 batch",
+    "own-03": "ownership autofix tier-3 lands in S5/S6",
+    "own-04": "Shared runtime lands in S3",
+    "type-06": "generics erasure lands in S4",
+    "type-07": "orphan rule lands in S4",
+    "type-08": "Option/? codegen lands in S3",
+    "unsafe-01": "unsafe boundary check lands in S8",
+}
+
+def parse_header(path):
+    meta = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"//\s*(case|spec|expect|s0):\s*(.*)", line)
+            if m:
+                meta[m.group(1)] = m.group(2).strip()
+            elif line.strip() and not line.startswith("//"):
+                break
+    return meta
+
+def run_cmd(args, timeout=20):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=ROOT)
+    return p.returncode, p.stdout, p.stderr
+
+def main():
+    passed = failed = skipped = 0
+    failures, skips = [], []
+    for path in CASES:
+        name = os.path.basename(path)
+        meta = parse_header(path)
+        case, expect = meta.get("case", ""), meta.get("expect", "")
+        skip_reason = next((r for k, r in SKIP_REASONS.items() if name.startswith(k)), None)
+        if skip_reason:
+            skipped += 1; skips.append(f"{name}: {skip_reason}"); continue
+        try:
+            if case == "check-error":
+                want = re.search(r"diagnostic:\s*(E\d+)", expect).group(1)
+                rc, out, err = run_cmd([HENG, "check", path])
+                m = re.search(r"error\[(E\d+)\]", err)
+                got = m.group(1) if m else None
+                if rc != 0 and got == want:
+                    passed += 1
+                else:
+                    failed += 1; failures.append(f"{name}: want {want}, got rc={rc} code={got}")
+            elif case == "run":
+                want = expect.split("stdout:", 1)[1].strip()
+                rc, out, err = run_cmd([HENG, "run", path])
+                if rc == 0 and out.strip() == want:
+                    passed += 1
+                else:
+                    failed += 1; failures.append(f"{name}: want stdout {want!r}, got rc={rc} out={out.strip()!r} err={err.strip()[:200]!r}")
+            else:
+                skipped += 1; skips.append(f"{name}: category {case} not yet supported by runner")
+        except subprocess.TimeoutExpired:
+            failed += 1; failures.append(f"{name}: timeout")
+    print(f"conformance: {passed} passed, {failed} failed, {skipped} skipped, {len(CASES)} total")
+    for s in skips:
+        print(f"  SKIP {s}")
+    for f in failures:
+        print(f"  FAIL {f}")
+    return 1 if failed else 0
+
+if __name__ == "__main__":
+    sys.exit(main())
