@@ -17,13 +17,9 @@ SKIP_REASONS = {
     "fix-": "autofix engine lands in S5/S6",
     "conc-": "concurrency runtime lands in S7",
     "panic-": "runtime panic checks land in S3",
-    "eff-01": "effect checking lands after S2 batch",
     "own-03": "ownership autofix tier-3 lands in S5/S6",
-    "own-04": "Shared runtime lands in S3",
     "type-06": "generics erasure lands in S4",
     "type-07": "orphan rule lands in S4",
-    "type-08": "Option/? codegen lands in S3",
-    "unsafe-01": "unsafe boundary check lands in S8",
 }
 
 def parse_header(path):

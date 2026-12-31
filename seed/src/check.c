@@ -721,7 +721,7 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
         const char *local = env_get(c, n->name);
         if (local) { ty = local; break; }
         if (strcmp(n->name, "self") == 0) { ty = c->self_ty ? c->self_ty : "?"; break; }
-        if (strcmp(n->name, "None") == 0) { ty = "Option[?]"; break; }
+        if (strcmp(n->name, "None") == 0) { ty = expected ? expected : "Option[?]"; break; }
         const char *last = strrchr(n->name, '.');
         if (last) {
             char root[128]; snprintf(root, sizeof root, "%.*s", (int)(last - n->name), n->name);

@@ -326,12 +326,11 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             int id = g->tmp_counter++;
             emit(g, "({ %s __t%d = ", c_type(g, arg->ty), id);
             gen_expr(g, arg, NULL);
-            emit(g, "; hg_list_push_copy(&");
-            /* receiver place: mut param is already pointer */
+            emit(g, "; hg_list_push_copy(");
+            /* receiver place: mut param is already a pointer */
             if (obj->kind == ND_PATH && g->mut_params && hg_hash_get(g->mut_params, obj->name))
                 emit(g, "%s", obj->name);
-            else gen_expr(g, obj, NULL);
-            /* fix: need address of place; gen_expr emitted value, wrap handled by & above only for path */
+            else { emit(g, "&"); gen_expr(g, obj, NULL); }
             emit(g, ", &__t%d, sizeof __t%d); })", id, id);
             return;
         }
@@ -567,7 +566,7 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
                 HgNode *fi = hg_node_kid(n, i);
                 if (i) emit(g, ", ");
                 emit(g, ".%s = ", fi->name);
-                gen_expr(g, hg_node_kid(fi, 0), NULL);
+                gen_expr(g, hg_node_kid(fi, 0), hg_node_kid(fi, 0)->ty);
             }
             emit(g, "} }");
         } else {
@@ -576,7 +575,7 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
                 HgNode *fi = hg_node_kid(n, i);
                 if (i) emit(g, ", ");
                 emit(g, ".%s = ", fi->name);
-                gen_expr(g, hg_node_kid(fi, 0), NULL);
+                gen_expr(g, hg_node_kid(fi, 0), hg_node_kid(fi, 0)->ty);
             }
             emit(g, "}");
         }
@@ -865,78 +864,93 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
         if (item->kind == ND_STRUCT || item->kind == ND_ENUM)
             emit(&g, "typedef struct %s %s;\n", item->name, item->name);
     }
-    /* Option/Result instantiations */
+    /* Option/Result instantiations with scalar/pointer args first
+       (struct fields like Option[Shared[Node]] need them); rest after type defs. */
     HgHash *seen = hg_hash_new(); HgVec insts = {0};
     collect_from_node(&g, seen, &insts, mod);
-    for (size_t i = 0; i < insts.len; i++) {
-        const char *ty = insts.items[i];
-        char base[128]; hg_type_base(ty, base, sizeof base);
-        /* extract args */
-        char a0[256] = "int64_t", a1[256] = "int64_t";
-        const char *lb = strchr(ty, '[');
-        if (lb) {
-            /* split top-level comma */
-            int depth = 0; const char *comma = NULL;
-            for (const char *p = lb + 1; *p; p++) {
-                if (*p == '[') depth++;
-                else if (*p == ']') { if (!depth) break; depth--; }
-                else if (*p == ',' && !depth) comma = p;
-            }
-            if (comma) {
-                snprintf(a0, sizeof a0, "%.*s", (int)(comma - lb - 1), lb + 1);
-                snprintf(a1, sizeof a1, "%.*s", (int)(strlen(comma + 1) - 1), comma + 1);
-            } else {
-                snprintf(a0, sizeof a0, "%.*s", (int)(strlen(lb + 1) - 1), lb + 1);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+        /* struct/enum definitions */
+        for (size_t i = 0; i < mod->kids.len; i++) {
+            HgNode *item = hg_node_kid(mod, i);
+            if (item->kind == ND_STRUCT) {
+                emit(&g, "struct %s {\n", item->name);
+                bool any = false;
+                for (size_t j = 0; j < item->kids.len; j++) {
+                    HgNode *f = hg_node_kid(item, j);
+                    if (f->kind != ND_FIELD) continue;
+                    any = true;
+                    const char *fty = hg_type_string(arena, hg_node_kid(f, 0));
+                    if (item->aux && strcmp(item->aux, "tuple") == 0)
+                        emit(&g, "  %s v%s;\n", c_type(&g, fty), f->name);
+                    else
+                        emit(&g, "  %s %s;\n", c_type(&g, fty), f->name);
+                }
+                if (!any) emit(&g, "  char _empty;\n");
+                emit(&g, "};\n");
+            } else if (item->kind == ND_ENUM) {
+                emit(&g, "struct %s {\n  int tag;\n  union {\n", item->name);
+                for (size_t j = 0; j < item->kids.len; j++) {
+                    HgNode *v = hg_node_kid(item, j);
+                    if (v->kind != ND_VARIANT) continue;
+                    emit(&g, "    struct {");
+                    if (v->kids.len == 0) emit(&g, " char _empty;");
+                    for (size_t f = 0; f < v->kids.len; f++) {
+                        HgNode *fld = hg_node_kid(v, f);
+                        const char *fty = hg_type_string(arena, hg_node_kid(fld, 0));
+                        if (v->aux && strcmp(v->aux, "named") == 0)
+                            emit(&g, " %s %s;", c_type(&g, fty), fld->name);
+                        else
+                            emit(&g, " %s v%s;", c_type(&g, fty), fld->name);
+                    }
+                    emit(&g, " } %s;\n", v->name);
+                }
+                emit(&g, "  } u;\n};\n");
             }
         }
-        if (strcmp(base, "Option") == 0)
-            emit(&g, "typedef struct { int tag; %s val; } %s;\n",
-                 c_type(&g, a0), c_type(&g, ty));
-        else
-            emit(&g, "typedef struct { int tag; %s ok; %s err; } %s;\n",
-                 strcmp(a0, "()") == 0 ? "int" : c_type(&g, a0),
-                 strcmp(a1, "()") == 0 ? "int" : c_type(&g, a1), c_type(&g, ty));
+        }
+        /* Option/Result instantiations */
+        for (size_t i = 0; i < insts.len; i++) {
+            const char *ty = insts.items[i];
+            char base[128]; hg_type_base(ty, base, sizeof base);
+            /* extract args */
+            char a0[256] = "int64_t", a1[256] = "int64_t";
+            const char *lb = strchr(ty, '[');
+            if (lb) {
+                /* split top-level comma */
+                int depth = 0; const char *comma = NULL;
+                for (const char *p = lb + 1; *p; p++) {
+                    if (*p == '[') depth++;
+                    else if (*p == ']') { if (!depth) break; depth--; }
+                    else if (*p == ',' && !depth) comma = p;
+                }
+                if (comma) {
+                    snprintf(a0, sizeof a0, "%.*s", (int)(comma - lb - 1), lb + 1);
+                    snprintf(a1, sizeof a1, "%.*s", (int)(strlen(comma + 1) - 1), comma + 1);
+                } else {
+                    snprintf(a0, sizeof a0, "%.*s", (int)(strlen(lb + 1) - 1), lb + 1);
+                }
+            }
+            {
+                char b0[128], b1[128];
+                hg_type_base(a0, b0, sizeof b0); hg_type_base(a1, b1, sizeof b1);
+                bool simple = (hg_is_primitive(b0) || strcmp(b0,"String")==0 || strcmp(b0,"Shared")==0 ||
+                               strcmp(b0,"SyncShared")==0 || strcmp(b0,"List")==0 || strcmp(a0,"()")==0) &&
+                              (hg_is_primitive(b1) || strcmp(b1,"String")==0 || strcmp(b1,"Shared")==0 ||
+                               strcmp(b1,"SyncShared")==0 || strcmp(b1,"List")==0 || strcmp(a1,"()")==0 || strcmp(a1,"int64_t")==0);
+                if ((pass == 0) != simple) continue;
+            }
+            if (strcmp(base, "Option") == 0)
+                emit(&g, "typedef struct { int tag; %s val; } %s;\n",
+                     c_type(&g, a0), c_type(&g, ty));
+            else
+                emit(&g, "typedef struct { int tag; %s ok; %s err; } %s;\n",
+                     strcmp(a0, "()") == 0 ? "int" : c_type(&g, a0),
+                     strcmp(a1, "()") == 0 ? "int" : c_type(&g, a1), c_type(&g, ty));
+        }
+    
     }
     hg_hash_free(seen); hg_vec_free(&insts);
-
-    /* struct/enum definitions */
-    for (size_t i = 0; i < mod->kids.len; i++) {
-        HgNode *item = hg_node_kid(mod, i);
-        if (item->kind == ND_STRUCT) {
-            emit(&g, "struct %s {\n", item->name);
-            bool any = false;
-            for (size_t j = 0; j < item->kids.len; j++) {
-                HgNode *f = hg_node_kid(item, j);
-                if (f->kind != ND_FIELD) continue;
-                any = true;
-                const char *fty = hg_type_string(arena, hg_node_kid(f, 0));
-                if (item->aux && strcmp(item->aux, "tuple") == 0)
-                    emit(&g, "  %s v%s;\n", c_type(&g, fty), f->name);
-                else
-                    emit(&g, "  %s %s;\n", c_type(&g, fty), f->name);
-            }
-            if (!any) emit(&g, "  char _empty;\n");
-            emit(&g, "};\n");
-        } else if (item->kind == ND_ENUM) {
-            emit(&g, "struct %s {\n  int tag;\n  union {\n", item->name);
-            for (size_t j = 0; j < item->kids.len; j++) {
-                HgNode *v = hg_node_kid(item, j);
-                if (v->kind != ND_VARIANT) continue;
-                emit(&g, "    struct {");
-                if (v->kids.len == 0) emit(&g, " char _empty;");
-                for (size_t f = 0; f < v->kids.len; f++) {
-                    HgNode *fld = hg_node_kid(v, f);
-                    const char *fty = hg_type_string(arena, hg_node_kid(fld, 0));
-                    if (v->aux && strcmp(v->aux, "named") == 0)
-                        emit(&g, " %s %s;", c_type(&g, fty), fld->name);
-                    else
-                        emit(&g, " %s v%s;", c_type(&g, fty), fld->name);
-                }
-                emit(&g, " } %s;\n", v->name);
-            }
-            emit(&g, "  } u;\n};\n");
-        }
-    }
 
     /* prototypes */
     for (size_t i = 0; i < mir->fns.len; i++) {
@@ -968,7 +982,7 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
         if (strcmp(g.ret_ty, "()") == 0) {
             gen_block(&g, body, NULL);
         } else {
-            emit(&g, "%s __ret;\n", c_type(&g, g.ret_ty));
+            emit(&g, "%s __ret = {0};\n", c_type(&g, g.ret_ty));
             /* tail handled via gen_block target; early returns bypass drops (leak, not UB) */
             gen_block(&g, body, "__ret");
             for (size_t d = g.drops.len; d-- > 0;) emit(&g, "%s", (char *)g.drops.items[d]);
@@ -1009,7 +1023,7 @@ int hg_build_native(const char *heng_file, const char *c_src, const char *out, b
     char rt_c[1024], rt_h_dir[1024];
     const char *candidates[] = { rt_dir, "seed/runtime", "../seed/runtime", NULL };
     bool found = false;
-    for (int i = 0; candidates[i]; i++) {
+    for (int i = 0; i < 3; i++) {
         if (!candidates[i]) continue;
         snprintf(rt_c, sizeof rt_c, "%s/heng_rt.c", candidates[i]);
         if (access(rt_c, R_OK) == 0) {
