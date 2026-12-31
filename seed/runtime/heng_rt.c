@@ -703,15 +703,41 @@ static void shared_enqueue_destroy(HgSharedBox *b) {
 static void shared_process_drop_queue(void) {
     if (g_drop_processing) return;
     g_drop_processing = true;
+    /* Garbage-cycle boxes are freed only after the queue drains: destroying
+       one garbage node's data drops handles to peer garbage nodes, which
+       must still be allocated so the mark check can no-op. */
+    HgSharedBox *deferred[256];
+    size_t ndeferred = 0;
+    HgDropJob *deferred_jobs = NULL;
     while (g_drop_queue_head) {
         HgDropJob *j = g_drop_queue_head;
         g_drop_queue_head = j->next;
         if (!g_drop_queue_head) g_drop_queue_tail = NULL;
         HgSharedBox *b = j->box;
         free(j);
+        bool garbage = b->mark == 2;
         shared_destroy_data(b);
-        if (atomic_load_explicit(&b->weak, memory_order_relaxed) == 0)
+        if (atomic_load_explicit(&b->weak, memory_order_relaxed) != 0) {
+            if (garbage) b->mark = 0; /* zombie kept alive by Weak */
+            continue;
+        }
+        if (garbage && ndeferred < 256) {
+            deferred[ndeferred++] = b;
+        } else if (garbage) {
+            HgDropJob *dj = xmalloc(sizeof *dj);
+            dj->box = b;
+            dj->next = deferred_jobs;
+            deferred_jobs = dj;
+        } else {
             shared_free_box(b);
+        }
+    }
+    for (size_t i = 0; i < ndeferred; i++) shared_free_box(deferred[i]);
+    while (deferred_jobs) {
+        HgDropJob *dj = deferred_jobs;
+        deferred_jobs = dj->next;
+        shared_free_box(dj->box);
+        free(dj);
     }
     g_drop_processing = false;
 }

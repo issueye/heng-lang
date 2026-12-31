@@ -1479,7 +1479,7 @@ static void visit_expr_ctx(Own *o, HgNode *n, bool return_ctx, int ctx) {
             size_t sn;
             Snap *snap = snap_take(o, &sn);
             visit_expr_ctx(o, hg_node_kid(n, 1), false, ctx);
-            Snap *after = snap_take(o, &sn);
+            size_t sn2; Snap *after = snap_take(o, &sn2); (void)sn2;
             snap_restore(o, snap, sn);
             snap_merge(o, after, sn);
         } else visit_expr(o, hg_node_kid(n, 1), false);
@@ -1499,7 +1499,7 @@ static void visit_expr_ctx(Own *o, HgNode *n, bool return_ctx, int ctx) {
         size_t sn;
         Snap *snap = snap_take(o, &sn);
         visit_block(o, hg_node_kid(n, 1), return_ctx, ctx);
-        Snap *after_then = snap_take(o, &sn);
+        size_t sn2; Snap *after_then = snap_take(o, &sn2); (void)sn2;
         snap_restore(o, snap, sn);
         if (n->kids.len > 2) {
             HgNode *els = hg_node_kid(n, 2);
@@ -1532,14 +1532,14 @@ static void visit_expr_ctx(Own *o, HgNode *n, bool return_ctx, int ctx) {
             }
             scope_pop_vars(o, o->scope);
             o->scope--;
-            Snap *after = snap_take(o, &sn);
+            size_t sn2; Snap *after = snap_take(o, &sn2); (void)sn2;
             if (!merged) merged = after;
             else {
                 /* fold this arm into merged */
-                Snap *cur = snap_take(o, &sn);
+                size_t sn2; Snap *cur = snap_take(o, &sn2); (void)sn2;
                 snap_restore(o, merged, sn);
                 snap_merge(o, cur, sn);
-                merged = snap_take(o, &sn);
+                { size_t sn2; merged = snap_take(o, &sn2); (void)sn2; }
             }
         }
         if (merged) {
@@ -1559,7 +1559,7 @@ static void visit_expr_ctx(Own *o, HgNode *n, bool return_ctx, int ctx) {
         size_t sn;
         Snap *snap = snap_take(o, &sn);
         visit_block(o, hg_node_kid(n, 1), false, 0);
-        Snap *after = snap_take(o, &sn);
+        size_t sn2; Snap *after = snap_take(o, &sn2); (void)sn2;
         snap_restore(o, snap, sn);
         snap_merge(o, after, sn);
         scope_pop_vars(o, o->scope);
@@ -1588,7 +1588,7 @@ static void visit_expr_ctx(Own *o, HgNode *n, bool return_ctx, int ctx) {
         size_t sn;
         Snap *snap = snap_take(o, &sn);
         visit_block(o, hg_node_kid(n, 2), false, 0);
-        Snap *after = snap_take(o, &sn);
+        size_t sn2; Snap *after = snap_take(o, &sn2); (void)sn2;
         snap_restore(o, snap, sn);
         snap_merge(o, after, sn);
         if (have_root && o->nloops > 0) o->nloops--;
@@ -1600,7 +1600,7 @@ static void visit_expr_ctx(Own *o, HgNode *n, bool return_ctx, int ctx) {
         size_t sn;
         Snap *snap = snap_take(o, &sn);
         visit_block(o, hg_node_kid(n, 0), false, 0);
-        Snap *after = snap_take(o, &sn);
+        size_t sn2; Snap *after = snap_take(o, &sn2); (void)sn2;
         snap_restore(o, snap, sn);
         snap_merge(o, after, sn);
         break;

@@ -4184,6 +4184,8 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
             emit(g, "}\n");
         }
     }
+    hg_hash_free(seen_repr);
+    hg_vec_free(&uniq);
 }
 
 /* dictionary wrappers + constants + trait thunks for one concrete type */
