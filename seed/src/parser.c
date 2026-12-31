@@ -448,8 +448,128 @@ static HgNode *parse_string_node(Parser *p, HgToken *t) {
     return n;
 }
 
+
+/* ---------- control-flow expressions ---------- */
+static HgNode *parse_cond(Parser *p) {
+    if (is_kw(p, "let")) {
+        HgNode *n = node(p, ND_LET, cur(p)->span);
+        advance(p);
+        hg_node_add(n, parse_pattern(p));
+        expect_punct(p, "=");
+        int save = p->no_struct_lit; p->no_struct_lit = 1;
+        hg_node_add(n, parse_expr(p));
+        p->no_struct_lit = save;
+        return n;
+    }
+    int save = p->no_struct_lit; p->no_struct_lit = 1;
+    HgNode *e = parse_expr(p);
+    p->no_struct_lit = save;
+    return e;
+}
+static HgNode *parse_if(Parser *p) {
+    HgNode *n = node(p, ND_IF, cur(p)->span);
+    advance(p);
+    hg_node_add(n, parse_cond(p));
+    hg_node_add(n, parse_block(p));
+    if (eat_kw(p, "else")) {
+        if (is_kw(p, "if")) hg_node_add(n, parse_if(p));
+        else hg_node_add(n, parse_block(p));
+    }
+    return n;
+}
+static HgNode *parse_match(Parser *p) {
+    HgNode *n = node(p, ND_MATCH, cur(p)->span);
+    advance(p);
+    int save = p->no_struct_lit; p->no_struct_lit = 1;
+    hg_node_add(n, parse_expr(p));
+    p->no_struct_lit = save;
+    expect_punct(p, "{");
+    while (!is_punct(p, "}") && cur(p)->kind != TK_EOF) {
+        HgNode *arm = node(p, ND_MATCH_ARM, cur(p)->span);
+        hg_node_add(arm, parse_pattern(p));
+        if (eat_kw(p, "if")) {
+            HgNode *g = parse_expr(p); g->aux = dup(p, "guard");
+            hg_node_add(arm, g);
+        }
+        expect_punct(p, "=>");
+        hg_node_add(arm, parse_expr(p));
+        eat_punct(p, ",");
+        hg_node_add(n, arm);
+    }
+    expect_punct(p, "}");
+    return n;
+}
+static HgNode *parse_closure(Parser *p) {
+    HgNode *n = node(p, ND_CLOSURE, cur(p)->span);
+    if (eat_punct(p, "||")) {
+        /* no params */
+    } else {
+        expect_punct(p, "|");
+        if (!is_punct(p, "|")) {
+            for (;;) {
+                HgNode *prm = node(p, ND_PARAM, cur(p)->span);
+                if (eat_kw(p, "mut")) prm->flags |= HG_FLAG_MUT;
+                if (eat_kw(p, "take")) prm->flags |= HG_FLAG_TAKE;
+                prm->name = dup(p, advance(p)->text);
+                if (eat_punct(p, ":")) hg_node_add(prm, parse_type(p));
+                hg_node_add(n, prm);
+                if (!eat_punct(p, ",")) break;
+            }
+        }
+        expect_punct(p, "|");
+    }
+    if (is_punct(p, "{")) hg_node_add(n, parse_block(p));
+    else hg_node_add(n, parse_expr(p));
+    return n;
+}
+static bool expr_can_start(Parser *p) {
+    HgToken *t = cur(p);
+    if (t->kind == TK_PUNCT)
+        return !strchr("}),;]", t->text[0]) || strcmp(t->text, "(") == 0 ||
+               strcmp(t->text, "[") == 0 || strcmp(t->text, "{") == 0 ||
+               strcmp(t->text, "-") == 0 || strcmp(t->text, "!") == 0 ||
+               strcmp(t->text, "|") == 0;
+    return t->kind != TK_EOF;
+}
+
 static HgNode *parse_primary(Parser *p) {
     HgToken *t = cur(p);
+    if (is_kw(p, "if")) return parse_if(p);
+    if (is_kw(p, "match")) return parse_match(p);
+    if (is_kw(p, "while")) {
+        HgNode *n = node(p, ND_WHILE, t->span); advance(p);
+        hg_node_add(n, parse_cond(p));
+        hg_node_add(n, parse_block(p));
+        return n;
+    }
+    if (is_kw(p, "for")) {
+        HgNode *n = node(p, ND_FOR, t->span); advance(p);
+        hg_node_add(n, parse_pattern(p));
+        if (!eat_kw(p, "in")) hg_diag_add(p->diags, "E0300", cur(p)->span, "for 期望 in");
+        int save = p->no_struct_lit; p->no_struct_lit = 1;
+        hg_node_add(n, parse_expr(p));
+        p->no_struct_lit = save;
+        hg_node_add(n, parse_block(p));
+        return n;
+    }
+    if (is_kw(p, "loop")) {
+        HgNode *n = node(p, ND_LOOP, t->span); advance(p);
+        hg_node_add(n, parse_block(p));
+        return n;
+    }
+    if (is_kw(p, "return") || is_kw(p, "break")) {
+        bool is_ret = is_kw(p, "return");
+        HgNode *n = node(p, is_ret ? ND_RETURN : ND_BREAK, t->span); advance(p);
+        if (expr_can_start(p) && !is_punct(p, "}")) hg_node_add(n, parse_expr(p));
+        return n;
+    }
+    if (eat_kw(p, "continue")) return node(p, ND_CONTINUE, t->span);
+    if (is_kw(p, "unsafe")) {
+        HgNode *n = node(p, ND_UNSAFE, t->span); advance(p);
+        hg_node_add(n, parse_block(p));
+        return n;
+    }
+    if (is_punct(p, "|") || is_punct(p, "||")) return parse_closure(p);
     if (t->kind == TK_INT) { advance(p); HgNode *n = node(p, ND_INT, t->span); n->name = dup(p, t->text); n->aux = t->suffix ? dup(p, t->suffix) : NULL; return n; }
     if (t->kind == TK_FLOAT) { advance(p); HgNode *n = node(p, ND_FLOAT, t->span); n->name = dup(p, t->text); n->aux = t->suffix ? dup(p, t->suffix) : NULL; return n; }
     if (t->kind == TK_CHAR) { advance(p); HgNode *n = node(p, ND_CHAR, t->span); n->name = dup(p, t->text); return n; }
