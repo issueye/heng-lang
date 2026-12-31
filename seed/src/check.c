@@ -885,7 +885,12 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
             char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
             return has_trait_rec(trait, inner, depth + 1);
         }
-        return prim || strcmp(base, "String") == 0;
+        if (strcmp(base, "SendError") == 0) {
+            char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
+            return has_trait_rec(trait, inner, depth + 1);
+        }
+        return prim || strcmp(base, "String") == 0 ||
+               strcmp(base, "PanicError") == 0;
     }
     if (strcmp(trait, "Iterator") == 0) {
         return strcmp(base, "Chars") == 0 || strcmp(base, "Range") == 0;
@@ -1416,7 +1421,8 @@ static const char *check_call(Check *c, HgNode *n) {
             char buf[300]; snprintf(buf, sizeof buf, "Option[Shared[%s]]", inner);
             return hg_arena_strdup(g_arena, buf);
         }
-        if (strcmp(base, "Sender") == 0 && strcmp(method, "send") == 0) {
+        if (strcmp(base, "Sender") == 0 &&
+            (strcmp(method, "send") == 0 || strcmp(method, "try_send") == 0)) {
             ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
             if (nargs) expect_compat(c, hg_node_kid(n, 1), inner, arg_tys[0], "send 值");
             char buf[320];
@@ -1426,6 +1432,11 @@ static const char *check_call(Check *c, HgNode *n) {
         if (strcmp(base, "Receiver") == 0 && strcmp(method, "recv") == 0) {
             ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
             char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(base, "Receiver") == 0 && strcmp(method, "try_recv") == 0) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            char buf[320]; snprintf(buf, sizeof buf, "Result[Option[%s],()]", inner);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(base, "JoinHandle") == 0 && strcmp(method, "join") == 0) {
@@ -1452,7 +1463,9 @@ static const char *check_call(Check *c, HgNode *n) {
         if (strcmp(method, "as_bytes") == 0) return "Bytes";
         if (strcmp(method, "as_string") == 0) return "String";
         if (strcmp(method, "slice") == 0) return recv_ty;
-        if (strcmp(method, "is_none") == 0 || strcmp(method, "is_err") == 0) return "bool";
+        if (strcmp(method, "is_none") == 0 || strcmp(method, "is_err") == 0 ||
+            strcmp(method, "is_some") == 0 || strcmp(method, "is_ok") == 0)
+            return "bool";
         if (strcmp(method, "expect") == 0) {
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) return hg_arena_strdup(g_arena, inner);
             return "?";

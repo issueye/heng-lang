@@ -1518,6 +1518,7 @@ typedef struct HgChan {
     void **queue;
     size_t qhead, qlen, qcap;
     size_t senders;
+    size_t receivers;
     bool receiver_gone;
     pthread_mutex_t mu;
     pthread_cond_t not_empty;
@@ -1545,6 +1546,7 @@ void hg_channel_new(size_t elem_size, HgDropFn drop_elem, size_t capacity,
     ch->drop_elem = drop_elem;
     ch->capacity = capacity;
     ch->senders = 1;
+    ch->receivers = 1;
     pthread_mutex_init(&ch->mu, NULL);
     pthread_cond_init(&ch->not_empty, NULL);
     pthread_cond_init(&ch->not_full, NULL);
@@ -1570,14 +1572,20 @@ void hg_sender_drop(void *p) {
     chan_release_ref(ch);
 }
 void *hg_receiver_clone(void *p) {
-    if (p) atomic_fetch_add_explicit(&((HgChan *)p)->rc, 1, memory_order_seq_cst);
-    return p;
+    HgChan *ch = p;
+    if (!ch) return NULL;
+    atomic_fetch_add_explicit(&ch->rc, 1, memory_order_seq_cst);
+    pthread_mutex_lock(&ch->mu);
+    ch->receivers++;
+    pthread_mutex_unlock(&ch->mu);
+    return ch;
 }
 void hg_receiver_drop(void *p) {
     HgChan *ch = p;
     if (!ch) return;
     pthread_mutex_lock(&ch->mu);
-    ch->receiver_gone = true;
+    if (ch->receivers > 0) ch->receivers--;
+    if (ch->receivers == 0) ch->receiver_gone = true;
     pthread_cond_broadcast(&ch->not_full);
     pthread_cond_broadcast(&ch->not_empty);
     pthread_mutex_unlock(&ch->mu);

@@ -709,7 +709,7 @@ static void visit_call(Own *o, HgNode *n, int ctx) {
             } else if (is_take_method(method)) self_conv = 2;
             else if (is_mut_method(method)) self_conv = 1;
             if (strcmp(method, "push") == 0 || strcmp(method, "insert") == 0 ||
-                strcmp(method, "send") == 0)
+                strcmp(method, "send") == 0 || strcmp(method, "try_send") == 0)
                 arg_convs[0] = 2;
             if (strcmp(method, "insert") == 0) arg_convs[1] = 2;
             receiver_mut = self_conv == 1;
@@ -724,7 +724,8 @@ static void visit_call(Own *o, HgNode *n, int ctx) {
                 report_fix(o, "A8", "lock-wrap", 2, n->span, method,
                            "Mutex.with_lock 已锁包装（锁点为闭包调用）");
             }
-            if (strcmp(method, "send") == 0 && n->kids.len > 1) {
+            if ((strcmp(method, "send") == 0 || strcmp(method, "try_send") == 0) &&
+                n->kids.len > 1) {
                 HgNode *sent = hg_node_kid(n, 1);
                 char sb[128]; base_of(sent->ty, sb, sizeof sb);
                 if (strcmp(sb, "Shared") == 0) {
@@ -866,6 +867,7 @@ static bool parse_fn_ty_own(const char *ty, char params[][256], int *convs,
     }
     if (strncmp(close + 1, "->", 2) == 0) {
         snprintf(ret, ret_cap, "%s", close + 3);
+        if (ret[0] == '!') snprintf(ret, ret_cap, "()");
         for (;;) {
             char *bang = strrchr(ret, '!');
             if (!bang || bang == ret) break;
@@ -1273,6 +1275,25 @@ static int usage_ctx_for_name(Own *o, const char *name) {
     return usage_ctx_scan(o, o->cur_body, name, OWN_CTX_ESCAPE);
 }
 
+
+/* uses of `name` in body after pos, outside the except subtree */
+static int uses_after_except(HgNode *n, const char *name, HgNode *except,
+                             int64_t after) {
+    if (!n || n == except) return 0;
+    int found = 0;
+    if (n->kind == ND_PATH && strcmp(n->name, name) == 0 &&
+        span_pos(n->span) > after)
+        found++;
+    for (size_t i = 0; i < n->kids.len; i++) {
+        HgNode *k = hg_node_kid(n, i);
+        if (k->kind == ND_TYPE || k->kind == ND_PARAM ||
+            k->kind == ND_PATTERN || k->kind == ND_GENERIC)
+            continue;
+        found += uses_after_except(k, name, except, after);
+    }
+    return found;
+}
+
 static bool ty_base_is(const char *ty, const char *base) {
     char b[128]; base_of(ty, b, sizeof b);
     return strcmp(b, base) == 0;
@@ -1311,7 +1332,11 @@ static void analyze_closure(Own *o, HgNode *n, int ctx) {
         bool is_shared = ty_base_is(c->ty, "Shared");
         bool is_sync = ty_base_is(c->ty, "SyncShared");
         bool is_sender = ty_base_is(c->ty, "Sender");
-        bool resource = tier == 3 && !is_sender;
+        bool resource = tier == 3 && !is_sender &&
+                        !ty_base_is(c->ty, "Mutex") &&
+                        !ty_base_is(c->ty, "Receiver") &&
+                        !ty_base_is(c->ty, "JoinHandle") &&
+                        !ty_base_is(c->ty, "Scope");
         char msg[640];
         if (spawn) {
             if (resource) {
@@ -1327,8 +1352,25 @@ static void analyze_closure(Own *o, HgNode *n, int ctx) {
                          "跨任务捕获 Shared %s，已原地升级 SyncShared（原子计数+锁）",
                          c->name);
                 report_fix(o, "A8", "shared", 2, n->span, c->name, msg);
-            } else if (is_sync || is_sender) {
-                snprintf(c->mode, sizeof c->mode, "clone");
+            } else if (is_sync || is_sender || ty_base_is(c->ty, "Mutex") ||
+                       ty_base_is(c->ty, "Receiver") ||
+                       ty_base_is(c->ty, "JoinHandle") ||
+                       ty_base_is(c->ty, "Scope")) {
+                /* handle capture: move when this is the last use, so e.g.
+                   a Sender moved into a task closes the channel when the
+                   task ends (clone would keep the original alive) */
+                bool handle = is_sender || ty_base_is(c->ty, "Mutex") ||
+                              ty_base_is(c->ty, "Receiver") ||
+                              ty_base_is(c->ty, "JoinHandle") ||
+                              ty_base_is(c->ty, "Scope");
+                if (handle && o->cur_body &&
+                    uses_after_except(o->cur_body, c->name, n,
+                                      span_pos(n->span)) == 0) {
+                    snprintf(c->mode, sizeof c->mode, "move");
+                    if (v) { v->state = 1; v->moved_span = n->span; }
+                } else {
+                    snprintf(c->mode, sizeof c->mode, "clone");
+                }
             } else if (c->is_var) {
                 snprintf(c->mode, sizeof c->mode, "shared-mutex");
                 snprintf(msg, sizeof msg,
