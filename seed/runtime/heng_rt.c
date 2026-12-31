@@ -376,14 +376,41 @@ void *hg_list_get_opt(HgList list, size_t i) {
 }
 size_t hg_list_len(HgList list) { return list.len; }
 bool hg_list_is_empty(HgList list) { return list.len == 0; }
+struct HgSpanOwner {
+    size_t rc;
+    int is_list; /* 1: list, 0: string/bytes */
+    HgList list;     /* retained clone (valid if is_list) */
+    HgString string; /* retained clone (valid if !is_list) */
+};
+static HgSpanOwner *span_owner_new(int is_list, HgList list, HgString string) {
+    HgSpanOwner *o = xmalloc(sizeof *o);
+    o->rc = 1; o->is_list = is_list; o->list = list; o->string = string;
+    return o;
+}
 HgSpan hg_list_span(HgList list) {
-    /* Span over boxed elements: data is void** array, elem_size = sizeof(void*) */
-    HgSpan s = { list.items, list.len, sizeof(void *) };
+    /* Span over boxed elements: data is void** array, elem_size = sizeof(void*).
+       Retains the COW buffer: source mutation copies (snapshot, S5 A2). */
+    HgList keep = hg_list_clone(list);
+    HgSpan s = { keep.items, keep.len, sizeof(void *),
+                 span_owner_new(1, keep, (HgString){0}) };
     return s;
 }
 HgSpan hg_string_span(HgString s) {
-    HgSpan sp = { s.data, s.len, 1 };
+    HgString keep = hg_string_clone(s);
+    HgSpan sp = { keep.data, keep.len, 1,
+                  span_owner_new(0, (HgList){0}, keep) };
     return sp;
+}
+HgSpan hg_span_clone(HgSpan span) {
+    if (span.owner) span.owner->rc++;
+    return span;
+}
+void hg_span_drop(HgSpan span) {
+    HgSpanOwner *o = span.owner;
+    if (!o || --o->rc > 0) return;
+    if (o->is_list) hg_list_drop(o->list);
+    else hg_string_drop(o->string);
+    free(o);
 }
 void *hg_span_get_at(HgSpan span, size_t i, const char *file, int line, int col) {
     if (i >= span.len) hg_panic_at(file, line, col, "index out of bounds");
@@ -396,7 +423,9 @@ HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
                      const char *file, int line, int col) {
     if (start > end || end > span.len)
         hg_panic_at(file, line, col, "slice out of bounds");
-    HgSpan s = { (char *)span.data + start * span.elem_size, end - start, span.elem_size };
+    HgSpan s = { (char *)span.data + start * span.elem_size, end - start,
+                 span.elem_size, span.owner };
+    if (s.owner) s.owner->rc++;
     return s;
 }
 

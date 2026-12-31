@@ -36,8 +36,14 @@ typedef struct HgListBuf {
 } HgListBuf;
 typedef struct { void **items; size_t len; size_t cap; HgListBuf *buf; } HgList;
 
-/* Borrowed view (Span[T]); data points into a String/List buffer. */
-typedef struct { void *data; size_t len; size_t elem_size; } HgSpan;
+/* Span[T] view (S5 snapshot semantics): data points into a String/List
+   buffer retained by `owner` (refcounted). Creating a span retains the
+   COW buffer, so later mutation of the source copies instead of
+   invalidating the span (autofix A2/A7 snapshot). Span values are owned:
+   clone retains the owner, drop releases it. owner may be NULL for
+   empty/static spans. */
+typedef struct HgSpanOwner HgSpanOwner;
+typedef struct { void *data; size_t len; size_t elem_size; HgSpanOwner *owner; } HgSpan;
 
 /* ---- panic + unwinding ----
    Generated functions push a frame; hg_panic_* longjmps to the innermost
@@ -107,6 +113,8 @@ void *hg_span_get_at(HgSpan span, size_t i, const char *file, int line, int col)
 void *hg_span_get_opt(HgSpan span, size_t i);
 HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
                      const char *file, int line, int col);
+HgSpan hg_span_clone(HgSpan span); /* retain owner */
+void hg_span_drop(HgSpan span);    /* release owner */
 
 void hg_list_sort_i64(HgList *l);
 void hg_list_sort_f64(HgList *l);

@@ -375,8 +375,8 @@ static bool is_droppable_rec(Gen *g, const char *ty, int depth) {
     if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0) return true;
     char base[128]; hg_type_base(ty, base, sizeof base);
     if (strcmp(base, "List") == 0 || strcmp(base, "Shared") == 0 ||
-        strcmp(base, "SyncShared") == 0)
-        return true;
+        strcmp(base, "SyncShared") == 0 || strcmp(base, "Span") == 0)
+        return true; /* Span retains COW buffer via owner (S5 snapshot) */
     if (strcmp(base, "Option") == 0 || strcmp(base, "Result") == 0) {
         char a[256];
         for (int i = 0; i < 2; i++)
@@ -530,6 +530,17 @@ static void mark_moved(Gen *g, HgNode *n) {
     if (n->kind == ND_PATH) {
         Binding *b = lookup(g, n->name);
         if (b && b->guard) emit(g, "%s = 0;\n", b->guard);
+    }
+}
+/* S5 take transfer into a temp: a plain variable moves its header (no
+   retain, caller guard off); an autofix-clone site clones and the caller
+   binding stays owned; field/index places clone (partial move). */
+static void gen_take_into(Gen *g, HgNode *n, const char *ty) {
+    if (n->kind == ND_PATH && !(n->flags & HG_FLAG_AUTOFIX_CLONE)) {
+        gen_expr(g, n, ty);
+        mark_moved(g, n);
+    } else {
+        gen_owned(g, n, ty);
     }
 }
 
@@ -832,13 +843,19 @@ static void emit_call_plans(Gen *g, HgNode *call, const char *fn_name,
         ArgPlan *p = &plans[i];
         if (!p->use_temp) continue;
         emit(g, "%s = ", p->temp.name);
-        if (p->conv == 2 || p->writeback || !repr_equal(g, p->node->ty, p->ty))
+        bool autofix_clone = (p->node->flags & HG_FLAG_AUTOFIX_CLONE) != 0;
+        if (p->conv == 2 && !autofix_clone && p->node->kind == ND_PATH &&
+            repr_equal(g, p->node->ty, p->ty))
+            gen_expr(g, p->node, p->ty); /* move header, no retain (S5) */
+        else if (p->conv == 2 || p->writeback || autofix_clone ||
+                 !repr_equal(g, p->node->ty, p->ty))
             gen_convert_owned(g, p->node, p->ty);
         else
             gen_expr(g, p->node, p->ty);
         emit(g, "; ");
         temp_activate(g, p->temp);
-        if (p->conv == 2 && repr_equal(g, p->node->ty, p->ty)) mark_moved(g, p->node);
+        if (p->conv == 2 && !autofix_clone && repr_equal(g, p->node->ty, p->ty))
+            mark_moved(g, p->node);
     }
     if (!is_void && any_temp) {
         eresult = new_temp(g, erased_ret_ty ? erased_ret_ty : ret_ty, ret_convert);
@@ -890,6 +907,8 @@ static void emit_call_plans(Gen *g, HgNode *call, const char *fn_name,
                 if (wb.guard) emit(g, "%s = 0; ", wb.guard);
             } else if (p->drop_after) {
                 temp_drop_now(g, p->temp, p->ty);
+            } else if (p->conv == 2 && p->temp.guard) {
+                emit(g, "%s = 0; ", p->temp.guard); /* callee owns it now */
             }
         }
         if (!is_void) {
@@ -922,7 +941,10 @@ static ArgPlan make_plan(Gen *g, HgNode *node, const char *ty, int conv) {
         p.use_temp = true;
         p.drop_after = false; /* ownership transfers to callee */
     } else {
-        p.use_temp = converted || (!is_place(node) && is_droppable(g, p.ty));
+        /* S5 snapshot clone inserted by ownership pass: borrow arg that
+           conflicts with a mut borrow of the same root gets cloned. */
+        p.use_temp = converted || (!is_place(node) && is_droppable(g, p.ty)) ||
+                     (node->flags & HG_FLAG_AUTOFIX_CLONE) != 0;
         p.drop_after = p.use_temp;
     }
     if (p.use_temp) p.temp = new_temp(g, p.ty, true);
@@ -1189,9 +1211,15 @@ static bool gen_trait_dispatch(Gen *g, HgNode *n, HgNode *obj, const char *recv_
         ArgPlan *pl = &plans[i];
         if (!pl->use_temp) continue;
         emit(g, "%s = ", pl->temp.name);
-        gen_convert_owned(g, pl->node, pl->ty);
+        if (pl->conv == 2 && !(pl->node->flags & HG_FLAG_AUTOFIX_CLONE) &&
+            pl->node->kind == ND_PATH && repr_equal(g, pl->node->ty, pl->ty))
+            gen_expr(g, pl->node, pl->ty);
+        else
+            gen_convert_owned(g, pl->node, pl->ty);
         emit(g, "; ");
         temp_activate(g, pl->temp);
+        if (pl->conv == 2 && !(pl->node->flags & HG_FLAG_AUTOFIX_CLONE))
+            mark_moved(g, pl->node);
     }
     if (!is_void) emit(g, "%s = ", result.name);
     /* cast thunk */
@@ -1227,6 +1255,8 @@ static bool gen_trait_dispatch(Gen *g, HgNode *n, HgNode *obj, const char *recv_
     for (int i = np; i-- > 0;) {
         if (plans[i].use_temp && plans[i].drop_after)
             temp_drop_now(g, plans[i].temp, plans[i].ty);
+        else if (plans[i].use_temp && plans[i].conv == 2 && plans[i].temp.guard)
+            emit(g, "%s = 0; ", plans[i].temp.guard);
     }
     if (tm->self_conv == 1 && is_dyn && is_place(obj)) {
         /* write back possibly-replaced box */
@@ -1319,10 +1349,9 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
                 ArgPlan p = make_plan(g, arg, arg->ty, 2);
                 char *df = drop_elem_fn(g, arg->ty);
                 emit(g, "({ %s = ", p.temp.name);
-                gen_owned(g, arg, arg->ty);
+                gen_take_into(g, arg, arg->ty);
                 emit(g, "; ");
                 temp_activate(g, p.temp);
-                mark_moved(g, arg);
                 emit(g, "void *__sh = hg_shared_new_typed(&%s, sizeof %s, %s); ",
                      p.temp.name, p.temp.name, df ? df : "NULL");
                 if (p.temp.guard) emit(g, "%s = 0; ", p.temp.guard);
@@ -1433,10 +1462,9 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             bool is_result = strcmp(base, "Result") == 0;
             Temp t = new_temp(g, recv_ty, true);
             emit(g, "({ %s = ", t.name);
-            gen_owned(g, obj, recv_ty);
+            gen_take_into(g, obj, recv_ty);
             emit(g, "; ");
             temp_activate(g, t);
-            if (is_place(obj)) mark_moved(g, obj);
             emit(g, "if (%s.tag == 0) ", t.name);
             if (strcmp(method, "expect") == 0 && n->kids.len > 1) {
                 emit(g, "hg_panic_msg_at(\"%s\", %d, %d, ", n->span.file, n->span.line, n->span.col);
@@ -1525,10 +1553,9 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             HgNode *arg = hg_node_kid(n, 1);
             ArgPlan p = make_plan(g, arg, arg->ty, 2);
             emit(g, "({ %s = ", p.temp.name);
-            gen_owned(g, arg, arg->ty);
+            gen_take_into(g, arg, arg->ty);
             emit(g, "; ");
             temp_activate(g, p.temp);
-            mark_moved(g, arg);
             emit(g, "hg_list_push_copy(");
             gen_place_ptr(g, obj);
             emit(g, ", &%s, sizeof %s); ", p.temp.name, p.temp.name);
@@ -1926,20 +1953,21 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
         HgNode *idx = hg_node_kid(n, 1);
         char base[128]; hg_type_base(obj->ty ? obj->ty : "?", base, sizeof base);
         if (idx->kind == ND_RANGE) {
-            if (strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0) {
-                emit(g, "hg_span_slice(hg_string_span(");
+            if (strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0 ||
+                strcmp(base, "List") == 0) {
+                /* intermediate span retains buffer; slice retains owner,
+                   then the intermediate is dropped (S5 snapshot) */
+                Temp sp = new_temp(g, n->ty, false);
+                Temp sr = new_temp(g, n->ty, false);
+                emit(g, "({ %s = %s(", sp.name,
+                     strcmp(base, "List") == 0 ? "hg_list_span" : "hg_string_span");
                 gen_expr(g, obj, NULL);
-                emit(g, "), (size_t)("); gen_expr(g, hg_node_kid(idx, 0), NULL);
+                emit(g, "); %s = hg_span_slice(%s, (size_t)(", sr.name, sp.name);
+                gen_expr(g, hg_node_kid(idx, 0), NULL);
                 emit(g, "), (size_t)("); gen_expr(g, hg_node_kid(idx, 1), NULL);
                 if (strcmp(idx->name, "..=") == 0) emit(g, ") + 1");
-                emit(g, "), \"%s\", %d, %d)", n->span.file, n->span.line, n->span.col);
-            } else if (strcmp(base, "List") == 0) {
-                emit(g, "hg_span_slice(hg_list_span(");
-                gen_expr(g, obj, NULL);
-                emit(g, "), (size_t)("); gen_expr(g, hg_node_kid(idx, 0), NULL);
-                emit(g, "), (size_t)("); gen_expr(g, hg_node_kid(idx, 1), NULL);
-                if (strcmp(idx->name, "..=") == 0) emit(g, ") + 1");
-                emit(g, "), \"%s\", %d, %d)", n->span.file, n->span.line, n->span.col);
+                emit(g, "), \"%s\", %d, %d); hg_span_drop(%s); %s; })",
+                     n->span.file, n->span.line, n->span.col, sp.name, sr.name);
             } else if (strcmp(base, "Span") == 0) {
                 emit(g, "hg_span_slice(");
                 gen_expr(g, obj, NULL);
@@ -2910,6 +2938,8 @@ static void gen_clone_drop_helpers(Gen *g, HgVec *types) {
             emit(g, "  return hg_list_clone(v);\n");
         } else if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
             emit(g, "  return hg_shared_clone(v);\n");
+        } else if (strcmp(base, "Span") == 0) {
+            emit(g, "  return hg_span_clone(v);\n");
         } else if (strcmp(base, "Option") == 0) {
             char a[256] = "?"; ty_arg(ty, 0, a, sizeof a);
             if (is_droppable(g, a))
@@ -2975,6 +3005,8 @@ static void gen_clone_drop_helpers(Gen *g, HgVec *types) {
             emit(g, "  hg_list_drop(v);\n");
         } else if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
             emit(g, "  hg_shared_drop(v);\n");
+        } else if (strcmp(base, "Span") == 0) {
+            emit(g, "  hg_span_drop(v);\n");
         } else if (strcmp(base, "Option") == 0) {
             char a[256] = "?"; ty_arg(ty, 0, a, sizeof a);
             if (is_droppable(g, a))
