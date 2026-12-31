@@ -1,7 +1,7 @@
 # 字典布局设计注记（S4，M1-PLAN §5 风险节纸面验证）
 
-> 状态：S4 实现依据。布局写入 `seed/runtime/heng_rt.h` ABI 契约并版本化
-> （`HG_DICT_ABI_VERSION = 1`）；stage1 必须同步。特化（S0 外）不改变语义，
+> 状态：S4 实现依据，S6 增补。布局写入 `seed/runtime/heng_rt.h` ABI 契约并版本化
+> （`HG_DICT_ABI_VERSION = 2`，S6 末尾追加 `trace` 槽）；stage1 必须同步。特化（S0 外）不改变语义，
 > 只允许绕过本布局。
 
 ## 1. 纸面验证场景
@@ -131,3 +131,24 @@ unique-ify 后解箱传指针）；具体类型参数/返回值保持具体表�
 - 关联类型（`T.Item`）的方法分发、trait 默认方法的擦除分发、
   `impl[T] Trait for Pair[T]` 型泛型 impl 的字典生成：S4 只做具体
   impl 与核心 trait；命中时报 E0901，不静默误编。
+
+## S6 增补：trace 槽、闭包 ABI、递归装箱存储
+
+- `HgDict.trace`（ABI v2 末尾追加）：枚举值内强 Shared 边，供环收集
+  （试探删除/可达性）使用；Weak 不算强边。含 Shared 的具体类型由
+  codegen 生成 `hg_trace_<repr>` 并写入字典；Box 经字典 trace 转发，
+  dyn 经胖指针字典 trace，闭包经 env trace。
+- 闭包统一装箱 ABI：每个闭包函数 C 签名为
+  `void *fn(void *env, void *arg0, ...)`，参数与返回值均为 Box
+  （`()` 为 NULL）；borrow/mut/take 约定由调用方与被调用方转换处理
+  （mut 参数 Box 写回），闭包值可跨泛型/dyn/task 边界无需 adaptor。
+  闭包值 clone 为 retain 同一闭包对象/env；clone 捕获在每次调用时
+  从 env 克隆到本地，shared-cell 捕获共享同一单元。
+- 递归装箱存储类型写作内部 `Boxed[Surface]`（C 类型 `void *`）：
+  直接递归 enum 变体、经 Option/Result/tuple 自引用 struct 字段自动
+  堆装箱；构造 move-in、字段访问/模式绑定解箱克隆、clone 深克隆
+  pointee、drop 经运行时队列迭代释放（深链不递归爆栈）。
+- Shared/SyncShared 同盒：同一运行时 box 支持 Shared、SyncShared、
+  Weak；SyncShared 为原子计数 + 数据 mutex，A8 升级原地 flip sync
+  标志保持身份。Weak 指向同一 box，strong 归零 drop data，weak
+  归零才 free box，upgrade 返回 None 而非悬垂。

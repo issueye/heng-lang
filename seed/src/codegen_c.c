@@ -771,7 +771,7 @@ static void gen_owned(Gen *g, HgNode *n, const char *ty) {
 static void mark_moved(Gen *g, HgNode *n) {
     if (n->kind == ND_PATH) {
         Binding *b = lookup(g, n->name);
-        if (b && b->guard) emit(g, "%s = 0;\n", b->guard);
+        if (b && b->guard) emit(g, "; %s = 0;\n", b->guard);
     }
 }
 /* S5 take transfer into a temp: a plain variable moves its header (no
@@ -4644,7 +4644,7 @@ static void emit_closure_call(Gen *g, HgNode *n, HgNode *callee, const char *fn_
         emit(g, "%s = ", wb.name);
         if (is_var_ty(g, params[i])) {
             emit(g, "%s", boxes[i].name);
-            if (boxes[i].guard) emit(g, "; %s = 0", boxes[i].guard);
+            if (boxes[i].guard) emit(g, "; %s = 0; ", boxes[i].guard);
         } else {
             Temp pt = new_temp(g, params[i], true);
             emit(g, "({ %s = ", pt.name);
@@ -4708,7 +4708,7 @@ static void emit_closure_call(Gen *g, HgNode *n, HgNode *callee, const char *fn_
         emit(g, "%s = ", r.name);
         if (is_var_ty(g, ret) || strcmp(ret, "Box") == 0) {
             emit(g, "%s", rb.name);
-            if (rb.guard) emit(g, "; %s = 0", rb.guard);
+            if (rb.guard) emit(g, "; %s = 0; ", rb.guard);
         } else {
             if (is_droppable(g, ret))
                 emit(g, "%s(*(%s *)hg_box_data(%s))", clone_fn(g, ret),

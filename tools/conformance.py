@@ -14,9 +14,7 @@ CASES = sorted(glob.glob(os.path.join(ROOT, "docs", "conformance", "*.heng")))
 # Cases whose feature stage has not landed yet: name-prefix -> reason.
 # Updated as S3-S8 land; keep honest.
 SKIP_REASONS = {
-    "fix-05": "closure capture autofix lands in S6",
-    "fix-06": "cross-task Shared upgrade lands in S6/S7",
-    "fix-07": "strict tier1 expectation conflicts SPEC 7.1 (tier1 stays auto); pending spec ruling in S6",
+    "fix-06": "A8 upgrade report lands in S6; task.spawn/JoinHandle runtime lands in S7",
     "conc-": "concurrency runtime lands in S7",
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests (S3+S4+S5): COW aliasing, defer/drop paths, panic
+"""End-to-end tests (S3-S6): COW aliasing, defer/drop paths, panic
 classes, generic erasure/dictionary dispatch/dyn, ownership analysis +
 autofix tier1/report, examples exact output, generated-code ASan."""
 import os, subprocess, sys, tempfile
@@ -462,6 +462,225 @@ fn main() !io !alloc {
               and '"rule":"A1"' in p.stderr and '"kind":"clone"' in p.stderr
               and '"tier":2' in p.stderr,
               f"rc={p.returncode} err={p.stderr[:300]!r}")
+
+    # ---- S6: closures / Shared / SyncShared / strict / recursion ----
+    def expect_check_report(name, src, fragments):
+        with tempfile.TemporaryDirectory() as cwd:
+            path = os.path.join(cwd, "case.heng")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            p = subprocess.run([HENG, "check", "--report-autofix", path],
+                               capture_output=True, text=True, cwd=cwd, env=ENV, timeout=60)
+            check(name, p.returncode == 0 and all(fr in p.stderr for fr in fragments),
+                  f"rc={p.returncode} err={p.stderr[:400]!r}")
+
+    def expect_asan_run(name, src, want_stdout):
+        with tempfile.TemporaryDirectory() as cwd:
+            path = os.path.join(cwd, "case.heng")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            env = dict(ENV, HENG_CFLAGS="-fsanitize=address,undefined -g",
+                       ASAN_OPTIONS="detect_leaks=1")
+            p = subprocess.run([HENG, "run", path], capture_output=True, text=True,
+                               cwd=cwd, env=env, timeout=120)
+            check(name, p.returncode == 0 and p.stdout == want_stdout
+                  and "Sanitizer" not in p.stderr,
+                  f"rc={p.returncode} out={p.stdout!r} err={p.stderr[:400]!r}")
+
+    expect_report("closure borrow capture mutates outer", """
+import std.io;
+fn main() !io !alloc {
+    var counter = 0;
+    let inc = || { counter += 1; counter };
+    let a = inc();
+    let b = inc();
+    io.println("{a} {b} {counter}");
+}
+""", "1 2 2\n", ["autofix[A5] borrow-shrink tier1"])
+    expect_report("closure clone capture escape", """
+import std.io;
+fn make() -> fn() -> String !alloc { let s = "衡"; || s }
+fn main() !io !alloc { io.println(make()()); }
+""", "衡\n", ["autofix[A5] clone tier2"])
+    expect_report("closure shared-cell capture escape", """
+import std.io;
+fn make_counter() -> fn() -> i64 {
+    var n = 0;
+    || { n += 1; n }
+}
+fn main() !io !alloc {
+    let c = make_counter();
+    let x = c();
+    let y = c();
+    io.println("{x} {y}");
+}
+""", "1 2\n", ["autofix[A5] shared tier2"])
+    expect_run("closure escape field/list/generic apply", """
+import std.io;
+struct Holder { f: fn(i64) -> i64 }
+fn apply[T](f: fn(T) -> T, x: T) -> T { f(x) }
+fn main() !io !alloc {
+    let base = 100;
+    let h = Holder { f: |x: i64| x + base };
+    var fs = [|x: i64| x + 1, |x: i64| x + 2];
+    io.println("{h.f(1)} {fs[0](10)} {fs[1](10)} {apply(|x: i64| x * 3, 7)}");
+}
+""", "101 11 12 21\n")
+    expect_run("defer closure capture exit-time", """
+import std.io;
+fn main() !io !alloc {
+    var log = "";
+    let show = || io.println(log);
+    defer show();
+    log += "body";
+    io.println("end");
+}
+""", "end\nbody\n")
+    expect_check_error("closure escape resource capture E0404", """
+import std.io;
+import std.fs;
+fn make(take f: fs.File) -> fn() -> i64 {
+    || f.handle
+}
+fn main() !io {}
+""", "E0404")
+    expect_check_error("spawn resource capture E0406", """
+import std.io;
+import std.fs;
+import std.task;
+fn main() -> Result[(), io.Error] !io {
+    let f = fs.File.open("x")?;
+    let h = task.spawn(|| f.handle);
+    Ok(())
+}
+""", "E0406")
+    expect_check_report("A8 spawn Shared upgrade report", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let v = Shared.new(1);
+    let h = task.spawn(|| v.get());
+    io.println("{h.join().unwrap()}");
+}
+""", ["autofix[A8] shared tier2"])
+    expect_check_report("A8 spawn var lock-wrap report", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    var n = 1;
+    let h = task.spawn(|| n);
+    io.println("{h.join().unwrap()}");
+}
+""", ["autofix[A8] lock-wrap tier2"])
+    expect_check_report("A8 channel send Shared upgrade report", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let (tx, rx) = Channel.bounded[Shared[i64]](1);
+    let v = Shared.new(1);
+    tx.send(v).unwrap();
+}
+""", ["autofix[A8] shared tier2"])
+    expect_asan_run("Shared cycle + Weak collected at exit", """
+import std.io;
+struct Node { value: i64, next: Option[Shared[Node]] }
+fn main() !io !alloc {
+    let weak = {
+        var a = Shared.new(Node { value: 1, next: None });
+        var b = Shared.new(Node { value: 2, next: Some(a) });
+        a.next = Some(b);
+        a.downgrade()
+    };
+    io.println("{weak.upgrade().is_some()}");
+}
+""", "true\n")
+    expect_asan_run("closure stored in Shared cycle collected", """
+import std.io;
+struct Holder { f: Option[fn() -> i64] }
+fn main() !io !alloc {
+    var h = Shared.new(Holder { f: None });
+    h.f = Some(|| if h.f.is_some() { 1 } else { 0 });
+    io.println("ok");
+}
+""", "ok\n")
+    expect_report("SyncShared field + Mutex with_lock lock-wrap", """
+import std.io;
+struct Counter { n: i64 }
+impl Counter {
+    fn inc(mut self) { self.n += 1; }
+}
+fn main() !io !alloc {
+    let c = SyncShared.new(Counter { n: 41 });
+    c.inc();
+    c.n += 1;
+    let m = Mutex.new(c.n);
+    let v = m.with_lock(|mut g| { g += 1; g });
+    io.println("{c.n} {v}");
+}
+""", "43 44\n", ["autofix[A8] lock-wrap tier2"])
+    expect_report("direct recursive enum + Option struct box", """
+import std.io;
+enum Expr { Num(i64), Add(Expr, Expr) }
+fn eval(e: Expr) -> i64 {
+    match e {
+        Expr.Num(v) => v,
+        Expr.Add(a, b) => eval(a) + eval(b),
+    }
+}
+struct Node { value: i64, next: Option[Node] }
+fn main() !io !alloc {
+    let e = Expr.Add(Expr.Num(1), Expr.Add(Expr.Num(2), Expr.Num(3)));
+    var head: Option[Node] = None;
+    for i in 0..2000 { head = Some(Node { value: i, next: head }); }
+    io.println("{eval(e)} {head.unwrap().value}");
+}
+""", "6 1999\n", ["autofix[A6] box tier1"])
+    expect_report("pure read reorder before mut borrow", """
+import std.io;
+struct P { a: i64, xs: List[i64] }
+fn f(mut xs: List[i64], n: i64) -> i64 { xs.push(n); xs.len() as i64 }
+fn main() !io !alloc {
+    var p = P { a: 3, xs: [1] };
+    io.println("{f(p.xs, p.a)}");
+}
+""", "2\n", ["autofix[A2] borrow-shrink tier1", "求值重排"])
+    # strict three-piece: tier1 stays auto under #[strict] and flag;
+    # tier2 errors on check/build/run; budget errors on build/run too
+    tier1_src = """
+import std.io;
+#[strict]
+fn consume(take s: String) -> usize { s.len() }
+#[strict]
+fn main() !io !alloc { let s = "衡"; let n = consume(s); io.println("{n} {s.len()}"); }
+"""
+    with tempfile.TemporaryDirectory() as cwd:
+        path = os.path.join(cwd, "case.heng")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(tier1_src)
+        for cmd in (["check"], ["check", "--strict-ownership"], ["run"],
+                    ["run", "--strict-ownership"]):
+            p = subprocess.run([HENG] + cmd + [path], capture_output=True, text=True,
+                               cwd=cwd, env=ENV, timeout=60)
+            check(f"strict tier1 stays auto {' '.join(cmd)}",
+                  p.returncode == 0 and (cmd[0] == "check" or p.stdout == "3 3\n"),
+                  f"rc={p.returncode} out={p.stdout!r} err={p.stderr[:200]!r}")
+    with tempfile.TemporaryDirectory() as cwd:
+        path = os.path.join(cwd, "case.heng")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(deep_src)
+        exe = os.path.join(cwd, "case-bin")
+        for cmd in (["check", "--strict-ownership"],
+                    ["build", "--strict-ownership", "-o", exe],
+                    ["run", "--strict-ownership"],
+                    ["build", "--autofix-budget=0", "-o", exe],
+                    ["run", "--autofix-budget=0"]):
+            p = subprocess.run([HENG] + cmd + [path], capture_output=True, text=True,
+                               cwd=cwd, env=ENV, timeout=60)
+            want = "E0508" if "budget" in " ".join(cmd) else "E0501"
+            check(f"strict/budget blocks {' '.join(cmd)}",
+                  p.returncode != 0 and want in p.stderr and "修复建议" in p.stderr,
+                  f"rc={p.returncode} err={p.stderr[:300]!r}")
+        check("strict/budget build produced no binary", not os.path.exists(exe))
 
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")

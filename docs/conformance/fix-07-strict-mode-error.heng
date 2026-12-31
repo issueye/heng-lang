@@ -1,8 +1,9 @@
-// case: check-error
+// case: autofix
 // spec: §7.1
-// expect: diagnostic: E0501 (strict)
+// expect: autofix: clone tier1; stdout: 3 3
 // s0: yes
+import std.io;
 #[strict]
 fn consume(take s: String) -> usize { s.len() }
 #[strict]
-fn main() !alloc { let s = "衡"; let n = consume(s); let m = s.len(); }
+fn main() !io !alloc { let s = "衡"; let n = consume(s); let m = s.len(); io.println("{n} {m}"); }

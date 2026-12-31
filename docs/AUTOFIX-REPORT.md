@@ -1,4 +1,4 @@
-# 自动化解审计格式（S5 定版，SPEC §7/§12.4 落地）
+# 自动化解审计格式（S5 定版、S6 收口，SPEC §7/§12.4 落地）
 
 ## 插入点记录字段
 
@@ -38,20 +38,27 @@ autofix[A1] clone tier1: s 交出后又被使用，已在交出点插入 COW 克
 
 `--diagnostics=json` 单独使用时不输出 autofix 记录与汇总（机器消费面保持干净）。
 
-## strict 模式开关面（S5 预留接口，S6 补全三件套）
+## strict 三件套（S6 收口）
 
-- CLI：`--strict-ownership`（check/build/run 均可）；函数级 `#[strict]` 属性。
-- 语义（SPEC §7.1）：档①仍自动；档②转报错（E05xx，带修复建议）；档③恒报错。
+- CLI：`--strict-ownership`（check/build/run 全路径一致，报错时不生成/不运行程序）；函数级 `#[strict]` 属性；`--autofix-budget=N`（同三路径）。
+- 语义（SPEC §7.1）：档①仍自动；档②转报错（E05xx，带场景化修复建议）；档③恒报错。
 - 包级 `strict-ownership = true`（heng.toml）待 S8 包配置解析落地后接线，本批不解析。
-- 已知矛盾：conformance fix-07 期望 `#[strict]` 下档① COW 克隆报 E0501，与 SPEC §7.1「档①严格模式仍自动」冲突；S5 按 SPEC 实现，fix-07 保持 skip，待规范裁决（S6）。
+- 裁决记录（S6）：conformance fix-07 原期望 `#[strict]` 下档① COW 克隆报 E0501，与 SPEC §7.1「档①严格模式仍自动」冲突；以 SPEC 为准，fix-07 用例期望已修正为档①自动修并运行成功，SPEC 原稿未改。
 
-## 预算（预留）
+## 预算
 
-`--autofix-budget=N`：档②自动修处数超过 N 时报 E0508（列出超限处数）。
+`--autofix-budget=N`：档②自动修处数超过 N 时报 E0508（列出超限处数，带修复建议）。
 `heng lint --autofix-budget` 子命令形态待工具链批次，本批先在 check/build/run 上提供同名开关。
+
+## S6 报告形态（A5/A6/A8）
+
+- A5 闭包捕获：不逃逸 `borrow-shrink tier1`（借捕获）；逃逸 Clone 值 `clone tier1/2`（Copy/Shared 等 retain 档①，深克隆档②）；逃逸 `var` `shared tier2`（共享单元，闭包内改动外部可见）；资源逃逸捕获 E0404、spawn 非 Send 资源 E0406。
+- A6 递归装箱：直接递归 enum、经 Option/Result/tuple 自引用 struct 记 `box tier1`（字段自动堆装箱）；经 List 等容器记 `box tier1`；显式 Shared/Weak 不报告；直接自包含/互包含 E0405。
+- A8 跨任务/共享可变：spawn 捕获 Shared 或 channel 发送 Shared 记 `shared tier2`（原地升级 SyncShared，身份保持）；spawn 捕获 `var`/不可变值、SyncShared 字段与 mut 方法、Mutex/SyncShared[Mutex].with_lock 记 `lock-wrap tier2`（reason 写明锁点）。并发运行时（task/chan 真线程）归 S7，S6 为分析+报告+单任务语义。
+- 求值重排：纯标量读与同根 mut 借冲突时记 `borrow-shrink tier1` 并先求值只读侧；证明不了无副作用时保持快照。
 
 ## 判定与记录原则
 
 - 判定顺序按 SPEC §7.2：改借用别名 → COW 克隆 → 深克隆 → 装箱/Shared → 报错；报告记录所选。
 - 同一冲突点只记一条；同一变量多次再用只在首次记（克隆插入点在交出点，一处覆盖全部再用）。
-- std 源码层（lib/std 合并编译）不产生报告与所有权诊断，只分析用户模块文件。
+- std 源码层（lib/std 合并编译）不产生报告与所有权诊断，只分析用户模块文件；std 内闭包仍做捕获标注以便生成代码。
