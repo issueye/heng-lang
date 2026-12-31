@@ -1,0 +1,45 @@
+#ifndef HG_AST_H
+#define HG_AST_H
+#include "base.h"
+#include "diag.h"
+#include "lexer.h"
+
+typedef enum {
+    ND_MODULE, ND_IMPORT, ND_FN, ND_STRUCT, ND_ENUM, ND_VARIANT, ND_TRAIT, ND_IMPL,
+    ND_CONST, ND_STATIC, ND_TYPE_ALIAS, ND_EXTERN_BLOCK, ND_TEST, ND_ATTR,
+    ND_PARAM, ND_FIELD, ND_GENERIC, ND_TYPE, ND_EFFECT,
+    ND_BLOCK, ND_LET, ND_ASSIGN, ND_EXPR_STMT, ND_DEFER,
+    ND_INT, ND_FLOAT, ND_BOOL, ND_CHAR, ND_STRING, ND_BYTES, ND_STR_PART,
+    ND_PATH, ND_CALL, ND_INDEX, ND_FIELD_ACCESS, ND_QUESTION, ND_AS,
+    ND_BINARY, ND_UNARY, ND_IF, ND_MATCH, ND_MATCH_ARM, ND_WHILE, ND_FOR, ND_LOOP,
+    ND_CLOSURE, ND_RETURN, ND_BREAK, ND_CONTINUE, ND_UNSAFE,
+    ND_LIST_LIT, ND_TUPLE_LIT, ND_STRUCT_LIT, ND_FIELD_INIT,
+    ND_PATTERN, ND_RANGE
+} HgNodeKind;
+
+typedef struct HgNode {
+    HgNodeKind kind;
+    HgSpan span;
+    char *name;        /* ident / operator / literal text / type name */
+    char *aux;         /* suffix, fmt spec, convention (mut/take), visibility... */
+    HgVec kids;        /* HgNode* */
+    /* checker annotations */
+    char *ty;          /* inferred type, canonical string e.g. List[Shape] */
+    void *decl;        /* resolved declaration node */
+    int flags;
+} HgNode;
+
+#define HG_FLAG_PUB      1
+#define HG_FLAG_MUT      2
+#define HG_FLAG_TAKE     4
+#define HG_FLAG_UNSAFE   8
+#define HG_FLAG_TAIL     16  /* block tail expression statement */
+#define HG_FLAG_VAR      32
+
+HgNode *hg_node_new(HgArena *a, HgNodeKind kind, HgSpan span);
+void hg_node_add(HgNode *parent, HgNode *kid);
+HgNode *hg_node_kid(HgNode *n, size_t i);
+const char *hg_node_kind_name(HgNodeKind k);
+void hg_ast_print(HgNode *n, FILE *out, int indent);
+
+#endif
