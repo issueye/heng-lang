@@ -13,10 +13,7 @@ CASES = sorted(glob.glob(os.path.join(ROOT, "docs", "conformance", "*.heng")))
 
 # Cases whose feature stage has not landed yet: name-prefix -> reason.
 # Updated as S3-S8 land; keep honest.
-SKIP_REASONS = {
-    "fix-06": "A8 upgrade report lands in S6; task.spawn/JoinHandle runtime lands in S7",
-    "conc-": "concurrency runtime lands in S7",
-}
+SKIP_REASONS = {}  # S7 landed: concurrency cases run for real
 
 def parse_header(path):
     meta = {}

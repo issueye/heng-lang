@@ -682,6 +682,73 @@ fn main() !io !alloc { let s = "衡"; let n = consume(s); io.println("{n} {s.len
                   f"rc={p.returncode} err={p.stderr[:300]!r}")
         check("strict/budget build produced no binary", not os.path.exists(exe))
 
+
+    # S7 concurrency: spawn/join, panic capture, channel, scope, mutex
+    expect_run("S7 spawn join value", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let h = task.spawn(|| 40 + 2);
+    io.println("{h.join().unwrap()}");
+}
+""", "42\n")
+    expect_run("S7 join panic captured", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let h = task.spawn(|| panic("boom"));
+    match h.join() { Ok(_) => io.println("bad"), Err(e) => io.println("panic {e}") }
+}
+""", "panic boom\n")
+    expect_run("S7 channel scope sum", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let (tx, rx) = Channel.bounded[i64](4);
+    var sum = 0;
+    task.scope(|s| {
+        s.spawn(|| { for i in 0..10 { tx.send(i).unwrap(); } });
+        while let Some(v) = rx.recv() { sum = sum + v; }
+    });
+    io.println("{sum}");
+}
+""", "45\n")
+    expect_run("S7 try_send full returns value, try_recv empty", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let (tx, rx) = Channel.bounded[i64](1);
+    io.println("{tx.try_send(1).is_ok()}");
+    match tx.try_send(2) { Ok(_) => io.println("bad"), Err(e) => io.println("full {e}") }
+    io.println("{rx.recv().unwrap()}");
+    match rx.try_recv() { Ok(_) => io.println("bad"), Err(_) => io.println("empty") }
+}
+""", "true\nfull 2\n1\nempty\n")
+    expect_run("S7 mutex across tasks", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let m = Mutex.new(0);
+    task.scope(|s| {
+        for i in 0..4 {
+            s.spawn(|| { for j in 0..250 { m.with_lock(|mut g| { g = g + 1; }); } });
+        }
+    });
+    io.println("{m.with_lock(|g| g)}");
+}
+""", "1000\n")
+    expect_panic("S7 scope child panic propagates", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    task.scope(|s| {
+        s.spawn(|| panic("child boom"));
+        s.spawn(|| io.println("sibling ran"));
+    });
+    io.println("unreachable");
+}
+""", "child boom", "sibling ran\n")
+
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")
         return 1

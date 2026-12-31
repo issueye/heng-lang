@@ -397,7 +397,7 @@ channel/任务同步、锁、原子操作不计 `io`。分配经容器/`Shared`/
 ### §9.2 Channel
 - `Channel.bounded[T](cap) -> (Sender[T], Receiver[T])`；`Channel.unbounded[T]()`。`T` 必须 `Send`（自动化解 A8 先行升级，仍非 Send 报 E0406）。
 - `Sender[T]` 为可克隆句柄（`tx.clone()`）；`send(take v) -> Result[(), SendError[T]]` 转移所有权；全部 Sender 释放后 channel 关闭，`recv() -> Option[T]` 排空后返回 `None`。`Receiver[T]` 唯一（多消费者用 `SyncShared[Mutex[Receiver[T]]]` 或 std 广播通道，extra）。
-- 有界 channel 满时 `send` 阻塞；`try_send`/`try_recv` 非阻塞版返回 `Result`。
+- 有界 channel 满时 `send` 阻塞；`try_send(take v) -> Result[(), SendError[T]]` 非阻塞（满或已关闭时 `Err` 把值还给调用方）；`try_recv() -> Result[Option[T], ()]` 非阻塞（`Ok(Some v)` 取到值、`Ok(None)` 已关闭且排空、`Err(())` 暂空）。
 - `select` 多路等待：std 宏式 API `chan.select([...])`（M2 交付，S0 不含；语法不新增关键字）。
 
 ### §9.3 共享状态

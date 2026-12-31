@@ -44,7 +44,7 @@
 | S4 | 泛型擦除+trait+字典传递+dyn | examples/03 全过；conformance 类型用例全过 |
 | S5 | 所有权分析+自动化解档①（借用缩短/拆分/COW 克隆/装箱/快照迭代）+报告 | examples/04、05 运行通过且报告插入点符预期；A1/A2/A4/A6/A7 用例过 |
 | S6 | 自动化解档②③（深克隆/Shared 包装/锁包装/报错）+严格模式 | A3/A5/A8/A9/A10 用例过；严格模式三件套过 |
-| S7 | 并发运行时（task/channel/Mutex）+Send/Sync | examples/06 运行通过；A8 用例过 |
+| S7 | 并发运行时（task/channel/Mutex）+Send/Sync（已完成：真线程 spawn/scope/channel/join、try_send/try_recv、handle move 捕获；RwLock/Atomic 与 Mutex.lock 守卫未做，Windows 运行时未验证） | examples/06 运行通过；A8 用例过；conformance 35/35 |
 | S8 | FFI/unsafe/extern/emit-header；test 子命令；诊断 JSON | conformance S0 子集全过；examples/08 词法器片段运行通过 |
 | S9 | 速度校准：check 吞吐基准（合成语料+examples 放大）、hello 体积 | 达 SPEC §13 目标量级或如实报告差距与原因 |
 
