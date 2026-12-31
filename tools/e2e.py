@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end tests (S3+S4): COW aliasing, defer/drop paths, panic classes,
-generic erasure/dictionary dispatch/dyn, examples 01/02/03/07 exact output,
-generated-code ASan cleanliness."""
+"""End-to-end tests (S3+S4+S5): COW aliasing, defer/drop paths, panic
+classes, generic erasure/dictionary dispatch/dyn, ownership analysis +
+autofix tier1/report, examples exact output, generated-code ASan."""
 import os, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -51,12 +51,35 @@ def expect_check_error(name, src, want_code):
         check(name, p.returncode != 0 and want_code in p.stderr,
               f"rc={p.returncode} err={p.stderr[:300]!r}")
 
+def expect_report(name, src, want_stdout, want_fragments, extra_args=None):
+    with tempfile.TemporaryDirectory() as cwd:
+        path = os.path.join(cwd, "case.heng")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(src)
+        p = subprocess.run([HENG, "run", "--report-autofix"] + (extra_args or []) + [path],
+                           capture_output=True, text=True, cwd=cwd, env=ENV, timeout=60)
+        ok = p.returncode == 0 and p.stdout == want_stdout and all(
+            frag in p.stderr for frag in want_fragments)
+        check(name, ok, f"rc={p.returncode} out={p.stdout!r} err={p.stderr[:400]!r}")
+
+def expect_check_ok_no_report(name, src):
+    with tempfile.TemporaryDirectory() as cwd:
+        path = os.path.join(cwd, "case.heng")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(src)
+        p = subprocess.run([HENG, "check", "--report-autofix", path],
+                           capture_output=True, text=True, cwd=cwd, env=ENV, timeout=60)
+        check(name, p.returncode == 0 and "autofix[" not in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:300]!r}")
+
 def main():
     # examples 01/02/03/07 exact output (07 in temp cwd for report.txt)
     examples = [
         ("01-hello.heng", "你好，衡！\n再打一次招呼：你好，衡！\n"),
         ("02-struct-enum-error.heng", "共 2 个图形，总面积 24.57\n再算一次：24.57\n"),
         ("03-generics.heng", "最高分 = 7\n排序后：1 2 3\n"),
+        ("04-ownership.heng", "衡！\nmsg 还在：衡\nxs 长度 3\nb.next = 1\n"),
+        ("05-autofix.heng", "衡语言 的字节长度是 9\n你好\nxs 最终长度 4\n快照长度 3，ys 长度 4\n"),
         ("07-file-io.heng", "读回 19 字节\n衡\nHeng\nM0 冻结\n"),
     ]
     for fname, want in examples:
@@ -300,6 +323,145 @@ fn main() !io !alloc {
     io.println("{a} {b}");
 }
 ''', "1 衡\n1 衡\n")
+
+    # ---- S5: ownership analysis + autofix tier1 + report ----
+    expect_report("autofix A1 use-after-take in loop", """
+import std.io;
+fn consume(take s: String) -> usize { s.len() }
+fn main() !io !alloc {
+    let s = "衡";
+    var i = 0;
+    while i < 3 { let n = consume(s); io.println("{n} {s}"); i += 1; }
+}
+""", "3 衡\n3 衡\n3 衡\n", ["autofix[A1] clone tier1"])
+    expect_report("autofix A1 branch merge", """
+import std.io;
+fn consume(take s: String) -> usize { s.len() }
+fn main() !io !alloc {
+    let s = "衡";
+    var n: usize = 0;
+    if s.len() > 0 { n = consume(s); }
+    io.println("{s} {n}");
+}
+""", "衡 3\n", ["autofix[A1] clone tier1"])
+    expect_report("autofix A2 borrow/mut snapshot", """
+import std.io;
+fn g(a: List[i64], mut b: List[i64]) -> usize { b.push(9); a.len() }
+fn main() !io !alloc {
+    var xs = [1, 2, 3];
+    let n = g(xs, xs);
+    io.println("{n}");
+    io.println("{xs.len()}");
+}
+""", "3\n4\n", ["autofix[A2] snapshot tier1"])
+    expect_report("autofix A3 field split", """
+import std.io;
+struct Pair { a: List[i64], b: List[i64] }
+fn both(mut a: List[i64], mut b: List[i64]) { a.push(1); b.push(2); }
+fn main() !io !alloc {
+    var p = Pair { a: [0], b: [0] };
+    both(p.a, p.b);
+    io.println("{p.a.len()} {p.b.len()}");
+}
+""", "2 2\n", ["autofix[A3] borrow-shrink tier1"])
+    expect_report("autofix A7 iterate modify snapshot", """
+import std.io;
+fn main() !io !alloc {
+    var xs = [1, 2, 3];
+    var seen = 0;
+    for x in xs { seen += 1; if x == 2 { xs.push(4); } }
+    io.println("seen={seen} len={xs.len()}");
+}
+""", "seen=3 len=4\n", ["autofix[A7] snapshot tier1"])
+    expect_report("autofix A4 return local alias", """
+import std.io;
+fn make() -> String { let base = "你好"; let alias = base; alias }
+fn main() !io !alloc { io.println(make()); }
+""", "你好\n", ["autofix[A4] clone tier1"])
+    expect_report("autofix A2 alias write COW", """
+import std.io;
+fn main() !io !alloc {
+    var a = [1, 2];
+    var b = a;
+    b.push(3);
+    io.println("{a.len()} {b.len()}");
+}
+""", "2 3\n", ["autofix[A2] clone tier1"])
+    expect_report("autofix A1 partial move field", """
+import std.io;
+struct P { s: String, n: i64 }
+fn consume(take s: String) -> usize { s.len() }
+fn main() !io !alloc {
+    let p = P { s: "hi", n: 3 };
+    let n = consume(p.s);
+    io.println("{p.s} {p.n} {n}");
+}
+""", "hi 3 2\n", ["autofix[A1] clone tier1"])
+    expect_report("autofix A1 deep clone tier2 warns", """
+import std.io;
+struct P { s: String, n: i64 }
+fn consume(take p: P) -> i64 { p.n }
+fn main() !io !alloc {
+    let p = P { s: "hello", n: 7 };
+    let n = consume(p);
+    io.println("{p.s} {n}");
+}
+""", "hello 7\n", ["autofix[A1] clone tier2", "W0501"])
+    expect_check_error("resource double consume E0501", """
+import std.io;
+import std.fs;
+fn archive(take f: fs.File) {}
+fn main() -> Result[(), io.Error] !io {
+    let f = fs.File.open("x")?;
+    archive(f);
+    f.sync()?;
+    Ok(())
+}
+""", "E0501")
+    expect_check_error("same-place mut alias E0503", """
+import std.io;
+fn both(mut a: List[i64], mut b: List[i64]) { a.push(1); b.push(2); }
+fn main() !io !alloc { var xs = [0]; both(xs, xs); }
+""", "E0503")
+    expect_check_ok_no_report("span dead before mut: borrow shrink, no report", """
+import std.io;
+fn main() !io !alloc {
+    var ys = [10, 20];
+    let view = ys.span();
+    io.println("{view.len()}");
+    ys.push(30);
+}
+""")
+    # strict: tier2 becomes error; budget: tier2 over cap errors
+    deep_src = """
+import std.io;
+struct P { s: String, n: i64 }
+fn consume(take p: P) -> i64 { p.n }
+fn main() !io !alloc {
+    let p = P { s: "hello", n: 7 };
+    let n = consume(p);
+    io.println("{p.s} {n}");
+}
+"""
+    with tempfile.TemporaryDirectory() as cwd:
+        path = os.path.join(cwd, "case.heng")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(deep_src)
+        p = subprocess.run([HENG, "check", "--strict-ownership", path],
+                           capture_output=True, text=True, cwd=cwd, env=ENV, timeout=60)
+        check("strict tier2 -> E0501", p.returncode != 0 and "E0501" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:300]!r}")
+        p = subprocess.run([HENG, "check", "--autofix-budget=0", path],
+                           capture_output=True, text=True, cwd=cwd, env=ENV, timeout=60)
+        check("autofix budget exceeded -> E0508", p.returncode != 0 and "E0508" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:300]!r}")
+        p = subprocess.run([HENG, "check", "--diagnostics=json", "--report-autofix", path],
+                           capture_output=True, text=True, cwd=cwd, env=ENV, timeout=60)
+        check("autofix JSON report shape",
+              p.returncode == 0 and '"severity":"autofix"' in p.stderr
+              and '"rule":"A1"' in p.stderr and '"kind":"clone"' in p.stderr
+              and '"tier":2' in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:300]!r}")
 
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")

@@ -1923,9 +1923,29 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
         }
         if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
             char inner[256] = "?"; ty_arg(obj->ty, 0, inner, sizeof inner);
-            emit(g, "((%s *)hg_shared_data(", c_type(g, inner));
-            gen_expr(g, obj, NULL);
-            emit(g, "))->%s", n->name);
+            if (!is_place(obj)) {
+                /* temporary Shared (e.g. unwrap result): own it, copy the
+                   field out, then drop -- otherwise the retain leaks */
+                Temp t = new_temp(g, obj->ty, true);
+                Temp r = new_temp(g, n->ty, false);
+                emit(g, "({ %s = ", t.name);
+                gen_expr(g, obj, NULL);
+                emit(g, "; ");
+                temp_activate(g, t);
+                emit(g, "%s = ", r.name);
+                if (is_droppable(g, n->ty))
+                    emit(g, "%s(((%s *)hg_shared_data(%s))->%s); ",
+                         clone_fn(g, n->ty), c_type(g, inner), t.name, n->name);
+                else
+                    emit(g, "((%s *)hg_shared_data(%s))->%s; ",
+                         c_type(g, inner), t.name, n->name);
+                temp_drop_now(g, t, obj->ty);
+                emit(g, "%s; })", r.name);
+            } else {
+                emit(g, "((%s *)hg_shared_data(", c_type(g, inner));
+                gen_expr(g, obj, NULL);
+                emit(g, "))->%s", n->name);
+            }
         } else if (!is_place(obj) && is_droppable(g, obj->ty)) {
             Temp t = new_temp(g, obj->ty, true);
             emit(g, "({ %s = ", t.name);

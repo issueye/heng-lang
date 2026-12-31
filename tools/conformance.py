@@ -14,9 +14,10 @@ CASES = sorted(glob.glob(os.path.join(ROOT, "docs", "conformance", "*.heng")))
 # Cases whose feature stage has not landed yet: name-prefix -> reason.
 # Updated as S3-S8 land; keep honest.
 SKIP_REASONS = {
-    "fix-": "autofix engine lands in S5/S6",
+    "fix-05": "closure capture autofix lands in S6",
+    "fix-06": "cross-task Shared upgrade lands in S6/S7",
+    "fix-07": "strict tier1 expectation conflicts SPEC 7.1 (tier1 stays auto); pending spec ruling in S6",
     "conc-": "concurrency runtime lands in S7",
-    "own-03": "ownership autofix tier-3 lands in S5/S6",
 }
 
 def parse_header(path):
@@ -68,6 +69,21 @@ def main():
                     passed += 1
                 else:
                     failed += 1; failures.append(f"{name}: want panic {want!r} rc=101, got rc={rc} err={err.strip()[:200]!r}")
+            elif case == "autofix":
+                m = re.search(r"autofix:\s*(\w+) tier(\d)", expect)
+                kind, tier = m.group(1), m.group(2)
+                rule = re.search(r"(A\d+)", meta.get("spec", ""))
+                want_out = expect.split("stdout:", 1)[1].strip() if "stdout:" in expect else None
+                rc, out, err = run_cmd([HENG, "run", "--report-autofix", path])
+                ok = rc == 0 and f" {kind} tier{tier}" in err
+                if rule:
+                    ok = ok and f"autofix[{rule.group(1)}]" in err
+                if want_out is not None:
+                    ok = ok and out.strip() == want_out
+                if ok:
+                    passed += 1
+                else:
+                    failed += 1; failures.append(f"{name}: want autofix {kind} tier{tier} stdout {want_out!r}, got rc={rc} out={out.strip()!r} err={err.strip()[:300]!r}")
             else:
                 skipped += 1; skips.append(f"{name}: category {case} not yet supported by runner")
         except subprocess.TimeoutExpired:
