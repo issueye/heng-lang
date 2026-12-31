@@ -39,15 +39,21 @@ char *hg_arena_strndup(HgArena *a, const char *s, size_t n) {
 }
 char *hg_arena_strdup(HgArena *a, const char *s) { return hg_arena_strndup(a, s, strlen(s)); }
 
-/* vec */
+/* vec: storage from a process-lifetime arena (compiler is short-lived;
+   AST/token vecs are never individually freed, M1-PLAN arena discipline) */
+static HgArena *vec_arena;
 void hg_vec_push(HgVec *v, void *item) {
     if (v->len == v->cap) {
-        v->cap = v->cap ? v->cap * 2 : 8;
-        v->items = xrealloc(v->items, v->cap * sizeof(void *));
+        if (!vec_arena) vec_arena = hg_arena_new();
+        size_t ncap = v->cap ? v->cap * 2 : 8;
+        void **nitems = hg_arena_alloc(vec_arena, ncap * sizeof(void *));
+        if (v->items) memcpy(nitems, v->items, v->len * sizeof(void *));
+        v->items = nitems;
+        v->cap = ncap;
     }
     v->items[v->len++] = item;
 }
-void hg_vec_free(HgVec *v) { free(v->items); v->items = NULL; v->len = v->cap = 0; }
+void hg_vec_free(HgVec *v) { v->items = NULL; v->len = v->cap = 0; }
 
 /* hash */
 uint64_t hg_hash_bytes(const char *s, size_t n) {
