@@ -33,6 +33,7 @@ build/tests/%: seed/tests/%.c $(LIB_OBJ) seed/runtime/heng_rt.c
 test: build/heng $(TEST_BIN)
 	@for t in $(TEST_BIN); do echo "== $$t"; ./$$t || exit 1; done
 	@echo "all unit tests passed"
+	python3 tools/e2e.py
 
 conformance: build/heng
 	python3 tools/conformance.py

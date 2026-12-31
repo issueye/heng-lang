@@ -16,7 +16,6 @@ CASES = sorted(glob.glob(os.path.join(ROOT, "docs", "conformance", "*.heng")))
 SKIP_REASONS = {
     "fix-": "autofix engine lands in S5/S6",
     "conc-": "concurrency runtime lands in S7",
-    "panic-": "runtime panic checks land in S3",
     "own-03": "ownership autofix tier-3 lands in S5/S6",
     "type-06": "generics erasure lands in S4",
 }
@@ -63,6 +62,13 @@ def main():
                     passed += 1
                 else:
                     failed += 1; failures.append(f"{name}: want stdout {want!r}, got rc={rc} out={out.strip()!r} err={err.strip()[:200]!r}")
+            elif case == "run-panic":
+                want = expect.split("panic:", 1)[1].strip()
+                rc, out, err = run_cmd([HENG, "run", path])
+                if rc == 101 and f"panic: {want}" in err and "-->" in err:
+                    passed += 1
+                else:
+                    failed += 1; failures.append(f"{name}: want panic {want!r} rc=101, got rc={rc} err={err.strip()[:200]!r}")
             else:
                 skipped += 1; skips.append(f"{name}: category {case} not yet supported by runner")
         except subprocess.TimeoutExpired:
