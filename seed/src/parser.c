@@ -430,6 +430,17 @@ static HgNode *parse_primary(Parser *p);
 static HgNode *parse_postfix(Parser *p);
 static HgNode *parse_unary(Parser *p);
 
+/* interpolation sub-parse spans are relative to the part text; shift them
+   into file coordinates (part span points at the '{' of {expr}) */
+static void shift_spans(HgNode *n, HgSpan base) {
+    if (!n) return;
+    if (n->span.line == 1) n->span.col += base.col;
+    n->span.line += base.line - 1;
+    if (n->span.end_line == 1) n->span.end_col += base.col;
+    if (n->span.end_line) n->span.end_line += base.line - 1;
+    for (size_t i = 0; i < n->kids.len; i++)
+        shift_spans(hg_node_kid(n, i), base);
+}
 static HgNode *parse_string_node(Parser *p, HgToken *t) {
     HgNode *n = node(p, ND_STRING, t->span);
     for (size_t i = 0; i < t->parts.len; i++) {
@@ -442,7 +453,9 @@ static HgNode *parse_string_node(Parser *p, HgToken *t) {
             HgTokens toks = hg_lex(p->arena, p->file, part->text, strlen(part->text), &sub);
             Parser sp = { .arena = p->arena, .diags = p->diags, .file = p->file,
                           .toks = (HgToken **)toks.toks.items, .len = toks.toks.len };
-            hg_node_add(pn, parse_expr(&sp));
+            HgNode *expr = parse_expr(&sp);
+            shift_spans(expr, part->span);
+            hg_node_add(pn, expr);
             hg_vec_free(&toks.toks); hg_vec_free(&sub.diags);
         } else {
             pn->name = dup(p, part->text);

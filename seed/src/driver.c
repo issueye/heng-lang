@@ -1,5 +1,6 @@
 #include "parser.h"
 #include "check.h"
+#include "own.h"
 #include "codegen.h"
 #include <stdio.h>
 #include <string.h>
@@ -83,6 +84,9 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
     if (!hg_diags_has_errors(diags)) {
         hg_resolve(arena, mod, diags);
         if (!hg_diags_has_errors(diags)) hg_check(arena, mod, diags);
+        if (!hg_diags_has_errors(diags))
+            hg_analyze_ownership(arena, mod, diags, o->file,
+                                 o->strict_ownership, o->autofix_budget);
     }
     return mod;
 }
