@@ -35,6 +35,9 @@ typedef struct HgNode {
 #define HG_FLAG_UNSAFE   8
 #define HG_FLAG_TAIL     16  /* block tail expression statement */
 #define HG_FLAG_VAR      32
+#define HG_FLAG_AUTOFIX_CLONE 64 /* S5: ownership pass inserted clone at this
+                                    argument/receiver; codegen clones instead of
+                                    moving, caller binding stays owned */
 
 HgNode *hg_node_new(HgArena *a, HgNodeKind kind, HgSpan span);
 void hg_node_add(HgNode *parent, HgNode *kid);

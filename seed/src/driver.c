@@ -12,6 +12,8 @@ typedef struct {
     const char *file;
     bool json;
     bool report_autofix;
+    bool strict_ownership; /* S5 interface; tier2 -> error (SPEC §7.1) */
+    int autofix_budget;    /* -1 = unlimited; tier2 count cap (E0508) */
     bool dump_ast;
     bool emit_c;      /* build: print generated C to stdout instead of compiling */
     const char *out;  /* -o path for build */
@@ -20,6 +22,7 @@ typedef struct {
 static void usage(void) {
     fprintf(stderr,
         "usage: heng <check|build|run> [--diagnostics=json] [--report-autofix] "
+        "[--strict-ownership] [--autofix-budget=N] "
         "[--dump-ast] [--emit-c] [-o out] <file.heng>\n"
         "       heng --version\n");
 }
@@ -32,6 +35,7 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
     if (!src) { fprintf(stderr, "heng: cannot read %s\n", o->file); return NULL; }
     *src_out = src;
     hg_diags_init(diags, arena, src);
+    diags->main_file = o->file;
     HgNode *mod = hg_parse(arena, o->file, src, len, diags);
     /* S3 std layer: lib/std Heng wrappers merged when std.io/std.fs imported
        (full module compilation lands in S8; API surface is SPEC §12.3). */
@@ -83,18 +87,31 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
     return mod;
 }
 
-static void print_diags(Opts *o, HgDiags *d) {
-    if (o->json) hg_diags_print_json(d, stderr);
-    else hg_diags_print_human(d, stderr);
+/* Print diags[from..]; autofix records only under --report-autofix,
+   otherwise one summary line (docs/AUTOFIX-REPORT.md). Returns new from. */
+static size_t print_diags(Opts *o, HgDiags *d, size_t from) {
+    hg_diags_print_range(d, from, o->json, o->report_autofix, stderr);
+    if (!o->report_autofix && !o->json && from == 0) {
+        int n = hg_diags_autofix_count(d, 0);
+        if (n > 0)
+            fprintf(stderr, "autofix: %d 处自动修（档① %d，档② %d）；"
+                            "--report-autofix 查看详情\n",
+                    n, hg_diags_autofix_count(d, 1), hg_diags_autofix_count(d, 2));
+    }
+    return d->diags.len;
 }
 
 int hg_driver_main(int argc, char **argv) {
     if (argc < 3) { usage(); return 2; }
     Opts o = {0};
+    o.autofix_budget = -1;
     o.cmd = argv[1];
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--diagnostics=json") == 0) o.json = true;
         else if (strcmp(argv[i], "--report-autofix") == 0) o.report_autofix = true;
+        else if (strcmp(argv[i], "--strict-ownership") == 0) o.strict_ownership = true;
+        else if (strncmp(argv[i], "--autofix-budget=", 17) == 0)
+            o.autofix_budget = atoi(argv[i] + 17);
         else if (strcmp(argv[i], "--dump-ast") == 0) o.dump_ast = true;
         else if (strcmp(argv[i], "--emit-c") == 0) o.emit_c = true;
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) o.out = argv[++i];
@@ -111,12 +128,12 @@ int hg_driver_main(int argc, char **argv) {
     HgDiags diags; char *src = NULL;
     HgNode *mod = compile_front(arena, &o, &diags, &src);
     if (!mod) { hg_arena_free(arena); return 2; }
-    print_diags(&o, &diags);
+    size_t printed = print_diags(&o, &diags, 0);
     int rc = hg_diags_has_errors(&diags) ? 1 : 0;
 
     if (rc == 0 && (is_build || is_run)) {
         char *c_src = hg_codegen_c(arena, mod, &diags);
-        print_diags(&o, &diags);
+        print_diags(&o, &diags, printed);
         if (hg_diags_has_errors(&diags) || !c_src) rc = 1;
         else if (o.emit_c) { fputs(c_src, stdout); }
         else {
