@@ -19,7 +19,6 @@ SKIP_REASONS = {
     "panic-": "runtime panic checks land in S3",
     "own-03": "ownership autofix tier-3 lands in S5/S6",
     "type-06": "generics erasure lands in S4",
-    "type-07": "orphan rule lands in S4",
 }
 
 def parse_header(path):
