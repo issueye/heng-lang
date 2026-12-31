@@ -17,7 +17,6 @@ SKIP_REASONS = {
     "fix-": "autofix engine lands in S5/S6",
     "conc-": "concurrency runtime lands in S7",
     "own-03": "ownership autofix tier-3 lands in S5/S6",
-    "type-06": "generics erasure lands in S4",
 }
 
 def parse_header(path):

@@ -142,6 +142,19 @@ static bool is_var_ty(Gen *g, const char *ty) {
            !hg_decl_lookup(ty) && !hg_is_prelude_type(ty);
 }
 static const char *declared_field_ty(Gen *g, const char *obj_ty, const char *field);
+static bool ty_has_var_token(Gen *g, const char *ty) {
+    if (!ty) return false;
+    for (const char *p = ty; *p;) {
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            char ident[128]; size_t k = 0;
+            while ((isalnum((unsigned char)*p) || *p == '_') && k + 1 < sizeof ident)
+                ident[k++] = *p++;
+            ident[k] = 0;
+            if (is_var_ty(g, ident)) return true;
+        } else p++;
+    }
+    return false;
+}
 
 /* erased representation key: vars -> Box, dyn -> dyn, generic struct/enum
    -> base (fields already boxed), containers keep element repr */
@@ -196,7 +209,7 @@ static bool repr_equal(Gen *g, const char *a, const char *b) {
     return strcmp(repr_ty(g, a), repr_ty(g, b)) == 0;
 }
 static char *dict_type_name(Gen *g, const char *ty) {
-    return arena_printf(g, "hg_dict_%s", mangle(g, repr_ty(g, ty)));
+    return arena_printf(g, "hg_dict_%s", mangle(g, ty));
 }
 static char *dict_trait_name(Gen *g, const char *ty, const char *trait) {
     return arena_printf(g, "hg_dict_%s_%s", mangle(g, ty), trait);
@@ -549,8 +562,7 @@ static void gen_convert_temp(Gen *g, const char *temp, const char *src_ty,
     if (is_var_ty(g, dst_ty) || strcmp(dst_ty, "Box") == 0) {
         /* concrete -> Box (clone in, drop source shell) */
         Temp r = new_temp(g, "Box", false);
-        emit(g, "({ %s = hg_box_new(&%s, &%s); ", r.name, dict_type_name(g, src_ty), temp);
-        if (is_droppable(g, src_ty)) emit(g, "%s(%s); ", drop_fn(g, src_ty), temp);
+        emit(g, "({ %s = hg_box_new_move(&%s, &%s); ", r.name, dict_type_name(g, src_ty), temp);
         emit(g, "%s; })", r.name);
         return;
     }
@@ -574,9 +586,8 @@ static void gen_convert_temp(Gen *g, const char *temp, const char *src_ty,
             return;
         }
         Temp r = new_temp(g, dst_ty, false);
-        emit(g, "({ %s = hg_dyn_new(&%s, &%s); ", r.name,
+        emit(g, "({ %s = hg_dyn_new_move(&%s, &%s); ", r.name,
              dict_trait_name(g, src_ty, dst_ty + 4), temp);
-        if (is_droppable(g, src_ty)) emit(g, "%s(%s); ", drop_fn(g, src_ty), temp);
         emit(g, "%s; })", r.name);
         return;
     }
@@ -716,7 +727,6 @@ static void gen_convert_temp(Gen *g, const char *temp, const char *src_ty,
         emit(g, "hg_shared_drop(%s); %s; })", temp, r.name);
         return;
     }
-    if (getenv("HENG_DEBUG_CONV")) fprintf(stderr, "conv %s -> %s\n", src_ty, dst_ty);
     unsupported(g, n, "具体/擦除表示转换（Map/Set/Span 等）");
     emit(g, "%s", temp);
 }
@@ -3080,7 +3090,20 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
     emit(g, "static __attribute__((unused)) int hg_cmp_dyn(HgDyn a, HgDyn b) { return a.dict->cmp(a.data, b.data); }\n");
     emit(g, "static __attribute__((unused)) uint64_t hg_hash_dyn(HgDyn a) { return a.dict->hash(a.data); }\n");
     emit(g, "static __attribute__((unused)) HgString hg_display_dyn(HgDyn a) { return hg_box_display(a.data); }\n");
-    /* prototypes */
+    emit(g, "static __attribute__((unused)) HgString hg_debug_Box(void *a) { return hg_box_display(a); }\n");
+    emit(g, "static __attribute__((unused)) HgString hg_debug_dyn(HgDyn a) { return hg_box_display(a.data); }\n");
+    /* prototypes (dedup by erased representation) */
+    HgHash *seen_repr = hg_hash_new();
+    HgVec uniq = {0};
+    for (size_t i = 0; i < types->len; i++) {
+        const char *ty = types->items[i];
+        if (ty_has_var_token(g, ty)) continue;
+        char *repr = repr_ty(g, ty);
+        if (hg_hash_get(seen_repr, repr)) continue;
+        hg_hash_put(seen_repr, repr, (void *)1);
+        hg_vec_push(&uniq, (void *)ty);
+    }
+    types = &uniq;
     for (size_t i = 0; i < types->len; i++) {
         const char *ty = types->items[i];
         char *m = mangle(g, repr_ty(g, ty));
@@ -3328,6 +3351,7 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
 
 /* dictionary wrappers + constants + trait thunks for one concrete type */
 static void gen_dict_for_type(Gen *g, const char *ty, HgVec *user_traits) {
+    if (ty_has_var_token(g, ty)) return;
     char *m = mangle(g, ty);
     char base[128]; hg_type_base(ty, base, sizeof base);
     bool droppable = is_droppable(g, ty);
@@ -3805,7 +3829,8 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
         for (int i = 0; always[i]; i++) collect_all_type(&g, seen_all, &all_types, always[i]);
         for (size_t i = 0; i < mod->kids.len; i++) {
             HgNode *item = hg_node_kid(mod, i);
-            if (item->kind == ND_STRUCT || item->kind == ND_ENUM)
+            if ((item->kind == ND_STRUCT || item->kind == ND_ENUM) &&
+                !(item->kids.len && hg_node_kid(item, 0)->kind == ND_GENERIC))
                 collect_all_type(&g, seen_all, &all_types, item->name);
         }
     }
@@ -3831,6 +3856,7 @@ char *hg_codegen_c(HgArena *arena, HgNode *mod, HgDiags *diags) {
         }
         for (size_t i = 0; i < all_types.len; i++) {
             const char *ty = all_types.items[i];
+            if (ty_has_var_token(&g, ty)) continue;
             emit(&g, "extern const HgDict %s;\n", dict_type_name(&g, ty));
             static const char *core[] = {"Ord","Eq","Hash","Clone","Display","Debug",
                                          "Iterator","Error","Send","Sync","Copy",NULL};

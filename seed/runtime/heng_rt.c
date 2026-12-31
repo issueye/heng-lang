@@ -444,6 +444,13 @@ void *hg_box_new(const HgDict *dict, const void *src) {
     if (dict->clone) dict->clone(b->data);
     return b;
 }
+void *hg_box_new_move(const HgDict *dict, const void *src) {
+    HgBox *b = xmalloc(sizeof *b + (dict->size ? dict->size : 1));
+    b->rc = 1;
+    b->dict = dict;
+    if (dict->size) memcpy(b->data, src, dict->size);
+    return b;
+}
 void *hg_box_retain(void *box) {
     if (box) ((HgBox *)box)->rc++;
     return box;
@@ -502,6 +509,10 @@ HgDyn hg_dyn_clone(HgDyn d) {
     HgDyn out = { NULL, d.dict };
     if (d.data) out.data = hg_box_new(d.dict, hg_box_data(d.data));
     return out;
+}
+HgDyn hg_dyn_new_move(const HgDict *trait_dict, const void *src) {
+    HgDyn d = { hg_box_new_move(trait_dict, src), trait_dict };
+    return d;
 }
 void hg_dyn_drop(HgDyn d) { hg_box_release(d.data); }
 void hg_elem_clone_dyn(void *elem) { *(HgDyn *)elem = hg_dyn_clone(*(HgDyn *)elem); }

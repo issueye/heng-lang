@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end tests (S3): COW aliasing, defer/drop paths, panic classes,
-examples 01/02/07 exact output, generated-code ASan cleanliness."""
+"""End-to-end tests (S3+S4): COW aliasing, defer/drop paths, panic classes,
+generic erasure/dictionary dispatch/dyn, examples 01/02/03/07 exact output,
+generated-code ASan cleanliness."""
 import os, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -40,11 +41,22 @@ def expect_panic(name, src, want_msg, want_stdout=""):
               and out == want_stdout,
               f"rc={rc} out={out!r} err={err[:300]!r}")
 
+def expect_check_error(name, src, want_code):
+    with tempfile.TemporaryDirectory() as cwd:
+        path = os.path.join(cwd, "case.heng")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(src)
+        p = subprocess.run([HENG, "check", path], capture_output=True, text=True,
+                           cwd=cwd, env=ENV, timeout=60)
+        check(name, p.returncode != 0 and want_code in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:300]!r}")
+
 def main():
-    # examples 01/02/07 exact output (07 in temp cwd for report.txt)
+    # examples 01/02/03/07 exact output (07 in temp cwd for report.txt)
     examples = [
         ("01-hello.heng", "你好，衡！\n再打一次招呼：你好，衡！\n"),
         ("02-struct-enum-error.heng", "共 2 个图形，总面积 24.57\n再算一次：24.57\n"),
+        ("03-generics.heng", "最高分 = 7\n排序后：1 2 3\n"),
         ("07-file-io.heng", "读回 19 字节\n衡\nHeng\nM0 冻结\n"),
     ]
     for fname, want in examples:
@@ -56,7 +68,7 @@ def main():
             if fname.startswith("07"):
                 with open(os.path.join(cwd, "report.txt"), encoding="utf-8") as f:
                     check("example 07 report.txt", f.read() == "衡\nHeng\nM0 冻结\n")
-    # generated-code ASan/UBSan + leak check on 01/02/07
+    # generated-code ASan/UBSan + leak check on 01/02/03/07
     for fname, want in examples:
         with tempfile.TemporaryDirectory() as cwd:
             env = dict(ENV, HENG_CFLAGS="-fsanitize=address,undefined -g",
@@ -164,6 +176,130 @@ fn main() !io {
     boom();
 }
 ''', "overflow", want_stdout="cleanup\n")
+
+
+    # ---- S4: generic erasure + dictionary passing + dyn ----
+    expect_run("generic fn multi instantiation", '''
+import std.io;
+struct Score { value: i64 }
+impl Ord for Score {
+    fn cmp(self, other: Self) -> Ordering { self.value.cmp(other.value) }
+}
+fn max[T: Ord](a: T, b: T) -> T {
+    if a.cmp(b) == Ordering.Less { b } else { a }
+}
+fn id[T](take v: T) -> T { v }
+fn main() !io !alloc {
+    io.println("{max(3, 7)}");
+    io.println(max("a", "b"));
+    io.println("{max(Score { value: 3 }, Score { value: 7 }).value}");
+    io.println("{id(42)}");
+    io.println(id("衡"));
+}
+''', "7\nb\n7\n42\n衡\n")
+
+    expect_run("generic struct + impl method", '''
+import std.io;
+struct Pair[T] { first: T, second: T }
+impl[T] Pair[T] {
+    fn get_first(self) -> T { self.first }
+}
+fn main() !io !alloc {
+    let p = Pair { first: 1, second: 2 };
+    io.println("{p.first} {p.second} {p.get_first()}");
+    let q = Pair { first: "a", second: "b" };
+    io.println("{q.first}{q.second}");
+}
+''', "1 2 1\nab\n")
+
+    expect_check_error("trait bound error E0206", '''
+import std.io;
+struct NoOrd { value: i64 }
+fn max[T: Ord](a: T, b: T) -> T {
+    if a.cmp(b) == Ordering.Less { b } else { a }
+}
+fn main() !io {
+    let best = max(NoOrd { value: 1 }, NoOrd { value: 2 });
+    io.println("{best.value}");
+}
+''', "E0206")
+
+    expect_run("dyn polymorphic dispatch in List", '''
+import std.io;
+trait Shape {
+    fn area(self) -> f64;
+    fn name(self) -> String;
+}
+struct Circle { r: f64 }
+impl Shape for Circle {
+    fn area(self) -> f64 { 3.0 * self.r * self.r }
+    fn name(self) -> String { "circle" }
+}
+struct Rect { w: f64, h: f64 }
+impl Shape for Rect {
+    fn area(self) -> f64 { self.w * self.h }
+    fn name(self) -> String { "rect" }
+}
+fn main() !io !alloc {
+    let shapes: List[dyn Shape] = [Circle { r: 1.0 }, Rect { w: 2.0, h: 3.0 }];
+    for s in shapes {
+        io.println("{s.name()} {s.area()}");
+    }
+}
+''', "circle 3.0\nrect 6.0\n")
+
+    expect_run("dyn drop in List and field", '''
+import std.io;
+trait Named { fn label(self) -> String; }
+struct Res { id: i64 }
+impl Res {
+    fn deinit(self) !io { io.println("drop {self.id}"); }
+}
+impl Named for Res {
+    fn label(self) -> String { "res{self.id}" }
+}
+struct Holder { item: dyn Named }
+fn main() !io !alloc {
+    {
+        let items: List[dyn Named] = [Res { id: 1 }, Res { id: 2 }];
+        io.println(items[0].label());
+        io.println(items[1].label());
+        let h = Holder { item: Res { id: 3 } };
+        io.println(h.item.label());
+    }
+    io.println("done");
+}
+''', "res1\nres2\nres3\ndrop 3\ndrop 1\ndrop 2\ndone\n")
+
+    expect_run("sort custom Ord + generic writeback", '''
+import std.io;
+struct Score { value: i64 }
+impl Ord for Score {
+    fn cmp(self, other: Self) -> Ordering { self.value.cmp(other.value) }
+}
+fn sort_in_place[T: Ord](mut xs: List[T]) { xs.sort(); }
+fn main() !io !alloc {
+    var scores = [Score { value: 3 }, Score { value: 1 }, Score { value: 2 }];
+    scores.sort();
+    io.println("{scores[0].value} {scores[1].value} {scores[2].value}");
+    var xs = [3, 1, 2];
+    sort_in_place(xs);
+    io.println("{xs[0]} {xs[1]} {xs[2]}");
+    var words = ["b", "a"];
+    words.sort();
+    io.println("{words[0]}{words[1]}");
+}
+''', "1 2 3\n1 2 3\nab\n")
+
+    expect_run("tuple value + destructure", '''
+import std.io;
+fn main() !io !alloc {
+    let t = (1, "衡");
+    io.println("{t.0} {t.1}");
+    let (a, b) = t;
+    io.println("{a} {b}");
+}
+''', "1 衡\n1 衡\n")
 
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")

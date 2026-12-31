@@ -134,7 +134,8 @@ typedef struct HgDict {
 } HgDict;
 typedef struct { void *data; const HgDict *dict; } HgDyn; /* data is a Box */
 
-void *hg_box_new(const HgDict *dict, const void *src); /* deep-clones *src in */
+void *hg_box_new(const HgDict *dict, const void *src);
+void *hg_box_new_move(const HgDict *dict, const void *src); /* no clone */ /* deep-clones *src in */
 void *hg_box_retain(void *box);
 void hg_box_release(void *box);
 void *hg_box_data(void *box);
@@ -150,6 +151,7 @@ void hg_elem_clone_dyn(void *elem);      /* List[dyn Trait] callbacks */
 void hg_elem_drop_dyn(void *elem);
 
 HgDyn hg_dyn_new(const HgDict *trait_dict, const void *src);
+HgDyn hg_dyn_new_move(const HgDict *trait_dict, const void *src);
 HgDyn hg_dyn_clone(HgDyn d);             /* internal deep clone of box content */
 void hg_dyn_drop(HgDyn d);
 
