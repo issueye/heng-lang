@@ -14,9 +14,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 
 typedef struct HgStrBuf {
-    size_t rc;
+    _Atomic size_t rc;
     size_t len;
     size_t cap;        /* capacity of data[] excluding NUL */
     char data[];
@@ -31,7 +32,7 @@ typedef void (*HgDropFn)(void *elem);   /* drop nested owned fields in place */
 typedef void (*HgTraceVisit)(void *shared, void *ctx);
 typedef void (*HgTraceFn)(void *elem, HgTraceVisit visit, void *ctx);
 typedef struct HgListBuf {
-    size_t rc;
+    _Atomic size_t rc;
     size_t len;
     size_t cap;
     size_t elem_size;
@@ -64,6 +65,10 @@ void hg_panic_rethrow(void); /* after cleanup: propagate to next frame or exit 1
 void hg_panic(const char *msg);
 void hg_panic_at(const char *file, int line, int col, const char *msg);
 void hg_panic_msg_at(const char *file, int line, int col, HgString msg); /* takes ownership */
+/* S7: task threads capture a panic instead of exiting the process. */
+typedef struct { char msg[512]; char file[256]; int line; int col; } HgPanicInfo;
+bool hg_panic_capture(HgPanicInfo *out); /* copy+clear this thread's panic */
+void hg_panic_raise_info(const HgPanicInfo *info); /* rethrow in this thread */
 
 /* ---- String / Bytes (COW) ---- */
 HgString hg_string_new(void);
@@ -312,3 +317,41 @@ bool hg_rt_fs_write_string(HgString path, HgString data,
 bool hg_rt_fs_exists(HgString path);
 
 #endif
+
+/* ---- concurrency: task / scope / channel (S7, SPEC §9) ----
+   Values cross threads as erased Boxes (closure result) or as raw
+   element bytes moved into the channel queue (ownership transfer).
+   Sender/Receiver/JoinHandle/Scope are refcounted handles (void*). */
+void *hg_task_spawn(HgClosure closure);       /* takes ownership -> JoinHandle */
+void *hg_join_clone(void *p);
+void hg_join_drop(void *p);                   /* detach if never joined */
+/* join: true = ok, *result_box owns closure result Box (NULL for ());
+   false = panicked, *info filled. Consumes one handle reference. */
+bool hg_join_wait(void *p, void **result_box, HgPanicInfo *info);
+void *hg_scope_new(void);
+void *hg_scope_clone(void *p);
+void hg_scope_drop(void *p);
+void *hg_scope_spawn(void *scope, HgClosure closure); /* -> JoinHandle */
+/* join all scope children; true if none panicked, else first panic info */
+bool hg_scope_join_all(void *scope, HgPanicInfo *info);
+
+void hg_channel_new(size_t elem_size, HgDropFn drop_elem, size_t capacity,
+                    void **out_sender, void **out_receiver); /* cap 0 = unbounded */
+void *hg_sender_clone(void *p);
+void hg_sender_drop(void *p);                 /* last sender closes channel */
+void *hg_receiver_clone(void *p);
+void hg_receiver_drop(void *p);               /* queued values are dropped */
+/* send moves *elem into queue; false when receiver gone (elem untouched) */
+bool hg_channel_send(void *sender, const void *elem);
+bool hg_channel_try_send(void *sender, const void *elem, int *state); /* 0 ok 1 full 2 closed */
+/* recv moves queued value into *out; false when closed and drained */
+bool hg_channel_recv(void *receiver, void *out);
+bool hg_channel_try_recv(void *receiver, void *out, int *state); /* 0 ok 1 empty 2 closed */
+void hg_elem_clone_sender(void *elem);
+void hg_elem_drop_sender(void *elem);
+void hg_elem_clone_receiver(void *elem);
+void hg_elem_drop_receiver(void *elem);
+void hg_elem_clone_join(void *elem);
+void hg_elem_drop_join(void *elem);
+void hg_elem_clone_scope(void *elem);
+void hg_elem_drop_scope(void *elem);

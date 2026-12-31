@@ -8,11 +8,11 @@
 #include <unistd.h>
 
 /* ---------------- panic / unwinding ---------------- */
-static HgPanicFrame *g_panic_top;
-static char g_panic_msg[512];
-static char g_panic_file[256];
-static int g_panic_line, g_panic_col;
-static bool g_panic_active;
+static _Thread_local HgPanicFrame *g_panic_top;
+static _Thread_local char g_panic_msg[512];
+static _Thread_local char g_panic_file[256];
+static _Thread_local int g_panic_line, g_panic_col;
+static _Thread_local bool g_panic_active;
 
 static void panic_store(const char *file, int line, int col, const char *msg) {
     if (g_panic_active) return; /* keep the original panic during unwinding */
@@ -52,6 +52,19 @@ void hg_panic_msg_at(const char *file, int line, int col, HgString msg) {
     hg_panic_at(file, line, col, buf);
 }
 void hg_panic(const char *msg) { hg_panic_at("<runtime>", 0, 0, msg); }
+bool hg_panic_capture(HgPanicInfo *out) {
+    if (!g_panic_active) return false;
+    if (out) {
+        snprintf(out->msg, sizeof out->msg, "%s", g_panic_msg);
+        snprintf(out->file, sizeof out->file, "%s", g_panic_file);
+        out->line = g_panic_line; out->col = g_panic_col;
+    }
+    g_panic_active = false;
+    return true;
+}
+void hg_panic_raise_info(const HgPanicInfo *info) {
+    hg_panic_at(info->file, info->line, info->col, info->msg);
+}
 
 static void *xmalloc(size_t n) {
     void *p = malloc(n ? n : 1);
@@ -67,7 +80,7 @@ static void *xrealloc(void *p, size_t n) {
 /* ---------------- String / Bytes COW ---------------- */
 static HgStrBuf *strbuf_new(size_t cap) {
     HgStrBuf *b = xmalloc(sizeof *b + cap + 1);
-    b->rc = 1;
+    atomic_init(&b->rc, 1);
     b->len = 0;
     b->cap = cap;
     b->data[0] = 0;
@@ -88,11 +101,11 @@ HgString hg_string_from_parts(const char *data, size_t len) {
 }
 HgString hg_string_from_cstr(const char *s) { return hg_string_from_parts(s, strlen(s)); }
 HgString hg_string_clone(HgString s) {
-    if (s.buf) s.buf->rc++;
+    if (s.buf) atomic_fetch_add_explicit(&s.buf->rc, 1, memory_order_seq_cst);
     return string_wrap(s.buf);
 }
 void hg_string_drop(HgString s) {
-    if (s.buf && --s.buf->rc == 0) free(s.buf);
+    if (s.buf && atomic_fetch_sub_explicit(&s.buf->rc, 1, memory_order_seq_cst) == 1) free(s.buf);
 }
 void hg_string_ensure_unique(HgString *s) {
     if (!s->buf) {
@@ -100,12 +113,12 @@ void hg_string_ensure_unique(HgString *s) {
         *s = string_wrap(s->buf);
         return;
     }
-    if (s->buf->rc > 1) {
+    if (atomic_load_explicit(&s->buf->rc, memory_order_seq_cst) > 1) {
         HgStrBuf *b = strbuf_new(s->buf->len > 16 ? s->buf->len : 16);
         memcpy(b->data, s->buf->data, s->buf->len);
         b->len = s->buf->len;
         b->data[b->len] = 0;
-        s->buf->rc--;
+        atomic_fetch_sub_explicit(&s->buf->rc, 1, memory_order_seq_cst);
         s->buf = b;
     }
     *s = string_wrap(s->buf);
@@ -304,7 +317,7 @@ static HgList list_wrap(HgListBuf *b) {
 }
 static HgListBuf *listbuf_new(size_t cap, size_t elem_size, HgCloneFn clone, HgDropFn drop) {
     HgListBuf *b = xmalloc(sizeof *b);
-    b->rc = 1; b->len = 0; b->cap = cap;
+    atomic_init(&b->rc, 1); b->len = 0; b->cap = cap;
     b->elem_size = elem_size; b->clone_elem = clone; b->drop_elem = drop;
     b->items = cap ? xmalloc(cap * sizeof(void *)) : NULL;
     return b;
@@ -314,7 +327,7 @@ HgList hg_list_new_typed(size_t elem_size, HgCloneFn clone, HgDropFn drop) {
     return list_wrap(listbuf_new(0, elem_size, clone, drop));
 }
 HgList hg_list_clone(HgList l) {
-    if (l.buf) l.buf->rc++;
+    if (l.buf) atomic_fetch_add_explicit(&l.buf->rc, 1, memory_order_seq_cst);
     return list_wrap(l.buf);
 }
 static void listbuf_free(HgListBuf *b) {
@@ -326,7 +339,7 @@ static void listbuf_free(HgListBuf *b) {
     free(b);
 }
 void hg_list_drop(HgList l) {
-    if (l.buf && --l.buf->rc == 0) listbuf_free(l.buf);
+    if (l.buf && atomic_fetch_sub_explicit(&l.buf->rc, 1, memory_order_seq_cst) == 1) listbuf_free(l.buf);
 }
 void hg_list_ensure_unique(HgList *l) {
     if (!l->buf) {
@@ -334,7 +347,7 @@ void hg_list_ensure_unique(HgList *l) {
         *l = list_wrap(l->buf);
         return;
     }
-    if (l->buf->rc > 1) {
+    if (atomic_load_explicit(&l->buf->rc, memory_order_seq_cst) > 1) {
         HgListBuf *old = l->buf;
         HgListBuf *b = listbuf_new(old->cap, old->elem_size, old->clone_elem, old->drop_elem);
         b->len = old->len;
@@ -343,7 +356,7 @@ void hg_list_ensure_unique(HgList *l) {
             memcpy(b->items[i], old->items[i], old->elem_size);
             if (b->clone_elem) b->clone_elem(b->items[i]);
         }
-        old->rc--;
+        atomic_fetch_sub_explicit(&old->rc, 1, memory_order_seq_cst);
         l->buf = b;
     }
     *l = list_wrap(l->buf);
@@ -377,14 +390,14 @@ void *hg_list_get_opt(HgList list, size_t i) {
 size_t hg_list_len(HgList list) { return list.len; }
 bool hg_list_is_empty(HgList list) { return list.len == 0; }
 struct HgSpanOwner {
-    size_t rc;
+    _Atomic size_t rc;
     int is_list; /* 1: list, 0: string/bytes */
     HgList list;     /* retained clone (valid if is_list) */
     HgString string; /* retained clone (valid if !is_list) */
 };
 static HgSpanOwner *span_owner_new(int is_list, HgList list, HgString string) {
     HgSpanOwner *o = xmalloc(sizeof *o);
-    o->rc = 1; o->is_list = is_list; o->list = list; o->string = string;
+    atomic_init(&o->rc, 1); o->is_list = is_list; o->list = list; o->string = string;
     return o;
 }
 HgSpan hg_list_span(HgList list) {
@@ -402,12 +415,12 @@ HgSpan hg_string_span(HgString s) {
     return sp;
 }
 HgSpan hg_span_clone(HgSpan span) {
-    if (span.owner) span.owner->rc++;
+    if (span.owner) atomic_fetch_add_explicit(&span.owner->rc, 1, memory_order_seq_cst);
     return span;
 }
 void hg_span_drop(HgSpan span) {
     HgSpanOwner *o = span.owner;
-    if (!o || --o->rc > 0) return;
+    if (!o || atomic_fetch_sub_explicit(&o->rc, 1, memory_order_seq_cst) > 1) return;
     if (o->is_list) hg_list_drop(o->list);
     else hg_string_drop(o->string);
     free(o);
@@ -425,7 +438,7 @@ HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
         hg_panic_at(file, line, col, "slice out of bounds");
     HgSpan s = { (char *)span.data + start * span.elem_size, end - start,
                  span.elem_size, span.owner };
-    if (s.owner) s.owner->rc++;
+    if (s.owner) atomic_fetch_add_explicit(&s.owner->rc, 1, memory_order_seq_cst);
     return s;
 }
 
@@ -464,10 +477,10 @@ void hg_list_sort_string(HgList *l) {
 }
 
 /* ---------------- Box / dictionary / dyn (S4 erasure) ---------------- */
-typedef struct { size_t rc; const HgDict *dict; _Alignas(16) unsigned char data[]; } HgBox;
+typedef struct { _Atomic size_t rc; const HgDict *dict; _Alignas(16) unsigned char data[]; } HgBox;
 void *hg_box_new(const HgDict *dict, const void *src) {
     HgBox *b = xmalloc(sizeof *b + (dict->size ? dict->size : 1));
-    b->rc = 1;
+    atomic_init(&b->rc, 1);
     b->dict = dict;
     if (dict->size) memcpy(b->data, src, dict->size);
     if (dict->clone) dict->clone(b->data);
@@ -475,19 +488,19 @@ void *hg_box_new(const HgDict *dict, const void *src) {
 }
 void *hg_box_new_move(const HgDict *dict, const void *src) {
     HgBox *b = xmalloc(sizeof *b + (dict->size ? dict->size : 1));
-    b->rc = 1;
+    atomic_init(&b->rc, 1);
     b->dict = dict;
     if (dict->size) memcpy(b->data, src, dict->size);
     return b;
 }
 void *hg_box_retain(void *box) {
-    if (box) ((HgBox *)box)->rc++;
+    if (box) atomic_fetch_add_explicit(&((HgBox *)box)->rc, 1, memory_order_seq_cst);
     return box;
 }
 void hg_box_release(void *box) {
     if (!box) return;
     HgBox *b = box;
-    if (--b->rc == 0) {
+    if (atomic_fetch_sub_explicit(&b->rc, 1, memory_order_seq_cst) == 1) {
         if (b->dict->drop) b->dict->drop(b->data);
         free(b);
     }
@@ -497,7 +510,7 @@ const HgDict *hg_box_dict(void *box) { return box ? ((HgBox *)box)->dict : NULL;
 void hg_box_ensure_unique(void **box) {
     if (!*box) return;
     HgBox *b = *box;
-    if (b->rc > 1) {
+    if (atomic_load_explicit(&b->rc, memory_order_seq_cst) > 1) {
         void *copy = hg_box_new(b->dict, b->data);
         hg_box_release(b);
         *box = copy;
@@ -551,7 +564,7 @@ void hg_dyn_drop(HgDyn d) { hg_box_release(d.data); }
 void hg_elem_clone_dyn(void *elem) { *(HgDyn *)elem = hg_dyn_clone(*(HgDyn *)elem); }
 void hg_elem_drop_dyn(void *elem) { hg_dyn_drop(*(HgDyn *)elem); }
 
-static const HgDict *g_sort_dict;
+static _Thread_local const HgDict *g_sort_dict;
 static int cmp_dict_elem(const void *a, const void *b) {
     return g_sort_dict->cmp(*(void *const *)a, *(void *const *)b);
 }
@@ -605,6 +618,8 @@ static HgSharedBox *g_shared_reg;
 static bool g_cycle_collection = true;
 static bool g_collecting;
 static size_t g_drops_since_collect;
+static pthread_mutex_t g_collect_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic size_t g_active_tasks; /* S7: collector defers while tasks run */
 
 static void shared_reg_add(HgSharedBox *b) {
     pthread_mutex_lock(&g_shared_reg_mu);
@@ -679,8 +694,8 @@ void hg_shared_unlock(void *p) { if (p) pthread_mutex_unlock(&((HgSharedBox *)p)
 /* Deferred destruction queue: dropping a deep Shared chain (or a garbage
    cycle) enqueues nested boxes instead of recursing on the C stack. */
 typedef struct HgDropJob { HgSharedBox *box; struct HgDropJob *next; } HgDropJob;
-static HgDropJob *g_drop_queue_head, *g_drop_queue_tail;
-static bool g_drop_processing;
+static _Thread_local HgDropJob *g_drop_queue_head, *g_drop_queue_tail;
+static _Thread_local bool g_drop_processing;
 
 static void shared_free_box(HgSharedBox *b) {
     shared_reg_remove(b);
@@ -824,14 +839,19 @@ static void collect_mark_visit(void *shared, void *ctx) {
 }
 
 void hg_shared_collect_cycles(void) {
-    if (g_collecting) return;
+    /* Trial deletion traces live data; while task threads may mutate
+       Shared graphs concurrently, defer (cycles leak until a later pass,
+       never UB). Serialize concurrent passes. */
+    if (atomic_load_explicit(&g_active_tasks, memory_order_seq_cst) > 0) return;
+    if (pthread_mutex_trylock(&g_collect_mu) != 0) return;
+    if (g_collecting) { pthread_mutex_unlock(&g_collect_mu); return; }
     /* Snapshot the registry; trace callbacks are pure enumerations. */
     BoxVec boxes = { NULL, 0, 0 };
     pthread_mutex_lock(&g_shared_reg_mu);
     for (HgSharedBox *b = g_shared_reg; b; b = b->reg_next)
         if (!b->data_dropped) boxvec_push(&boxes, b);
     pthread_mutex_unlock(&g_shared_reg_mu);
-    if (boxes.len == 0) { free(boxes.items); return; }
+    if (boxes.len == 0) { free(boxes.items); pthread_mutex_unlock(&g_collect_mu); return; }
 
     g_collecting = true;
     for (size_t i = 0; i < boxes.len; i++) {
@@ -882,6 +902,7 @@ void hg_shared_collect_cycles(void) {
     for (HgSharedBox *b = g_shared_reg; b; b = b->reg_next)
         if (b->mark == 2 && b->data_dropped) b->mark = 0;
     pthread_mutex_unlock(&g_shared_reg_mu);
+    pthread_mutex_unlock(&g_collect_mu);
 }
 
 /* ---------------- Mutex[T] ---------------- */
@@ -1026,8 +1047,8 @@ void *hg_recbox_clone(void *p, size_t elem_size, HgCloneFn clone_elem) {
     return q;
 }
 typedef struct HgRecDropJob { void *p; HgDropFn drop_elem; struct HgRecDropJob *next; } HgRecDropJob;
-static HgRecDropJob *g_rec_queue_head, *g_rec_queue_tail;
-static bool g_rec_processing;
+static _Thread_local HgRecDropJob *g_rec_queue_head, *g_rec_queue_tail;
+static _Thread_local bool g_rec_processing;
 void hg_recbox_drop(void *p, HgDropFn drop_elem) {
     if (!p) return;
     HgRecDropJob *j = xmalloc(sizeof *j);
@@ -1154,6 +1175,7 @@ bool hg_rt_read_line(HgString *out, HgString *err_msg, int64_t *err_code) {
 #define HG_MAX_FILES 256
 typedef struct { FILE *fp; size_t rc; } HgFileSlot;
 static HgFileSlot g_files[HG_MAX_FILES];
+static pthread_mutex_t g_files_mu = PTHREAD_MUTEX_INITIALIZER;
 static FILE *file_of(int64_t handle) {
     if (handle <= 0 || handle > HG_MAX_FILES) return NULL;
     return g_files[handle - 1].fp;
@@ -1162,14 +1184,17 @@ bool hg_rt_file_open(HgString path, bool create, int64_t *out_handle,
                      HgString *err_msg, int64_t *err_code) {
     FILE *fp = fopen(path.data, create ? "wb" : "rb");
     if (!fp) return set_err(err_msg, err_code);
+    pthread_mutex_lock(&g_files_mu);
     for (int i = 0; i < HG_MAX_FILES; i++) {
         if (!g_files[i].fp && g_files[i].rc == 0) {
             g_files[i].fp = fp;
             g_files[i].rc = 1;
             *out_handle = i + 1;
+            pthread_mutex_unlock(&g_files_mu);
             return true;
         }
     }
+    pthread_mutex_unlock(&g_files_mu);
     fclose(fp);
     *err_code = 0;
     *err_msg = hg_string_from_cstr("too many open files");
@@ -1230,19 +1255,21 @@ bool hg_rt_file_close(int64_t handle, HgString *err_msg, int64_t *err_code) {
     return true;
 }
 int64_t hg_rt_file_clone(int64_t handle) {
+    pthread_mutex_lock(&g_files_mu);
     if (handle > 0 && handle <= HG_MAX_FILES && g_files[handle - 1].rc > 0)
         g_files[handle - 1].rc++;
+    pthread_mutex_unlock(&g_files_mu);
     return handle;
 }
 bool hg_rt_file_release(int64_t handle, HgString *err_msg, int64_t *err_code) {
     if (handle <= 0 || handle > HG_MAX_FILES) return true;
+    pthread_mutex_lock(&g_files_mu);
     HgFileSlot *slot = &g_files[handle - 1];
     if (slot->rc > 0) slot->rc--;
-    if (slot->rc == 0 && slot->fp) {
-        FILE *fp = slot->fp;
-        slot->fp = NULL;
-        if (fclose(fp) != 0) return set_err(err_msg, err_code);
-    }
+    FILE *fp = NULL;
+    if (slot->rc == 0 && slot->fp) { fp = slot->fp; slot->fp = NULL; }
+    pthread_mutex_unlock(&g_files_mu);
+    if (fp && fclose(fp) != 0) return set_err(err_msg, err_code);
     return true;
 }
 bool hg_rt_fs_read_to_string(HgString path, HgString *out,
@@ -1307,3 +1334,323 @@ uint64_t hg_hash_string(HgString s) {
 uint64_t hg_hash_mix(uint64_t h, uint64_t x) {
     return hg_hash_u64(h ^ (x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
 }
+
+/* ---------------- concurrency: task / scope / channel (S7) ---------------- */
+typedef struct HgTask {
+    _Atomic size_t rc;
+    pthread_t thread;
+    bool started;
+    bool joined;          /* pthread_join already performed (under mu) */
+    bool done;
+    bool panicked;
+    void *result_box;     /* owned closure result Box or NULL */
+    HgPanicInfo info;
+    HgClosure closure;    /* owned until thread consumes it */
+    pthread_mutex_t mu;
+    pthread_cond_t cond;
+} HgTask;
+
+static void task_release_ref(HgTask *t) {
+    if (atomic_fetch_sub_explicit(&t->rc, 1, memory_order_seq_cst) != 1) return;
+    /* Last reference: thread must be finished (join/drop paths ensure the
+       worker holds its own reference until it stores the result). */
+    if (t->result_box) hg_box_release(t->result_box);
+    pthread_mutex_destroy(&t->mu);
+    pthread_cond_destroy(&t->cond);
+    free(t);
+}
+static void *task_main(void *arg) {
+    HgTask *t = arg;
+    HgClosure c = t->closure;
+    HgPanicFrame frame;
+    hg_panic_push(&frame);
+    void *volatile result = NULL;
+    volatile bool panicked = false;
+    HgPanicInfo info;
+    memset(&info, 0, sizeof info);
+    if (setjmp(frame.buf) == 0) {
+        result = ((void *(*)(void *))c.fn)(c.env);
+    } else {
+        panicked = true;
+        hg_panic_capture(&info);
+    }
+    hg_panic_pop(&frame);
+    hg_closure_drop(c);
+    pthread_mutex_lock(&t->mu);
+    t->result_box = (void *)result;
+    t->panicked = panicked;
+    t->info = info;
+    t->done = true;
+    pthread_cond_broadcast(&t->cond);
+    pthread_mutex_unlock(&t->mu);
+    atomic_fetch_sub_explicit(&g_active_tasks, 1, memory_order_seq_cst);
+    task_release_ref(t); /* worker reference */
+    return NULL;
+}
+void *hg_task_spawn(HgClosure closure) {
+    HgTask *t = xmalloc(sizeof *t);
+    memset(t, 0, sizeof *t);
+    atomic_init(&t->rc, 2); /* handle + worker */
+    t->closure = closure;
+    pthread_mutex_init(&t->mu, NULL);
+    pthread_cond_init(&t->cond, NULL);
+    atomic_fetch_add_explicit(&g_active_tasks, 1, memory_order_seq_cst);
+    if (pthread_create(&t->thread, NULL, task_main, t) != 0) {
+        atomic_fetch_sub_explicit(&g_active_tasks, 1, memory_order_seq_cst);
+        hg_closure_drop(closure);
+        pthread_mutex_destroy(&t->mu);
+        pthread_cond_destroy(&t->cond);
+        free(t);
+        hg_panic("task.spawn: cannot create thread");
+    }
+    t->started = true;
+    return t;
+}
+void *hg_join_clone(void *p) {
+    if (p) atomic_fetch_add_explicit(&((HgTask *)p)->rc, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_join_drop(void *p) {
+    if (!p) return;
+    HgTask *t = p;
+    /* Detach semantics: dropping a handle never blocks; the worker keeps
+       its reference and the result is dropped with the last reference. */
+    pthread_mutex_lock(&t->mu);
+    if (t->started && !t->joined) {
+        pthread_detach(t->thread);
+        t->joined = true;
+    }
+    pthread_mutex_unlock(&t->mu);
+    task_release_ref(t);
+}
+bool hg_join_wait(void *p, void **result_box, HgPanicInfo *info) {
+    HgTask *t = p;
+    if (result_box) *result_box = NULL;
+    pthread_mutex_lock(&t->mu);
+    bool need_join = t->started && !t->joined;
+    if (need_join) t->joined = true;
+    pthread_t th = t->thread;
+    pthread_mutex_unlock(&t->mu);
+    if (need_join) pthread_join(th, NULL);
+    pthread_mutex_lock(&t->mu);
+    while (!t->done) pthread_cond_wait(&t->cond, &t->mu);
+    bool ok = !t->panicked;
+    if (ok && result_box) {
+        *result_box = t->result_box;
+        t->result_box = NULL;
+    }
+    if (!ok && info) *info = t->info;
+    pthread_mutex_unlock(&t->mu);
+    task_release_ref(t); /* consumes the caller's handle reference */
+    return ok;
+}
+
+typedef struct HgScope {
+    _Atomic size_t rc;
+    pthread_mutex_t mu;
+    HgTask **tasks;
+    size_t len, cap;
+} HgScope;
+void *hg_scope_new(void) {
+    HgScope *s = xmalloc(sizeof *s);
+    atomic_init(&s->rc, 1);
+    pthread_mutex_init(&s->mu, NULL);
+    s->tasks = NULL; s->len = s->cap = 0;
+    return s;
+}
+void *hg_scope_clone(void *p) {
+    if (p) atomic_fetch_add_explicit(&((HgScope *)p)->rc, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_scope_drop(void *p) {
+    if (!p) return;
+    HgScope *s = p;
+    if (atomic_fetch_sub_explicit(&s->rc, 1, memory_order_seq_cst) != 1) return;
+    for (size_t i = 0; i < s->len; i++) hg_join_drop(s->tasks[i]);
+    free(s->tasks);
+    pthread_mutex_destroy(&s->mu);
+    free(s);
+}
+void *hg_scope_spawn(void *scope, HgClosure closure) {
+    HgScope *s = scope;
+    void *handle = hg_task_spawn(closure);
+    pthread_mutex_lock(&s->mu);
+    if (s->len == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 8;
+        s->tasks = xrealloc(s->tasks, s->cap * sizeof *s->tasks);
+    }
+    s->tasks[s->len++] = hg_join_clone(handle); /* scope keeps its own ref */
+    pthread_mutex_unlock(&s->mu);
+    return handle;
+}
+bool hg_scope_join_all(void *scope, HgPanicInfo *info) {
+    HgScope *s = scope;
+    bool ok = true;
+    for (;;) {
+        pthread_mutex_lock(&s->mu);
+        HgTask *t = s->len ? s->tasks[0] : NULL;
+        if (t) {
+            memmove(&s->tasks[0], &s->tasks[1], (s->len - 1) * sizeof *s->tasks);
+            s->len--;
+        }
+        pthread_mutex_unlock(&s->mu);
+        if (!t) break;
+        void *box = NULL;
+        HgPanicInfo one;
+        memset(&one, 0, sizeof one);
+        if (!hg_join_wait(t, &box, &one)) {
+            if (ok && info) *info = one; /* first panic wins (SPEC §9.1) */
+            ok = false;
+        }
+        if (box) hg_box_release(box);
+    }
+    return ok;
+}
+
+/* Channel: bounded (cap>0, send blocks when full) or unbounded (cap==0).
+   Element bytes are moved into heap slots; drop_elem runs for values
+   still queued when the receiver goes away. */
+typedef struct HgChan {
+    _Atomic size_t rc;        /* handle references (senders+receiver) */
+    size_t elem_size;
+    HgDropFn drop_elem;
+    size_t capacity;          /* 0 = unbounded */
+    void **queue;
+    size_t qhead, qlen, qcap;
+    size_t senders;
+    bool receiver_gone;
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+} HgChan;
+static void chan_release_ref(HgChan *ch) {
+    if (atomic_fetch_sub_explicit(&ch->rc, 1, memory_order_seq_cst) != 1) return;
+    for (size_t i = 0; i < ch->qlen; i++) {
+        void *slot = ch->queue[(ch->qhead + i) % ch->qcap];
+        if (ch->drop_elem) ch->drop_elem(slot);
+        free(slot);
+    }
+    free(ch->queue);
+    pthread_mutex_destroy(&ch->mu);
+    pthread_cond_destroy(&ch->not_empty);
+    pthread_cond_destroy(&ch->not_full);
+    free(ch);
+}
+void hg_channel_new(size_t elem_size, HgDropFn drop_elem, size_t capacity,
+                    void **out_sender, void **out_receiver) {
+    HgChan *ch = xmalloc(sizeof *ch);
+    memset(ch, 0, sizeof *ch);
+    atomic_init(&ch->rc, 2); /* one sender + receiver */
+    ch->elem_size = elem_size;
+    ch->drop_elem = drop_elem;
+    ch->capacity = capacity;
+    ch->senders = 1;
+    pthread_mutex_init(&ch->mu, NULL);
+    pthread_cond_init(&ch->not_empty, NULL);
+    pthread_cond_init(&ch->not_full, NULL);
+    *out_sender = ch;
+    *out_receiver = ch;
+}
+void *hg_sender_clone(void *p) {
+    HgChan *ch = p;
+    if (!ch) return NULL;
+    atomic_fetch_add_explicit(&ch->rc, 1, memory_order_seq_cst);
+    pthread_mutex_lock(&ch->mu);
+    ch->senders++;
+    pthread_mutex_unlock(&ch->mu);
+    return ch;
+}
+void hg_sender_drop(void *p) {
+    HgChan *ch = p;
+    if (!ch) return;
+    pthread_mutex_lock(&ch->mu);
+    if (ch->senders > 0) ch->senders--;
+    if (ch->senders == 0) pthread_cond_broadcast(&ch->not_empty);
+    pthread_mutex_unlock(&ch->mu);
+    chan_release_ref(ch);
+}
+void *hg_receiver_clone(void *p) {
+    if (p) atomic_fetch_add_explicit(&((HgChan *)p)->rc, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_receiver_drop(void *p) {
+    HgChan *ch = p;
+    if (!ch) return;
+    pthread_mutex_lock(&ch->mu);
+    ch->receiver_gone = true;
+    pthread_cond_broadcast(&ch->not_full);
+    pthread_cond_broadcast(&ch->not_empty);
+    pthread_mutex_unlock(&ch->mu);
+    chan_release_ref(ch);
+}
+static bool chan_push_locked(HgChan *ch, const void *elem) {
+    if (ch->qlen == ch->qcap) {
+        size_t ncap = ch->qcap ? ch->qcap * 2 : 8;
+        void **nq = xmalloc(ncap * sizeof *nq);
+        for (size_t i = 0; i < ch->qlen; i++)
+            nq[i] = ch->queue[(ch->qhead + i) % ch->qcap];
+        free(ch->queue);
+        ch->queue = nq; ch->qcap = ncap; ch->qhead = 0;
+    }
+    void *slot = xmalloc(ch->elem_size ? ch->elem_size : 1);
+    if (ch->elem_size) memcpy(slot, elem, ch->elem_size);
+    ch->queue[(ch->qhead + ch->qlen) % ch->qcap] = slot;
+    ch->qlen++;
+    pthread_cond_signal(&ch->not_empty);
+    return true;
+}
+bool hg_channel_send(void *sender, const void *elem) {
+    HgChan *ch = sender;
+    pthread_mutex_lock(&ch->mu);
+    while (!ch->receiver_gone && ch->capacity > 0 && ch->qlen >= ch->capacity)
+        pthread_cond_wait(&ch->not_full, &ch->mu);
+    bool ok = !ch->receiver_gone;
+    if (ok) chan_push_locked(ch, elem);
+    pthread_mutex_unlock(&ch->mu);
+    return ok;
+}
+bool hg_channel_try_send(void *sender, const void *elem, int *state) {
+    HgChan *ch = sender;
+    pthread_mutex_lock(&ch->mu);
+    bool ok = false;
+    if (ch->receiver_gone) *state = 2;
+    else if (ch->capacity > 0 && ch->qlen >= ch->capacity) *state = 1;
+    else { chan_push_locked(ch, elem); *state = 0; ok = true; }
+    pthread_mutex_unlock(&ch->mu);
+    return ok;
+}
+static bool chan_pop_locked(HgChan *ch, void *out) {
+    if (ch->qlen == 0) return false;
+    void *slot = ch->queue[ch->qhead];
+    ch->qhead = (ch->qhead + 1) % ch->qcap;
+    ch->qlen--;
+    if (ch->elem_size) memcpy(out, slot, ch->elem_size);
+    free(slot);
+    pthread_cond_signal(&ch->not_full);
+    return true;
+}
+bool hg_channel_recv(void *receiver, void *out) {
+    HgChan *ch = receiver;
+    pthread_mutex_lock(&ch->mu);
+    while (ch->qlen == 0 && ch->senders > 0 && !ch->receiver_gone)
+        pthread_cond_wait(&ch->not_empty, &ch->mu);
+    bool ok = chan_pop_locked(ch, out);
+    pthread_mutex_unlock(&ch->mu);
+    return ok;
+}
+bool hg_channel_try_recv(void *receiver, void *out, int *state) {
+    HgChan *ch = receiver;
+    pthread_mutex_lock(&ch->mu);
+    bool ok = chan_pop_locked(ch, out);
+    *state = ok ? 0 : (ch->senders == 0 ? 2 : 1);
+    pthread_mutex_unlock(&ch->mu);
+    return ok;
+}
+void hg_elem_clone_sender(void *elem) { *(void **)elem = hg_sender_clone(*(void **)elem); }
+void hg_elem_drop_sender(void *elem) { hg_sender_drop(*(void **)elem); }
+void hg_elem_clone_receiver(void *elem) { *(void **)elem = hg_receiver_clone(*(void **)elem); }
+void hg_elem_drop_receiver(void *elem) { hg_receiver_drop(*(void **)elem); }
+void hg_elem_clone_join(void *elem) { *(void **)elem = hg_join_clone(*(void **)elem); }
+void hg_elem_drop_join(void *elem) { hg_join_drop(*(void **)elem); }
+void hg_elem_clone_scope(void *elem) { *(void **)elem = hg_scope_clone(*(void **)elem); }
+void hg_elem_drop_scope(void *elem) { hg_scope_drop(*(void **)elem); }

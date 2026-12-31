@@ -13,6 +13,20 @@ static void trace_node(void *p, HgTraceVisit visit, void *ctx) {
 }
 static void drop_i64(void *p) { (void)p; }
 
+static const HgDict rt_i64_dict = { sizeof(int64_t), NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL, 0, "i64", NULL, NULL };
+static void drop_ptr(void *p) { hg_sender_drop(*(void **)p); }
+static void *task_send_fn(void *env) {
+    int64_t v = 42;
+    hg_channel_send(*(void **)env, &v);
+    int64_t r = 7;
+    return hg_box_new_move(&rt_i64_dict, &r);
+}
+static void *task_panic_fn(void *env) {
+    (void)env;
+    hg_panic("boom");
+    return NULL;
+}
 int main(void) {
     /* String COW: alias shares, mutation unique-ifies, alias unchanged */
     HgString a = hg_string_from_cstr("衡");
@@ -169,6 +183,59 @@ int main(void) {
         assert(*(int64_t *)rb2 == 41);
         hg_recbox_drop(rb, drop_i64);
         hg_recbox_drop(rb2, drop_i64);
+    }
+
+    /* task/channel/scope (S7) */
+    {
+        void *tx, *rx;
+        hg_channel_new(sizeof(int64_t), NULL, 2, &tx, &rx);
+        int64_t v = 1, out = 0; int st = -1;
+        assert(hg_channel_send(tx, &v));
+        v = 2; assert(hg_channel_send(tx, &v));
+        v = 3; assert(!hg_channel_try_send(tx, &v, &st) && st == 1); /* full */
+        assert(hg_channel_recv(rx, &out) && out == 1);
+        assert(hg_channel_try_send(tx, &v, &st) && st == 0);
+        void *tx2 = hg_sender_clone(tx);
+        hg_sender_drop(tx);
+        assert(hg_channel_recv(rx, &out) && out == 2);
+        hg_sender_drop(tx2); /* last sender closes */
+        assert(hg_channel_recv(rx, &out) && out == 3);
+        assert(!hg_channel_recv(rx, &out));
+        assert(!hg_channel_try_recv(rx, &out, &st) && st == 2);
+        hg_receiver_drop(rx);
+        /* send after receiver gone fails, elem untouched */
+        hg_channel_new(sizeof(int64_t), NULL, 0, &tx, &rx);
+        hg_receiver_drop(rx);
+        v = 9; assert(!hg_channel_send(tx, &v) && v == 9);
+        hg_sender_drop(tx);
+    }
+    {
+        /* spawn a closure that sends through a channel and returns a box */
+        void *tx, *rx;
+        hg_channel_new(sizeof(int64_t), NULL, 0, &tx, &rx);
+        HgClosure c = hg_closure_new((void *)task_send_fn, sizeof(void *), drop_ptr, NULL);
+        *(void **)c.env = tx;
+        void *h = hg_task_spawn(c);
+        int64_t out = 0;
+        assert(hg_channel_recv(rx, &out) && out == 42);
+        void *box = NULL; HgPanicInfo info;
+        assert(hg_join_wait(h, &box, &info));
+        assert(box && *(int64_t *)hg_box_data(box) == 7);
+        hg_box_release(box);
+        assert(!hg_channel_recv(rx, &out)); /* sender dropped with env */
+        hg_receiver_drop(rx);
+        /* panicking task: join reports, process survives */
+        HgClosure pc = hg_closure_new((void *)task_panic_fn, 0, NULL, NULL);
+        void *ph = hg_task_spawn(pc);
+        assert(!hg_join_wait(ph, &box, &info));
+        assert(strstr(info.msg, "boom") != NULL);
+        /* scope joins children and propagates first panic */
+        void *scope = hg_scope_new();
+        HgClosure sc = hg_closure_new((void *)task_panic_fn, 0, NULL, NULL);
+        void *sh = hg_scope_spawn(scope, sc);
+        hg_join_drop(sh);
+        assert(!hg_scope_join_all(scope, &info));
+        hg_scope_drop(scope);
     }
 
     printf("test_runtime ok\n");
