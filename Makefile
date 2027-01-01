@@ -29,11 +29,16 @@ build/fast-rt/x86_64/%.o: seed/runtime/%.c seed/runtime/heng_rt.h seed/runtime/h
 	$(CC) $(STD) $(FAST_RT_FLAGS) -Wall -Wextra -Werror $(CPPFLAGS) -c $< -o $@
 
 # aarch64 runtime objects via clang cross-compile (cross-link verify
-# only; no qemu on this machine, see docs/FAST-BACKEND.md)
+# only; no qemu on this machine, see docs/FAST-BACKEND.md). No aarch64
+# sysroot here: -ffreestanding + minimal glibc-aarch64 ABI stub
+# headers in seed/runtime/arm64-libc/.
+CLANG_RESOURCE := $(shell clang -print-resource-dir 2>/dev/null)/include
 fast-rt-aarch64: build/fast-rt/aarch64/heng_rt.o build/fast-rt/aarch64/heng_fast_rt.o
 build/fast-rt/aarch64/%.o: seed/runtime/%.c seed/runtime/heng_rt.h seed/runtime/heng_fast_rt.h
 	@mkdir -p build/fast-rt/aarch64
-	clang --target=aarch64-linux-gnu $(STD) $(FAST_RT_FLAGS) -Wall -Wextra -Werror $(CPPFLAGS) -c $< -o $@
+	clang --target=aarch64-linux-gnu -ffreestanding -nostdinc \
+		-Iseed/runtime/arm64-libc -I$(CLANG_RESOURCE) \
+		$(STD) $(FAST_RT_FLAGS) -Wall -Wextra -Werror $(CPPFLAGS) -c $< -o $@
 .PHONY: fast-rt-aarch64
 
 build/heng: $(OBJ)

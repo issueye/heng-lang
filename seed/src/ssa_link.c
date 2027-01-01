@@ -49,6 +49,8 @@ typedef struct {
 } Reloc;
 #define R_SSA_PC32 0x10000
 #define R_SSA_ABS64 0x10001
+#define R_SSA_ADRP 0x10002
+#define R_SSA_ADD12 0x10003
 
 typedef struct {
     uint8_t *data;
@@ -424,7 +426,9 @@ int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
             EmitReloc *r = &blobs[i].relocs[j];
             int rs = add_sym(&lk, r->sym);
             add_reloc(&lk, (size_t)item, r->offset,
-                      r->kind == 0 ? R_SSA_PC32 : R_SSA_ABS64, rs,
+                      r->kind == 0 ? R_SSA_PC32
+                      : r->kind == 2 ? R_SSA_ADRP
+                      : r->kind == 3 ? R_SSA_ADD12 : R_SSA_ABS64, rs,
                       r->addend, -1);
         }
     }
@@ -570,12 +574,16 @@ int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
     }
     for (size_t j = 0; j < start_blob.nrelocs; j++) {
         EmitReloc *r = &start_blob.relocs[j];
-        add_reloc(&lk, (size_t)start_item, r->offset, R_SSA_PC32,
+        add_reloc(&lk, (size_t)start_item, r->offset,
+                  r->kind == 2 ? R_SSA_ADRP
+                  : r->kind == 3 ? R_SSA_ADD12 : R_SSA_PC32,
                   add_sym(&lk, r->sym), r->addend, -1);
     }
     for (size_t j = 0; j < wrap_blob.nrelocs; j++) {
         EmitReloc *r = &wrap_blob.relocs[j];
-        add_reloc(&lk, (size_t)wrap_item, r->offset, R_SSA_PC32,
+        add_reloc(&lk, (size_t)wrap_item, r->offset,
+                  r->kind == 2 ? R_SSA_ADRP
+                  : r->kind == 3 ? R_SSA_ADD12 : R_SSA_PC32,
                   add_sym(&lk, r->sym), r->addend, -1);
     }
     int nplt = 0, ngot = 0;

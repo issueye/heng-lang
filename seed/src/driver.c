@@ -239,8 +239,11 @@ int hg_driver_main(int argc, char **argv) {
         if (o.lib || o.emit_header) {
             fprintf(stderr, "heng: --lib/--emit-header 只支持 C 后端\n");
             rc = 2;
-        } else if ((is_run || is_test) && o.target != 0) {
-            fprintf(stderr, "heng: run/test 只支持宿主目标 x86_64\n");
+        } else if (is_run && o.target != 0) {
+            fprintf(stderr, "heng: run 只支持宿主目标 x86_64\n");
+            rc = 2;
+        } else if (is_test && o.target != 0 && !o.out) {
+            fprintf(stderr, "heng: test 交叉目标需 -o 只链接不运行\n");
             rc = 2;
         } else {
             SsaLowerOpts sopts = { .require_main = !is_test,
@@ -256,7 +259,8 @@ int hg_driver_main(int argc, char **argv) {
             } else {
                 const char *out = o.out;
                 char tmp_out[1024];
-                if (is_run || is_test) {
+                bool cross_test = is_test && o.target != 0;
+                if ((is_run || is_test) && !cross_test) {
                     snprintf(tmp_out, sizeof tmp_out,
                              "/tmp/heng-fast-%ld", (long)getpid());
                     out = tmp_out;
@@ -270,7 +274,10 @@ int hg_driver_main(int argc, char **argv) {
                     out = tmp_out;
                 }
                 rc = hg_ssa_link_executable(arena, ssa, o.target, out);
-                if (rc == 0 && (is_run || is_test)) {
+                if (rc == 0 && cross_test)
+                    fprintf(stderr, "heng: 交叉测试二进制已链接 %s（未运行）\n",
+                            out);
+                if (rc == 0 && (is_run || is_test) && !cross_test) {
                     /* exec the produced binary, propagate exit code */
                     char cmd[1200];
                     snprintf(cmd, sizeof cmd, "'%s'", out);

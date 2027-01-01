@@ -3,7 +3,8 @@
 #include "ssa.h"
 
 /* Machine-code blob for one SSA function plus symbol relocations.
-   kind: 0 = PC32 (S + A - P, call/lea), 1 = ABS64 (S + A). */
+   kind: 0 = PC32/BL26 (call/lea), 1 = ABS64, 2 = aarch64 ADRP page,
+   3 = aarch64 ADD lo12. */
 typedef struct {
     size_t offset;
     int kind;
