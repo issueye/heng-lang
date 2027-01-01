@@ -1367,6 +1367,55 @@ fn main() !io !alloc { io.println("before"); process.exit(3); }
             proc.kill()
             check("check --watch reruns on change", False, "timeout")
 
+    # M3-c batch2: doc md/html/json
+    with tempfile.TemporaryDirectory() as td:
+        f = os.path.join(td, "geo.heng")
+        with open(f, "w") as fh:
+            fh.write("//! 几何库。\n\n/// 一个点。\n"
+                     "pub struct Point { pub x: f64, secret: i64 }\n"
+                     "impl Point { /// 距离平方。\n"
+                     "    pub fn norm2(self) -> f64 { self.x }\n"
+                     "    fn hidden(self) -> i64 { self.secret } }\n"
+                     "/// 问候。\npub fn greet(take name: String) -> String !alloc { name }\n"
+                     "fn private_fn() {}\npub(crate) fn crate_fn() {}\n")
+        p = run_heng(["doc", f])
+        check("doc md pub only + module/impl docs",
+              p.returncode == 0 and "几何库" in p.stdout and
+              "pub struct Point" in p.stdout and "norm2" in p.stdout and
+              "距离平方" in p.stdout and "secret" not in p.stdout and
+              "hidden" not in p.stdout and "private_fn" not in p.stdout and
+              "crate_fn" not in p.stdout,
+              f"rc={p.returncode} out={p.stdout[:300]!r}")
+        p = run_heng(["doc", "--private", f])
+        check("doc --private includes all",
+              "secret" in p.stdout and "private_fn" in p.stdout and
+              "crate_fn" in p.stdout, f"out={p.stdout[:300]!r}")
+        p = run_heng(["doc", "--format=json", f])
+        try:
+            dj = json.loads(p.stdout)
+            names = [it["name"] for it in dj["items"]]
+            greet = [it for it in dj["items"] if it["name"] == "greet"][0]
+            ok = (dj["module"] == "geo" and "Point" in names and
+                  greet["effects"] == ["alloc"] and
+                  greet["visibility"] == "pub")
+        except Exception as e:
+            ok = False
+            names = str(e)
+        check("doc json shape", p.returncode == 0 and ok,
+              f"rc={p.returncode} names={names} out={p.stdout[:200]!r}")
+        p = run_heng(["doc", "--format=html", f])
+        check("doc html standalone escaped",
+              p.returncode == 0 and p.stdout.startswith("<!DOCTYPE html>") and
+              "pub fn greet(take name: String) -&gt; String !alloc" in p.stdout,
+              f"out={p.stdout[:300]!r}")
+        outdir = os.path.join(td, "docs")
+        p = run_heng(["doc", "--out-dir=" + outdir, f])
+        check("doc --out-dir + index",
+              p.returncode == 0 and
+              os.path.exists(os.path.join(outdir, "geo.md")) and
+              os.path.exists(os.path.join(outdir, "index.md")),
+              f"rc={p.returncode} err={p.stderr[:200]!r}")
+
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")
         return 1

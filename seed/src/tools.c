@@ -842,15 +842,574 @@ static int new_main(int argc, char **argv) {
     return 0;
 }
 
+
+/* ---------- doc (DESIGN §9.1; /// + //! SPEC §2.5) ---------- */
+
+typedef struct {
+    const char *format; /* md | html | json */
+    bool priv;          /* include private + pub(crate) */
+    const char *out;
+    const char *out_dir;
+    const char *files[256];
+    int nfiles;
+} DocOpts;
+
+static bool doc_visible(DocOpts *o, HgNode *n) {
+    if (o->priv) return true;
+    return (n->flags & HG_FLAG_PUB) && !(n->flags & HG_FLAG_PUB_CRATE);
+}
+static const char *kind_label(HgNodeKind k) {
+    switch (k) {
+    case ND_FN: return "fn";
+    case ND_STRUCT: return "struct";
+    case ND_ENUM: return "enum";
+    case ND_TRAIT: return "trait";
+    case ND_IMPL: return "impl";
+    case ND_CONST: return "const";
+    case ND_STATIC: return "static";
+    case ND_TYPE_ALIAS: return "type";
+    case ND_EXTERN_BLOCK: return "extern";
+    case ND_TEST: return "test";
+    default: return hg_node_kind_name(k);
+    }
+}
+static void html_escape_sb(SBuf *b, const char *s) {
+    for (; s && *s; s++) {
+        if (*s == '&') sb_puts(b, "&amp;");
+        else if (*s == '<') sb_puts(b, "&lt;");
+        else if (*s == '>') sb_puts(b, "&gt;");
+        else if (*s == '"') sb_puts(b, "&quot;");
+        else sb_putc(b, *s);
+    }
+}
+/* doc text -> html: paragraphs, # headings, ``` fences, `code` inline */
+static void doc_html(SBuf *b, const char *doc) {
+    if (!doc) return;
+    bool in_code = false, in_p = false;
+    const char *p = doc;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        char line[4096];
+        if (n >= sizeof line) n = sizeof line - 1;
+        memcpy(line, p, n);
+        line[n] = 0;
+        if (starts_with(line, "```")) {
+            if (in_p) { sb_puts(b, "</p>\n"); in_p = false; }
+            sb_puts(b, in_code ? "</code></pre>\n" : "<pre><code>");
+            in_code = !in_code;
+        } else if (in_code) {
+            html_escape_sb(b, line);
+            sb_putc(b, '\n');
+        } else if (line[0] == 0) {
+            if (in_p) { sb_puts(b, "</p>\n"); in_p = false; }
+        } else if (line[0] == '#') {
+            if (in_p) { sb_puts(b, "</p>\n"); in_p = false; }
+            int lvl = 0;
+            while (line[lvl] == '#') lvl++;
+            const char *t = line + lvl;
+            while (*t == ' ') t++;
+            sb_printf(b, "<h%d>", lvl + 3 > 6 ? 6 : lvl + 3);
+            html_escape_sb(b, t);
+            sb_printf(b, "</h%d>\n", lvl + 3 > 6 ? 6 : lvl + 3);
+        } else {
+            if (!in_p) { sb_puts(b, "<p>"); in_p = true; }
+            else sb_putc(b, ' ');
+            /* inline `code` */
+            bool code = false;
+            for (const char *q = line; *q; q++) {
+                if (*q == '`') {
+                    sb_puts(b, code ? "</code>" : "<code>");
+                    code = !code;
+                } else {
+                    char ch[2] = { *q, 0 };
+                    html_escape_sb(b, ch);
+                }
+            }
+            if (code) sb_puts(b, "</code>");
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    if (in_code) sb_puts(b, "</code></pre>\n");
+    if (in_p) sb_puts(b, "</p>\n");
+}
+static void doc_effects(HgNode *fn, char *buf, size_t cap) {
+    buf[0] = 0;
+    for (size_t i = 0; i < fn->kids.len; i++) {
+        HgNode *k = hg_node_kid(fn, i);
+        if (k->kind != ND_EFFECT) continue;
+        if (buf[0]) strncat(buf, ",", cap - strlen(buf) - 1);
+        strncat(buf, k->name, cap - strlen(buf) - 1);
+    }
+}
+/* struct signature without leaking private fields in public docs */
+static char *doc_sig(HgArena *arena, DocOpts *o, HgNode *n) {
+    if (n->kind == ND_STRUCT && !o->priv &&
+        !(n->aux && strcmp(n->aux, "tuple") == 0)) {
+        SBuf b = {0};
+        render_attrs(&b, n);
+        sb_printf(&b, "%sstruct %s", vis_prefix(n), n->name);
+        render_generics(&b, arena, n);
+        char *out = hg_arena_strdup(arena, b.buf ? b.buf : "");
+        free(b.buf);
+        return out;
+    }
+    return hg_sig_render(arena, n, NULL);
+}
+
+static void doc_item_md(SBuf *b, HgArena *arena, DocOpts *o, HgNode *n,
+                        int level);
+static void doc_methods_md(SBuf *b, HgArena *arena, DocOpts *o, HgNode *impl) {
+    for (size_t i = 0; i < impl->kids.len; i++) {
+        HgNode *m = hg_node_kid(impl, i);
+        if (m->kind == ND_FN && doc_visible(o, m))
+            doc_item_md(b, arena, o, m, 4);
+        else if (m->kind == ND_TYPE_ALIAS)
+            doc_item_md(b, arena, o, m, 4);
+    }
+}
+static void doc_item_md(SBuf *b, HgArena *arena, DocOpts *o, HgNode *n,
+                        int level) {
+    for (int i = 0; i < level; i++) sb_putc(b, '#');
+    sb_printf(b, " %s `%s`\n\n", kind_label(n->kind),
+              n->name ? n->name : "");
+    sb_printf(b, "```heng\n%s\n```\n\n", doc_sig(arena, o, n));
+    if (n->doc) sb_printf(b, "%s\n\n", n->doc);
+    if (n->kind == ND_STRUCT) {
+        bool any = false;
+        for (size_t i = 0; i < n->kids.len; i++) {
+            HgNode *f = hg_node_kid(n, i);
+            if (f->kind != ND_FIELD || !doc_visible(o, f)) continue;
+            if (!any) { sb_puts(b, "| 字段 | 类型 |\n|---|---|\n"); any = true; }
+            sb_printf(b, "| `%s` | `%s` |\n", f->name,
+                      f->kids.len ? hg_type_string(arena, hg_node_kid(f, 0)) : "?");
+        }
+        if (any) sb_putc(b, '\n');
+    }
+    if (n->span.file)
+        sb_printf(b, "_%s:%d_\n\n", n->span.file, n->span.line);
+}
+
+static char *doc_render_md(HgArena *arena, DocOpts *o, HgNode *mod,
+                           const char *title) {
+    SBuf b = {0};
+    sb_printf(&b, "# %s\n\n", title);
+    if (mod->doc) sb_printf(&b, "%s\n\n", mod->doc);
+    static const struct { HgNodeKind k; const char *h; } SECS[] = {
+        {ND_STRUCT, "Structs"}, {ND_ENUM, "Enums"}, {ND_TRAIT, "Traits"},
+        {ND_FN, "Functions"}, {ND_CONST, "Constants"},
+        {ND_STATIC, "Statics"}, {ND_TYPE_ALIAS, "Type aliases"},
+        {0, NULL}
+    };
+    for (int s = 0; SECS[s].h; s++) {
+        bool any = false;
+        for (size_t i = 0; i < mod->kids.len; i++) {
+            HgNode *n = hg_node_kid(mod, i);
+            if (n->kind != SECS[s].k || !doc_visible(o, n)) continue;
+            if (n->kind == ND_FN && (n->flags & HG_FLAG_EXTERN)) continue;
+            if (!any) { sb_printf(&b, "## %s\n\n", SECS[s].h); any = true; }
+            doc_item_md(&b, arena, o, n, 3);
+            /* inherent + trait impl methods under their type */
+            if (n->kind == ND_STRUCT || n->kind == ND_ENUM) {
+                for (size_t j = 0; j < mod->kids.len; j++) {
+                    HgNode *im = hg_node_kid(mod, j);
+                    if (im->kind != ND_IMPL) continue;
+                    HgNode *target = NULL;
+                    for (size_t q = 0; q < im->kids.len; q++) {
+                        HgNode *k = hg_node_kid(im, q);
+                        if (k->kind == ND_TYPE && k->aux &&
+                            strcmp(k->aux, "target") == 0)
+                            target = k;
+                    }
+                    if (!target) continue;
+                    char base[128];
+                    hg_type_base(hg_type_string(arena, target), base, sizeof base);
+                    if (strcmp(base, n->name) != 0) continue;
+                    sb_printf(&b, "#### %s\n\n", hg_sig_render(arena, im, NULL));
+                    doc_methods_md(&b, arena, o, im);
+                }
+            }
+            if (n->kind == ND_TRAIT) {
+                for (size_t j = 0; j < n->kids.len; j++) {
+                    HgNode *m = hg_node_kid(n, j);
+                    if (m->kind == ND_FN || m->kind == ND_TYPE_ALIAS)
+                        doc_item_md(&b, arena, o, m, 4);
+                }
+            }
+        }
+    }
+    /* extern declarations */
+    bool any_ext = false;
+    for (size_t i = 0; i < mod->kids.len; i++) {
+        HgNode *n = hg_node_kid(mod, i);
+        if (n->kind == ND_EXTERN_BLOCK) {
+            for (size_t j = 0; j < n->kids.len; j++) {
+                HgNode *m = hg_node_kid(n, j);
+                if (!any_ext) { sb_puts(&b, "## Extern \"C\"\n\n"); any_ext = true; }
+                doc_item_md(&b, arena, o, m, 3);
+            }
+        } else if (n->kind == ND_FN && (n->flags & HG_FLAG_EXTERN) &&
+                   doc_visible(o, n)) {
+            if (!any_ext) { sb_puts(&b, "## Extern \"C\"\n\n"); any_ext = true; }
+            doc_item_md(&b, arena, o, n, 3);
+        }
+    }
+    if (o->priv) {
+        bool any = false;
+        for (size_t i = 0; i < mod->kids.len; i++) {
+            HgNode *n = hg_node_kid(mod, i);
+            if (n->kind != ND_TEST) continue;
+            if (!any) { sb_puts(&b, "## Tests\n\n"); any = true; }
+            doc_item_md(&b, arena, o, n, 3);
+        }
+    }
+    return b.buf ? b.buf : xstrdup("");
+}
+
+static void doc_item_json(SBuf *b, HgArena *arena, DocOpts *o, HgNode *n,
+                          bool *first);
+static void doc_item_json(SBuf *b, HgArena *arena, DocOpts *o, HgNode *n,
+                          bool *first) {
+    if (!*first) sb_putc(b, ',');
+    *first = false;
+    sb_printf(b, "{\"kind\":\"%s\",\"name\":\"", kind_label(n->kind));
+    if (n->kind == ND_IMPL && !n->name) {
+        /* inherent impl: name = target type base */
+        for (size_t i = 0; i < n->kids.len; i++) {
+            HgNode *k = hg_node_kid(n, i);
+            if (k->kind == ND_TYPE && k->aux &&
+                strcmp(k->aux, "target") == 0) {
+                char base[128];
+                hg_type_base(hg_type_string(arena, k), base, sizeof base);
+                json_escape_sb(b, base);
+            }
+        }
+    } else {
+        json_escape_sb(b, n->name ? n->name : "");
+    }
+    sb_puts(b, "\",\"signature\":\"");
+    json_escape_sb(b, doc_sig(arena, o, n));
+    sb_puts(b, "\",\"doc\":");
+    if (n->doc) { sb_putc(b, '"'); json_escape_sb(b, n->doc); sb_putc(b, '"'); }
+    else sb_puts(b, "null");
+    sb_printf(b, ",\"visibility\":\"%s\",\"unsafe\":%s",
+              (n->flags & HG_FLAG_PUB_CRATE) ? "pub(crate)"
+              : (n->flags & HG_FLAG_PUB) ? "pub" : "private",
+              (n->flags & HG_FLAG_UNSAFE) ? "true" : "false");
+    if (n->kind == ND_FN) {
+        char eff[256];
+        doc_effects(n, eff, sizeof eff);
+        sb_puts(b, ",\"effects\":[");
+        if (eff[0]) {
+            char *save = NULL;
+            for (char *t = strtok_r(eff, ",", &save); t;
+                 t = strtok_r(NULL, ",", &save))
+                sb_printf(b, "%s\"%s\"", save && t != eff ? "," : "", t);
+        }
+        sb_putc(b, ']');
+    }
+    sb_printf(b, ",\"span\":{\"file\":\"");
+    json_escape_sb(b, n->span.file ? n->span.file : "");
+    sb_printf(b, "\",\"line\":%d,\"col\":%d}", n->span.line, n->span.col);
+    if (n->kind == ND_STRUCT || n->kind == ND_ENUM ||
+        n->kind == ND_TRAIT || n->kind == ND_IMPL) {
+        sb_puts(b, ",\"children\":[");
+        bool cf = true;
+        for (size_t i = 0; i < n->kids.len; i++) {
+            HgNode *k = hg_node_kid(n, i);
+            if (k->kind == ND_FIELD || k->kind == ND_VARIANT) {
+                if (k->kind == ND_FIELD && !doc_visible(o, k)) continue;
+                if (!cf) sb_putc(b, ',');
+                cf = false;
+                sb_printf(b, "{\"kind\":\"%s\",\"name\":\"",
+                          kind_label(k->kind));
+                json_escape_sb(b, k->name ? k->name : "");
+                sb_puts(b, "\",\"type\":\"");
+                if (k->kids.len && hg_node_kid(k, 0)->kind == ND_TYPE)
+                    json_escape_sb(b, hg_type_string(arena, hg_node_kid(k, 0)));
+                sb_puts(b, "\"}");
+            } else if (k->kind == ND_FN || k->kind == ND_TYPE_ALIAS) {
+                if (n->kind == ND_IMPL && k->kind == ND_FN &&
+                    !doc_visible(o, k))
+                    continue;
+                doc_item_json(b, arena, o, k, &cf);
+            }
+        }
+        sb_putc(b, ']');
+    }
+    sb_putc(b, '}');
+}
+static char *doc_render_json(HgArena *arena, DocOpts *o, HgNode *mod,
+                             const char *title) {
+    SBuf b = {0};
+    sb_puts(&b, "{\"module\":\"");
+    json_escape_sb(&b, title);
+    sb_puts(&b, "\",\"doc\":");
+    if (mod->doc) { sb_putc(&b, '"'); json_escape_sb(&b, mod->doc); sb_putc(&b, '"'); }
+    else sb_puts(&b, "null");
+    sb_puts(&b, ",\"items\":[");
+    bool first = true;
+    for (size_t i = 0; i < mod->kids.len; i++) {
+        HgNode *n = hg_node_kid(mod, i);
+        if (n->kind == ND_IMPORT) continue;
+        if (n->kind == ND_EXTERN_BLOCK) {
+            for (size_t j = 0; j < n->kids.len; j++)
+                doc_item_json(&b, arena, o, hg_node_kid(n, j), &first);
+            continue;
+        }
+        if (n->kind == ND_IMPL) {
+            /* only impls of visible types, or all with --private */
+            if (!o->priv) {
+                HgNode *target = NULL;
+                for (size_t q = 0; q < n->kids.len; q++) {
+                    HgNode *k = hg_node_kid(n, q);
+                    if (k->kind == ND_TYPE && k->aux &&
+                        strcmp(k->aux, "target") == 0)
+                        target = k;
+                }
+                bool vis = false;
+                if (target) {
+                    char base[128];
+                    hg_type_base(hg_type_string(arena, target), base, sizeof base);
+                    for (size_t j = 0; j < mod->kids.len; j++) {
+                        HgNode *d = hg_node_kid(mod, j);
+                        if (d->name && strcmp(d->name, base) == 0 &&
+                            doc_visible(o, d))
+                            vis = true;
+                    }
+                }
+                if (!vis) continue;
+            }
+            doc_item_json(&b, arena, o, n, &first);
+            continue;
+        }
+        if (n->kind == ND_TEST && !o->priv) continue;
+        if (!doc_visible(o, n) && n->kind != ND_TEST) continue;
+        doc_item_json(&b, arena, o, n, &first);
+    }
+    sb_puts(&b, "]}\n");
+    return b.buf;
+}
+
+static char *doc_render_html(HgArena *arena, DocOpts *o, HgNode *mod,
+                             const char *title) {
+    /* render via markdown structure but with html escaping: reuse the
+       same item walk with html emitters */
+    SBuf b = {0};
+    sb_puts(&b, "<!DOCTYPE html>\n<html lang=\"zh\"><head><meta charset=\"utf-8\">"
+                "<title>");
+    html_escape_sb(&b, title);
+    sb_puts(&b, "</title><style>body{font-family:system-ui,sans-serif;"
+                "max-width:52em;margin:2em auto;padding:0 1em;line-height:1.6}"
+                "code{background:#f0f0f0;padding:.1em .3em;border-radius:3px}"
+                "pre{background:#f6f6f6;padding:1em;overflow-x:auto}"
+                "pre code{background:none;padding:0}</style></head><body>\n<h1>");
+    html_escape_sb(&b, title);
+    sb_puts(&b, "</h1>\n");
+    doc_html(&b, mod->doc);
+    for (size_t i = 0; i < mod->kids.len; i++) {
+        HgNode *n = hg_node_kid(mod, i);
+        HgNode *items[64];
+        int nitems = 0;
+        if (n->kind == ND_EXTERN_BLOCK) {
+            for (size_t j = 0; j < n->kids.len && nitems < 64; j++)
+                items[nitems++] = hg_node_kid(n, j);
+        } else if (n->kind == ND_IMPORT || n->kind == ND_IMPL) {
+            continue;
+        } else if (n->kind == ND_TEST && !o->priv) {
+            continue;
+        } else if (!doc_visible(o, n) && n->kind != ND_TEST) {
+            continue;
+        } else {
+            items[nitems++] = n;
+        }
+        for (int q = 0; q < nitems; q++) {
+            HgNode *it = items[q];
+            sb_printf(&b, "<h2 id=\"%s-%s\">%s ", kind_label(it->kind),
+                      it->name ? it->name : "", kind_label(it->kind));
+            html_escape_sb(&b, it->name ? it->name : "");
+            sb_puts(&b, "</h2>\n<pre><code>");
+            html_escape_sb(&b, doc_sig(arena, o, it));
+            sb_puts(&b, "</code></pre>\n");
+            doc_html(&b, it->doc);
+            if (it->kind == ND_TRAIT) {
+                for (size_t j = 0; j < it->kids.len; j++) {
+                    HgNode *m = hg_node_kid(it, j);
+                    if (m->kind != ND_FN && m->kind != ND_TYPE_ALIAS) continue;
+                    sb_puts(&b, "<h3>");
+                    html_escape_sb(&b, m->name ? m->name : "");
+                    sb_puts(&b, "</h3>\n<pre><code>");
+                    html_escape_sb(&b, doc_sig(arena, o, m));
+                    sb_puts(&b, "</code></pre>\n");
+                    doc_html(&b, m->doc);
+                }
+            }
+            if (it->kind == ND_STRUCT || it->kind == ND_ENUM) {
+                for (size_t j = 0; j < mod->kids.len; j++) {
+                    HgNode *im = hg_node_kid(mod, j);
+                    if (im->kind != ND_IMPL) continue;
+                    HgNode *target = NULL;
+                    for (size_t x = 0; x < im->kids.len; x++) {
+                        HgNode *k = hg_node_kid(im, x);
+                        if (k->kind == ND_TYPE && k->aux &&
+                            strcmp(k->aux, "target") == 0)
+                            target = k;
+                    }
+                    if (!target) continue;
+                    char base[128];
+                    hg_type_base(hg_type_string(arena, target), base, sizeof base);
+                    if (strcmp(base, it->name) != 0) continue;
+                    sb_puts(&b, "<h3>");
+                    html_escape_sb(&b, hg_sig_render(arena, im, NULL));
+                    sb_puts(&b, "</h3>\n");
+                    for (size_t x = 0; x < im->kids.len; x++) {
+                        HgNode *m = hg_node_kid(im, x);
+                        if (m->kind != ND_FN || !doc_visible(o, m)) continue;
+                        sb_puts(&b, "<h4>");
+                        html_escape_sb(&b, m->name ? m->name : "");
+                        sb_puts(&b, "</h4>\n<pre><code>");
+                        html_escape_sb(&b, doc_sig(arena, o, m));
+                        sb_puts(&b, "</code></pre>\n");
+                        doc_html(&b, m->doc);
+                    }
+                }
+            }
+        }
+    }
+    sb_puts(&b, "</body></html>\n");
+    return b.buf;
+}
+
+static int doc_one(DocOpts *o, const char *file, char **out_text) {
+    size_t len;
+    char *src = hg_read_file(file, &len);
+    if (!src) {
+        fprintf(stderr, "heng: cannot read %s\n", file);
+        return 2;
+    }
+    HgArena *arena = hg_arena_new();
+    HgDiags diags;
+    hg_diags_init(&diags, arena, src);
+    diags.main_file = file;
+    HgNode *mod = hg_parse(arena, file, src, len, &diags);
+    int rc = 0;
+    if (hg_diags_has_errors(&diags)) {
+        hg_diags_print_range(&diags, 0, false, false, stderr);
+        rc = 1;
+    } else {
+        const char *base = strrchr(file, '/');
+        base = base ? base + 1 : file;
+        char title[256];
+        snprintf(title, sizeof title, "%s", base);
+        char *dot = strrchr(title, '.');
+        if (dot) *dot = 0;
+        if (strcmp(o->format, "json") == 0)
+            *out_text = doc_render_json(arena, o, mod, title);
+        else if (strcmp(o->format, "html") == 0)
+            *out_text = doc_render_html(arena, o, mod, title);
+        else
+            *out_text = doc_render_md(arena, o, mod, title);
+    }
+    hg_vec_free(&diags.diags);
+    hg_arena_free(arena);
+    free(src);
+    return rc;
+}
+
+static int doc_main(int argc, char **argv) {
+    DocOpts o = {0};
+    o.format = "md";
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (starts_with(a, "--format=")) o.format = a + 9;
+        else if (strcmp(a, "--private") == 0) o.priv = true;
+        else if (strcmp(a, "-o") == 0 && i + 1 < argc) o.out = argv[++i];
+        else if (starts_with(a, "--out-dir=")) o.out_dir = a + 10;
+        else if (a[0] == '-') {
+            fprintf(stderr, "heng doc: unknown flag %s\n", a);
+            return 2;
+        } else if (o.nfiles < 256) o.files[o.nfiles++] = a;
+    }
+    if (!o.nfiles || (strcmp(o.format, "md") != 0 &&
+                      strcmp(o.format, "html") != 0 &&
+                      strcmp(o.format, "json") != 0)) {
+        fprintf(stderr, "usage: heng doc [--format=md|html|json] [--private] "
+                        "[-o out | --out-dir=dir] <file.heng>...\n");
+        return 2;
+    }
+    if (o.out && o.nfiles > 1) {
+        fprintf(stderr, "heng doc: -o takes one input (use --out-dir)\n");
+        return 2;
+    }
+    int rc = 0;
+    SBuf index = {0};
+    if (o.out_dir) {
+        mkdir_p(o.out_dir);
+        sb_puts(&index, strcmp(o.format, "html") == 0
+                        ? "<!DOCTYPE html>\n<html lang=\"zh\"><head>"
+                          "<meta charset=\"utf-8\"><title>index</title></head>"
+                          "<body><h1>index</h1><ul>\n"
+                        : "# index\n\n");
+    }
+    for (int i = 0; i < o.nfiles; i++) {
+        char *text = NULL;
+        int r = doc_one(&o, o.files[i], &text);
+        if (r > rc) rc = r;
+        if (!text) continue;
+        if (o.out_dir) {
+            const char *base = strrchr(o.files[i], '/');
+            base = base ? base + 1 : o.files[i];
+            char name[512];
+            snprintf(name, sizeof name, "%s", base);
+            char *dot = strrchr(name, '.');
+            if (dot) *dot = 0;
+            char fname[600];
+            snprintf(fname, sizeof fname, "%s.%s", name,
+                     strcmp(o.format, "json") == 0 ? "json" : o.format);
+            char *path = path_join(o.out_dir, fname);
+            if (!write_file(path, text)) {
+                fprintf(stderr, "heng doc: cannot write %s\n", path);
+                rc = 2;
+            }
+            free(path);
+            if (strcmp(o.format, "html") == 0)
+                sb_printf(&index, "<li><a href=\"%s\">%s</a></li>\n", fname, name);
+            else
+                sb_printf(&index, "- [%s](%s)\n", name, fname);
+        } else if (o.out) {
+            if (!write_file(o.out, text)) {
+                fprintf(stderr, "heng doc: cannot write %s\n", o.out);
+                rc = 2;
+            }
+        } else {
+            fputs(text, stdout);
+        }
+        free(text);
+    }
+    if (o.out_dir && strcmp(o.format, "json") != 0) {
+        if (strcmp(o.format, "html") == 0)
+            sb_puts(&index, "</ul></body></html>\n");
+        char *path = path_join(o.out_dir,
+                               strcmp(o.format, "html") == 0 ? "index.html"
+                                                             : "index.md");
+        write_file(path, index.buf ? index.buf : "");
+        free(path);
+    }
+    free(index.buf);
+    return rc;
+}
+
 /* ---------- dispatch ---------- */
 
 bool hg_tools_is_cmd(const char *cmd) {
     return strcmp(cmd, "lint") == 0 || strcmp(cmd, "explain") == 0 ||
-           strcmp(cmd, "new") == 0;
+           strcmp(cmd, "new") == 0 || strcmp(cmd, "doc") == 0;
 }
 int hg_tools_main(int argc, char **argv) {
     if (strcmp(argv[1], "lint") == 0) return lint_main(argc, argv);
     if (strcmp(argv[1], "explain") == 0) return explain_main(argc, argv);
     if (strcmp(argv[1], "new") == 0) return new_main(argc, argv);
+    if (strcmp(argv[1], "doc") == 0) return doc_main(argc, argv);
     return 2;
 }

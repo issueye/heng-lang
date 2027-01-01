@@ -11,7 +11,7 @@
 | `check/build/run/test` | 既有；`check --watch [--watch-max=N] [--watch-interval-ms=N]` 轮询 mtime+size 重检 |
 | `fmt [--check] [-w] files...` | M1 定版 |
 | `lint [flags] files...` | 见下 |
-| `doc` | 批2 |
+| `doc [--format=md|html|json] [--private] [-o out|--out-dir=dir] files...` | 见下 |
 | `new <name> [--lib] [--path=dir]` | 脚手架 heng.toml + src/main.heng（或 lib.heng）+ .gitignore；重名拒绝 |
 | `pkg` | 批3（§10.2） |
 | `bindgen` | 批4（完整版，seed） |
@@ -44,9 +44,22 @@ unsafe 块/unsafe fn 计 `unsafe`）。`--strict-ownership`、
 新诊断码：E0602（效应 lint 拒绝）、E0705（unsafe 预算）、
 W0201–W0205、W0703，均在 `heng explain` 表内。
 
-## 未验证边界（批1）
+## doc
+
+只 parse（不要求 check 通过，parse 错误 exit 1）。默认只出 `pub`
+声明（`pub(crate)` 与私有需 `--private`）；struct 公开文档不泄漏
+私有字段（签名只出头、字段表只列 pub 字段）。`//!` 模块文档、
+`///` 声明文档；impl 方法挂在所属类型下，trait 方法挂 trait 下，
+extern 声明单列。md 直出文档注释；html 为独立页（段落/`#` 标题/
+代码围栏/行内 code 的最小转换，全部转义）；json 为
+`{module, doc, items:[{kind,name,signature,doc,visibility,unsafe,
+effects,span,children}]}`。`--out-dir` 逐文件出 + index。
+
+## 未验证边界（批1–2）
 
 - lint 未用判定为名字引用扫描：同名遮蔽/方法名巧合可误判；
   效应审计只看声明标注，不做调用图推断。
+- doc html 不是完整 Markdown（无链接/表格/列表转换），
+  文档注释按纯文本段落处理。
 - watch 为轮询（非 inotify），同秒同尺寸改动可能漏检
   （mtime 秒粒度+size）。
