@@ -76,7 +76,9 @@ typedef struct {
     int target;
     Item *items; size_t nitems, items_cap;
     Sym *syms; size_t nsyms, syms_cap;
+    int *sym_hash; size_t sym_hash_cap; /* open addressing, idx+1 */
     Reloc *relocs; size_t nrelocs, relocs_cap;
+    size_t *item_reloc_off; int *item_reloc_list; /* adjacency */
     Obj objs[2];
     int nobjs;
     char err[512];
@@ -119,14 +121,36 @@ static int add_item(Link *lk, const char *name, int kind,
     it->align = align ? align : 1; it->obj = obj; it->sec = sec;
     return (int)lk->nitems++;
 }
+static uint64_t sym_hash_of(const char *name) {
+    uint64_t h = 1469598103934665603ULL;
+    while (*name) { h ^= (uint8_t)*name++; h *= 1099511628211ULL; }
+    return h;
+}
+static void sym_hash_grow(Link *lk) {
+    size_t ncap = lk->sym_hash_cap ? lk->sym_hash_cap * 2 : 1024;
+    int *nt = xcalloc(ncap, sizeof(int));
+    for (size_t i = 0; i < lk->nsyms; i++) {
+        size_t j = (size_t)sym_hash_of(lk->syms[i].name) & (ncap - 1);
+        while (nt[j]) j = (j + 1) & (ncap - 1);
+        nt[j] = (int)i + 1;
+    }
+    free(lk->sym_hash);
+    lk->sym_hash = nt; lk->sym_hash_cap = ncap;
+}
 static int find_sym(Link *lk, const char *name) {
-    for (size_t i = 0; i < lk->nsyms; i++)
-        if (strcmp(lk->syms[i].name, name) == 0) return (int)i;
+    if (!lk->sym_hash_cap) return -1;
+    size_t j = (size_t)sym_hash_of(name) & (lk->sym_hash_cap - 1);
+    while (lk->sym_hash[j]) {
+        int i = lk->sym_hash[j] - 1;
+        if (strcmp(lk->syms[i].name, name) == 0) return i;
+        j = (j + 1) & (lk->sym_hash_cap - 1);
+    }
     return -1;
 }
 static int add_sym(Link *lk, const char *name) {
     int i = find_sym(lk, name);
     if (i >= 0) return i;
+    if ((lk->nsyms + 1) * 10 > lk->sym_hash_cap * 7) sym_hash_grow(lk);
     if (lk->nsyms == lk->syms_cap) {
         lk->syms_cap = lk->syms_cap ? lk->syms_cap * 2 : 256;
         lk->syms = xrealloc(lk->syms, lk->syms_cap * sizeof *lk->syms);
@@ -135,7 +159,11 @@ static int add_sym(Link *lk, const char *name) {
     memset(s, 0, sizeof *s);
     s->name = xstrdup(name);
     s->item = -1; s->bind = 1;
-    return (int)lk->nsyms++;
+    int idx = (int)lk->nsyms++;
+    size_t j = (size_t)sym_hash_of(name) & (lk->sym_hash_cap - 1);
+    while (lk->sym_hash[j]) j = (j + 1) & (lk->sym_hash_cap - 1);
+    lk->sym_hash[j] = idx + 1;
+    return idx;
 }
 static void add_reloc(Link *lk, size_t item, size_t offset, uint32_t type,
                       int sym, int64_t addend, int sec_item) {
@@ -361,12 +389,35 @@ static void mark_sym(Link *lk, int si) {
 static void mark_item(Link *lk, int item) {
     if (item < 0 || lk->items[item].marked) return;
     lk->items[item].marked = 1;
+    if (lk->item_reloc_off) {
+        for (size_t k = lk->item_reloc_off[item];
+             k < lk->item_reloc_off[item + 1]; k++) {
+            Reloc *r = &lk->relocs[lk->item_reloc_list[k]];
+            if (r->sym >= 0) mark_sym(lk, r->sym);
+            else if (r->sec_item >= 0) mark_item(lk, r->sec_item);
+        }
+        return;
+    }
     for (size_t i = 0; i < lk->nrelocs; i++) {
         Reloc *r = &lk->relocs[i];
         if ((int)r->item != item) continue;
         if (r->sym >= 0) mark_sym(lk, r->sym);
         else if (r->sec_item >= 0) mark_item(lk, r->sec_item);
     }
+}
+static void build_reloc_adjacency(Link *lk) {
+    lk->item_reloc_off = xcalloc(lk->nitems + 1, sizeof(size_t));
+    for (size_t i = 0; i < lk->nrelocs; i++)
+        lk->item_reloc_off[lk->relocs[i].item + 1]++;
+    for (size_t i = 0; i < lk->nitems; i++)
+        lk->item_reloc_off[i + 1] += lk->item_reloc_off[i];
+    lk->item_reloc_list = xcalloc(lk->nrelocs ? lk->nrelocs : 1,
+                                  sizeof(int));
+    size_t *cur = xcalloc(lk->nitems, sizeof(size_t));
+    memcpy(cur, lk->item_reloc_off, lk->nitems * sizeof(size_t));
+    for (size_t i = 0; i < lk->nrelocs; i++)
+        lk->item_reloc_list[cur[lk->relocs[i].item]++] = (int)i;
+    free(cur);
 }
 
 typedef struct {
@@ -400,11 +451,30 @@ static size_t align_up(size_t v, size_t a) {
    Key: hg_ssa_fn_hash(fn, target) (includes backend version seed).
    Dir: $HENG_FAST_CACHE or ~/.cache/heng/fast/<target>;
    HENG_FAST_NO_CACHE=1 disables; HENG_FAST_CACHE_STATS=1 reports
-   hits/misses to stderr. Format: magic HGB1, u64 hash, u32 len,
-   u32 nrelocs, code bytes, then relocs {u32 off, u32 kind,
-   i64 addend, u32 symlen, sym bytes}. Corrupt/short files are
-   treated as misses and overwritten. */
+   hits/misses to stderr. Storage: pack files pack-*.hgp, one per
+   build that had misses (per-function files cost ~1k syscalls per
+   build and dominated cold time). Record: magic HGP1, u64 hash,
+   u32 len, u32 nrelocs, u32 total, code bytes, relocs {u32 off,
+   u32 kind, i64 addend, u32 symlen, sym bytes}. The index is built
+   by scanning record headers once per link. Corrupt records are
+   misses. Packs accumulate; delete the dir to reset (compaction is
+   future work, noted in docs/FAST-BACKEND.md). */
+#include <dirent.h>
 static int g_cache_hits, g_cache_misses;
+
+typedef struct {
+    uint64_t hash;
+    int pack;          /* index into g_cache_packs */
+    long offset;       /* record offset in pack file */
+} CacheEnt;
+static CacheEnt *g_cache_ents;
+static size_t g_cache_nents, g_cache_ents_cap;
+static char (*g_cache_packs)[1400];
+static FILE **g_cache_files;
+static int g_cache_npacks;
+static int g_cache_indexed;
+static uint8_t *g_cache_pending;      /* records to flush */
+static size_t g_cache_pending_len, g_cache_pending_cap;
 
 static void cache_dir(int target, char *buf, size_t cap) {
     const char *env = getenv("HENG_FAST_CACHE");
@@ -424,14 +494,62 @@ static void mkdir_p(const char *path) {
     }
     mkdir(tmp, 0777);
 }
+static void cache_index(const char *dir) {
+    if (g_cache_indexed) return;
+    g_cache_indexed = 1;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl < 9 || strncmp(de->d_name, "pack-", 5) != 0 ||
+            strcmp(de->d_name + nl - 4, ".hgp") != 0)
+            continue;
+        g_cache_packs = xrealloc(g_cache_packs,
+                                 (g_cache_npacks + 1) * sizeof *g_cache_packs);
+        g_cache_files = xrealloc(g_cache_files,
+                                 (g_cache_npacks + 1) * sizeof *g_cache_files);
+        snprintf(g_cache_packs[g_cache_npacks], 1400, "%s/%s", dir,
+                 de->d_name);
+        g_cache_files[g_cache_npacks] = NULL;
+        int pack = g_cache_npacks++;
+        FILE *f = fopen(g_cache_packs[pack], "rb");
+        if (!f) continue;
+        for (;;) {
+            long off = ftell(f);
+            uint8_t hdr[24];
+            if (fread(hdr, 1, 24, f) != 24) break;
+            if (memcmp(hdr, "HGP1", 4) != 0) break;
+            uint64_t h; uint32_t total;
+            memcpy(&h, hdr + 4, 8); memcpy(&total, hdr + 20, 4);
+            if (total < 24 || total > (256u << 20)) break;
+            if (g_cache_nents == g_cache_ents_cap) {
+                g_cache_ents_cap = g_cache_ents_cap
+                                 ? g_cache_ents_cap * 2 : 1024;
+                g_cache_ents = xrealloc(g_cache_ents,
+                    g_cache_ents_cap * sizeof *g_cache_ents);
+            }
+            g_cache_ents[g_cache_nents++] =
+                (CacheEnt){ h, pack, off };
+            if (fseek(f, off + (long)total, SEEK_SET) != 0) break;
+        }
+        fclose(f);
+    }
+    closedir(d);
+}
 static int cache_load(const char *dir, uint64_t hash, EmitBlob *out) {
-    char path[1400];
-    snprintf(path, sizeof path, "%s/%016llx.hgb", dir,
-             (unsigned long long)hash);
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    uint8_t hdr[20];
-    int ok = fread(hdr, 1, 20, f) == 20 && memcmp(hdr, "HGB1", 4) == 0;
+    cache_index(dir);
+    CacheEnt *ent = NULL;
+    for (size_t i = 0; i < g_cache_nents; i++)
+        if (g_cache_ents[i].hash == hash) { ent = &g_cache_ents[i]; break; }
+    if (!ent) return 0;
+    FILE **fp = &g_cache_files[ent->pack];
+    if (!*fp) *fp = fopen(g_cache_packs[ent->pack], "rb");
+    if (!*fp) return 0;
+    FILE *f = *fp;
+    if (fseek(f, ent->offset, SEEK_SET) != 0) return 0;
+    uint8_t hdr[24];
+    int ok = fread(hdr, 1, 24, f) == 24 && memcmp(hdr, "HGP1", 4) == 0;
     uint64_t h = 0; uint32_t len = 0, nrel = 0;
     if (ok) {
         memcpy(&h, hdr + 4, 8); memcpy(&len, hdr + 12, 4);
@@ -461,25 +579,33 @@ static int cache_load(const char *dir, uint64_t hash, EmitBlob *out) {
                link duration, same as arena strings elsewhere */
         } else free(sym);
     }
-    fclose(f);
     if (!ok) { emit_blob_free(out); emit_blob_init(out); }
     return ok;
 }
+static void cache_pending_put(const void *p, size_t n) {
+    if (g_cache_pending_len + n > g_cache_pending_cap) {
+        size_t nc = g_cache_pending_cap ? g_cache_pending_cap * 2 : 65536;
+        while (nc < g_cache_pending_len + n) nc *= 2;
+        g_cache_pending = xrealloc(g_cache_pending, nc);
+        g_cache_pending_cap = nc;
+    }
+    memcpy(g_cache_pending + g_cache_pending_len, p, n);
+    g_cache_pending_len += n;
+}
 static void cache_store(const char *dir, uint64_t hash, EmitBlob *b) {
-    mkdir_p(dir);
-    char path[1400], tmp[1450];
-    snprintf(path, sizeof path, "%s/%016llx.hgb", dir,
-             (unsigned long long)hash);
-    snprintf(tmp, sizeof tmp, "%s.tmp%ld", path, (long)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return;
-    uint8_t hdr[20];
-    memcpy(hdr, "HGB1", 4);
+    (void)dir;
+    size_t total = 24 + b->len;
+    for (size_t i = 0; i < b->nrelocs; i++)
+        total += 20 + strlen(b->relocs[i].sym);
+    uint8_t hdr[24];
+    memcpy(hdr, "HGP1", 4);
     memcpy(hdr + 4, &hash, 8);
     uint32_t len = (uint32_t)b->len, nrel = (uint32_t)b->nrelocs;
+    uint32_t tot = (uint32_t)total;
     memcpy(hdr + 12, &len, 4); memcpy(hdr + 16, &nrel, 4);
-    fwrite(hdr, 1, 20, f);
-    fwrite(b->bytes, 1, b->len, f);
+    memcpy(hdr + 20, &tot, 4);
+    cache_pending_put(hdr, 24);
+    cache_pending_put(b->bytes, b->len);
     for (size_t i = 0; i < b->nrelocs; i++) {
         EmitReloc *r = &b->relocs[i];
         uint8_t rh[20];
@@ -487,11 +613,23 @@ static void cache_store(const char *dir, uint64_t hash, EmitBlob *b) {
         uint32_t symlen = (uint32_t)strlen(r->sym);
         memcpy(rh, &off, 4); memcpy(rh + 4, &kind, 4);
         memcpy(rh + 8, &r->addend, 8); memcpy(rh + 16, &symlen, 4);
-        fwrite(rh, 1, 20, f);
-        fwrite(r->sym, 1, symlen, f);
+        cache_pending_put(rh, 20);
+        cache_pending_put(r->sym, symlen);
     }
+}
+static void cache_flush(const char *dir) {
+    if (!g_cache_pending_len) return;
+    mkdir_p(dir);
+    char path[1400], tmp[1450];
+    snprintf(path, sizeof path, "%s/pack-%ld-%zu.hgp", dir,
+             (long)getpid(), g_cache_pending_len);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    fwrite(g_cache_pending, 1, g_cache_pending_len, f);
     if (fclose(f) == 0) rename(tmp, path);
     else unlink(tmp);
+    g_cache_pending_len = 0;
 }
 
 int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
@@ -542,6 +680,7 @@ int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
                       r->addend, -1);
         }
     }
+    if (use_cache) cache_flush(cdir);
     for (size_t i = 0; i < m->data.len; i++) {
         SsaData *d = m->data.items[i];
         int kind = d->writable ? (d->len ? 2 : 3)
@@ -580,6 +719,7 @@ int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
             s->value = 0;
         }
     }
+    build_reloc_adjacency(&lk);
     for (size_t i = 0; i < lk.nitems; i++)
         if (lk.items[i].marked) {
             lk.items[i].marked = 0;
@@ -604,16 +744,19 @@ int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
         }
     }
     int ndyn = 1;
-    for (size_t i = 0; i < lk.nsyms; i++) {
-        Sym *s = &lk.syms[i];
-        if (s->item < 0 && s->bind != 2 &&
-            strcmp(s->name, "_GLOBAL_OFFSET_TABLE_") != 0) {
-            int used = 0;
-            for (size_t j = 0; j < lk.nrelocs; j++)
-                if (lk.relocs[j].sym == (int)i &&
-                    lk.items[lk.relocs[j].item].marked) { used = 1; break; }
-            if (used) s->dyn_index = ndyn++;
+    {
+        char *used = xcalloc(lk.nsyms ? lk.nsyms : 1, 1);
+        for (size_t j = 0; j < lk.nrelocs; j++)
+            if (lk.relocs[j].sym >= 0 &&
+                lk.items[lk.relocs[j].item].marked)
+                used[lk.relocs[j].sym] = 1;
+        for (size_t i = 0; i < lk.nsyms; i++) {
+            Sym *s = &lk.syms[i];
+            if (s->item < 0 && s->bind != 2 && used[i] &&
+                strcmp(s->name, "_GLOBAL_OFFSET_TABLE_") != 0)
+                s->dyn_index = ndyn++;
         }
+        free(used);
     }
     EmitBlob start_blob, wrap_blob;
     emit_blob_init(&start_blob);

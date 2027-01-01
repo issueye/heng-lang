@@ -62,6 +62,10 @@ test: build/heng $(TEST_BIN)
 conformance: build/heng
 	python3 tools/conformance.py
 
+# M3-b dual-backend gate: C vs fast backend, stdout/exit identical
+dual-run: build/heng build/fast-rt/x86_64/heng_rt.o build/fast-rt/x86_64/heng_fast_rt.o
+	python3 tools/dual_run.py
+
 # Windows runtime branch syntax/type check vs stub Win32 decls
 # (no cross toolchain here; see docs/WINDOWS.md for unverified scope)
 win-check:
@@ -74,7 +78,7 @@ bench: build/heng
 clean:
 	rm -rf build
 
-.PHONY: all test conformance bench clean win-check
+.PHONY: all test conformance dual-run bench clean win-check
 
 # M2-a stage1 frontend (Heng sources in stage1/src, built by stage0)
 stage1: build/heng

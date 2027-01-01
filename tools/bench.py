@@ -115,12 +115,13 @@ class Runner:
         return dt, r
 
     def median(self, make_argv, runs, env_extra=None, stdout_file=None,
-               before=None):
+               before=None, env_fn=None):
         times = []
         for i in range(runs):
             if before:
                 before(i)
-            dt, r = self.run_once(make_argv(i), env_extra, stdout_file)
+            env = env_fn(i) if env_fn else env_extra
+            dt, r = self.run_once(make_argv(i), env, stdout_file)
             if r.returncode != 0:
                 raise SystemExit(
                     f"bench command failed rc={r.returncode}: {make_argv(i)}\n"
@@ -220,6 +221,37 @@ def main(argv=None):
                   f"{fmt_rate(n, med)} | " + " ".join(f"{t*1000:.0f}" for t in times) + " |")
             results["build"].append({"mode": "emit-c", "lines": n,
                                      "generated_c_lines": c_lines,
+                                     "median_s": med, "times_s": times,
+                                     "lines_per_s": n / med})
+            # M3-b fast backend: cold = empty blob cache per run,
+            # warm = cache populated by the cold runs' corpus shape
+            exe = tmp / "bench-exe-fast"
+            med, times = runner.median(
+                lambda i: [runner.heng, "build", "--backend=fast",
+                           "-o", str(exe), paths[i]],
+                args.runs,
+                env_fn=lambda i: {"HENG_FAST_CACHE":
+                                  str(tmp / f"fast-cache-{i}")},
+                before=lambda i: exe.unlink(missing_ok=True))
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            print(f"| build --backend=fast (cold cache) | {med*1000:.1f} | "
+                  f"{fmt_rate(n, med)} | "
+                  + " ".join(f"{t*1000:.0f}" for t in times)
+                  + f" | (runs: {r.returncode == 0}, out={r.stdout.strip()!r})")
+            results["build"].append({"mode": "fast-cold", "lines": n,
+                                     "median_s": med, "times_s": times,
+                                     "lines_per_s": n / med,
+                                     "binary_runs": r.returncode == 0})
+            med, times = runner.median(
+                lambda i: [runner.heng, "build", "--backend=fast",
+                           "-o", str(exe), paths[i]],
+                args.runs,
+                env_extra={"HENG_FAST_CACHE": str(tmp / "fast-cache-0")},
+                before=lambda i: exe.unlink(missing_ok=True))
+            print(f"| build --backend=fast (warm cache) | {med*1000:.1f} | "
+                  f"{fmt_rate(n, med)} | "
+                  + " ".join(f"{t*1000:.0f}" for t in times) + " |")
+            results["build"].append({"mode": "fast-warm", "lines": n,
                                      "median_s": med, "times_s": times,
                                      "lines_per_s": n / med})
             for mode, env in [("build -O0 (dev proxy, HENG_CFLAGS)",

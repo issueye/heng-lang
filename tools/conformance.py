@@ -57,7 +57,7 @@ def main():
                 else:
                     failed += 1; failures.append(f"{name}: want {want}, got rc={rc} code={got}")
             elif case == "run":
-                want = expect.split("stdout:", 1)[1].strip()
+                want = expect.split("stdout:", 1)[1].strip().replace(" / ", "\n")
                 rc, out, err = run_cmd([HENG, "run", path])
                 if rc == 0 and out.strip() == want:
                     passed += 1

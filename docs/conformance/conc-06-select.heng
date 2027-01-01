@@ -1,7 +1,7 @@
 // case: run
 // spec: §9.2
 // expect: stdout: sel 1 42 / closed
-// s0: no (stage1 M2-b select; stage0 未实现 chan.select)
+// s0: yes (M3-b seed 双后端 chan.select)
 import std.io;
 import std.task;
 fn main() !io !alloc {

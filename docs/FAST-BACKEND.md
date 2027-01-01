@@ -1,6 +1,13 @@
 # 快速后端（M3-b）：QBE 式 SSA 直出机器码
 
-> 状态：M3-b 进行中。目标（LONG-TERM-PLAN）：x86-64/aarch64 直出机器码 +
+> 状态：M3-b 已完成（2027-01-01，批1–6 本地提交）。双跑门禁
+> `make dual-run`：examples 8 + conformance 53 例（run/test/run-panic/
+> autofix/check-error）C vs fast 输出/退出码/诊断码一致。开发冷编译
+> mixed 5,005 行中位数 46.0ms ≈ 108,845 行/秒（单核 taskset、中位数
+> 5 次、空 blob 缓存；机器与口径见 docs/BENCH.md M3-b 节），达 §13
+> 开发量级（≥100k）；改一函数增量重编 49ms（hits=1174/misses=1，
+> 目标 <200ms）。aarch64 仅交叉链接验证（无 qemu/交叉 gcc，未运行，
+> 见 §8）。目标（LONG-TERM-PLAN）：x86-64/aarch64 直出机器码 +
 > 增量链接，双后端 conformance 双跑一致，开发冷编译达 SPEC §13 量级
 > （≥100k 行/秒，单核）或如实报告。范围以能跑 examples + conformance
 > 可运行例为准，未覆盖构造明示报错（E0902），不静默回退 C 后端。
@@ -94,17 +101,18 @@ libc，如 `abs`）。
 ## 4. 字典（快速后端版，区别于 DICT-LAYOUT 的 C 后端版）
 
 ```c
-typedef struct HgFastDict {
-    int64_t (*clone)(int64_t v);          /* word -> word */
-    void    (*drop)(int64_t v);
-    int64_t (*cmp)(int64_t a, int64_t b); /* -1/0/1，可 NULL */
-    int64_t (*eq)(int64_t a, int64_t b);  /* 可 NULL */
-    int64_t (*hash)(int64_t v);           /* 可 NULL */
-    int64_t (*display)(int64_t v);        /* -> String 盒，可 NULL */
+typedef struct HgFastDict {              /* 11 word，偏移 0..80 */
+    int64_t (*clone)(int64_t ctx, int64_t v);
+    void    (*drop)(int64_t ctx, int64_t v);
+    int64_t (*cmp)(int64_t ctx, int64_t a, int64_t b); /* 可 NULL */
+    int64_t (*eq)(int64_t ctx, int64_t a, int64_t b);  /* 可 NULL */
+    int64_t (*hash)(int64_t ctx, int64_t v);           /* 可 NULL */
+    int64_t (*display)(int64_t ctx, int64_t v);        /* 可 NULL */
     const void *const *methods;           /* trait 方法 thunk 表（声明序） */
     int64_t method_count;
     const char *type_name;
     const char *trait_name;               /* NULL = 类型字典 */
+    int64_t ctx;                          /* 泛型实参字典等上下文 */
 } HgFastDict;
 ```
 
@@ -137,12 +145,23 @@ typedef struct HgFastDict {
   PT_TLS（运行时线程局部量）。不调用系统 cc/ld。
 - 增量链接：每函数代码 blob 以其 SSA 内容哈希为键缓存于
   `~/.cache/heng/fast/<target>/`（`HENG_FAST_CACHE` 可改，
-  `HENG_FAST_NO_CACHE=1` 关闭）；重编时未变函数直接复用 blob，
-  链接只做布局、重定位与写出。缓存失效键含后端版本与目标。
+  `HENG_FAST_NO_CACHE=1` 关闭，`HENG_FAST_CACHE_STATS=1` 报
+  hits/misses）；存储为 pack 文件（一次构建一个 `pack-*.hgp`，
+  逐函数文件在 1k 函数量级 syscall 成本主导冷编译，已弃）。
+  重编时未变函数直接复用 blob，链接只做布局、重定位与写出。
+  缓存失效键含后端版本与目标。pack 只增不减，压缩/淘汰未做
+  （删缓存目录重置）。`HENG_FAST_MAP=1` 时链接器向 stderr 打印
+  已标记 item 的地址/大小/名（调试用）。
 - 运行时对象定位：`HENG_FAST_RT_DIR` > 编译器可执行文件同目录
   `../build` 与同目录 > `./build`；找不到时报错并提示 `make`
   （不静默回退 C 后端）。aarch64 运行时对象由 clang 交叉编译
-  （`make fast-rt-aarch64`），仅作交叉链接验证。
+  （`make fast-rt-aarch64`；本机无 aarch64 sysroot，用
+  `-ffreestanding` + `seed/runtime/arm64-libc/` 最小 glibc-aarch64
+  ABI stub 头，pthread/jmp_buf 尺寸按 glibc aarch64），仅作交叉
+  链接验证：examples 8/8 + conformance 可运行例交叉链接通过，
+  ELF/interp/PLT/`_start` 反汇编抽查；**未运行验证**（无 qemu、
+  无 aarch64 交叉 gcc）。TLSLE 重定位按 variant I（TP+16+段内
+  偏移）计算，假设 PT_TLS 对齐 ≤16（运行时 TLS 8 对齐）。
 
 ## 7. CLI
 
@@ -150,6 +169,7 @@ typedef struct HgFastDict {
 heng build --backend=fast [-o out] [--target=x86_64|aarch64] file.heng
 heng run   --backend=fast file.heng        # 仅宿主目标
 heng test  --backend=fast [--filter=x] file.heng
+heng test  --backend=fast --target=aarch64 -o out file.heng  # 只链接
 heng build --emit-ssa file.heng            # 打印 SSA 文本
 ```
 
@@ -158,11 +178,17 @@ heng build --emit-ssa file.heng            # 打印 SSA 文本
 
 ## 8. 覆盖与未覆盖（随批次更新）
 
-覆盖目标：examples 8 例 + conformance 可运行例（含 stage1-only 的
-conc-06 select）在双后端下输出/退出码一致（`make dual-run`）。
+已覆盖：examples 8 例 + conformance 全部 53 例在双后端下一致
+（`make dual-run`，含原 stage1-only 的 conc-06 select——seed 前端
+已补 `chan.select` 识别，C 后端同步支持）。hello fast 二进制
+85,856 B（动态链接 libc/libm，未 strip；§13.1 静态 strip <200KB
+口径为发布后端，fast 产物不冒充）。
 
-未覆盖（E0902 明示，待后续阶段）：stage1 移植；`dyn Trait` 方法
-分发的完整面（基础创建/调用视批次）；直接递归 enum/struct（无
-Shared/Box 间接）；`repr(C)` 结构体按值 FFI；`--lib` 静态库；
+未覆盖（E0902 明示或明示差异，待后续阶段）：stage1 移植；
+aarch64 运行验证（无 qemu，见 §6）；`dyn Trait` 方法分发完整面；
+直接递归类型深链 drop 栈深度（word 模型递归释放，C 后端有
+recbox 队列）；`repr(C)` 结构体按值 FFI；`--lib` 静态库；
 Windows/macOS 目标（ELF/Linux only）；panic 路径 defer/drop；
-生成代码优化（寄存器分配/内联）；调试信息。
+生成代码优化（寄存器分配/内联，临时全落栈槽）；调试信息；
+运行时构造的泛型字典小泄漏（不回收）；多 user-trait bound
+完整面；float 字面量模式已按位模式比较（f32/f64）。
