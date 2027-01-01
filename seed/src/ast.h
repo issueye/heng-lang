@@ -46,6 +46,7 @@ typedef struct HgNode {
                                     borrow of the same root (A2) */
 #define HG_FLAG_SYNC_UPGRADE 512
 #define HG_FLAG_EXTERN   2048  /* S8: extern "C" declaration or definition */
+#define HG_FLAG_PUB_CRATE 4096 /* M3-c: pub(crate); set together with PUB */
 #define HG_FLAG_CELL_MUTEX 1024  /* S6: shared cell carries a mutex (A8) */ /* S6: Shared value crossing a task/channel
                                     boundary; codegen upgrades in place (A8) */
 

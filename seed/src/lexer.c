@@ -287,13 +287,14 @@ HgTokens hg_lex(HgArena *arena, const char *file, const char *src, size_t len, H
             /* /// doc comment (not ////) becomes a token for W0702 etc. */
             bool doc = l.pos + 2 < l.len && src[l.pos + 2] == '/' &&
                        !(l.pos + 3 < l.len && src[l.pos + 3] == '/');
+            bool moddoc = l.pos + 2 < l.len && src[l.pos + 2] == '!';
             adv(&l); adv(&l);
-            if (doc) {
+            if (doc || moddoc) {
                 adv(&l);
                 if (peekc(&l) == ' ') adv(&l);
                 size_t start = l.pos;
                 while (peekc(&l) >= 0 && peekc(&l) != '\n') adv(&l);
-                HgToken *t = tok_new(&l, TK_DOC, line, col);
+                HgToken *t = tok_new(&l, moddoc ? TK_MODDOC : TK_DOC, line, col);
                 t->text = hg_arena_strndup(arena, src + start, l.pos - start);
                 t->span = span_at(&l, line, col);
             } else {

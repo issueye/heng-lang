@@ -4,6 +4,9 @@
 #include "codegen.h"
 #include "fmt.h"
 #include "ssa.h"
+#include "driver.h"
+#include "tools.h"
+#include <sys/stat.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -11,45 +14,42 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
-typedef struct {
-    const char *cmd;
-    const char *file;
-    bool json;
-    bool report_autofix;
-    bool strict_ownership; /* S5 interface; tier2 -> error (SPEC §7.1) */
-    int autofix_budget;    /* -1 = unlimited; tier2 count cap (E0508) */
-    bool dump_ast;
-    bool emit_c;      /* build: print generated C to stdout instead of compiling */
-    const char *out;  /* -o path for build */
-    const char *emit_header; /* S8: --emit-header=path */
-    bool lib;         /* S8: --lib static archive, no main required */
-    const char *filter; /* S8: test --filter=substr */
-    bool backend_fast;   /* M3-b: --backend=fast */
-    bool emit_ssa;       /* M3-b: --emit-ssa */
-    int target;          /* M3-b: 0 x86_64, 1 aarch64 */
-} Opts;
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: heng <check|build|run|test|fmt> [--diagnostics=json] [--report-autofix] "
-        "[--strict-ownership] [--autofix-budget=N] "
-        "[--dump-ast] [--emit-c] [--lib] [--emit-header=path] "
-        "[--backend=fast] [--target=x86_64|aarch64] [--emit-ssa] "
-        "[--filter=substr] [-o out] <file.heng>\n"
+        "usage: heng <check|build|run|test> [flags] <file.heng>\n"
         "       heng fmt [--check] [-w|--write] <file.heng>...\n"
-        "       heng --version\n");
+        "       heng lint [flags] <file.heng>...   heng doc [flags] <file.heng>\n"
+        "       heng new <name> [--lib]            heng pkg <cmd> [args]\n"
+        "       heng bindgen <header.h> [-o out]   heng lsp\n"
+        "       heng explain [E0501|A1]            heng --version\n"
+        "flags: [--diagnostics=json] [--report-autofix] [--strict-ownership] "
+        "[--autofix-budget=N] [--dump-ast] [--emit-c] [--lib] "
+        "[--emit-header=path] [--backend=fast|c] [--target=x86_64|aarch64] "
+        "[--emit-ssa] [--filter=substr] [--watch] [-o out]\n");
 }
 
 /* Compile pipeline shared by check/build/run. Returns module or NULL on IO error.
    Stage reached is reported via *stage (parse/resolve/check/codegen). */
-static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src_out) {
+HgNode *hg_compile_front(HgArena *arena, HgOpts *o, HgDiags *diags, char **src_out) {
     size_t len;
-    char *src = hg_read_file(o->file, &len);
-    if (!src) { fprintf(stderr, "heng: cannot read %s\n", o->file); return NULL; }
-    *src_out = src;
+    char *src;
+    if (o->src_override) {
+        src = (char *)o->src_override;
+        len = strlen(src);
+        *src_out = NULL;
+    } else {
+        src = hg_read_file(o->file, &len);
+        if (!src) { fprintf(stderr, "heng: cannot read %s\n", o->file); return NULL; }
+        *src_out = src;
+    }
     hg_diags_init(diags, arena, src);
     diags->main_file = o->file;
-    HgNode *mod = hg_parse(arena, o->file, src, len, diags);
+    /* pkg passes a pre-merged module (entry + local/dep modules renamed
+       into one unit, tools.c); its parse diags are already in diags via
+       hg_diags_init-compatible pre-seeding by the caller. */
+    HgNode *mod = o->mod_override ? o->mod_override
+                                  : hg_parse(arena, o->file, src, len, diags);
     /* S3 std layer: lib/std Heng wrappers merged when a std module with
        a Heng layer is imported (io/fs/time/process; SPEC §12.3). */
     bool want_std = false;
@@ -107,7 +107,7 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
 
 /* Print diags[from..]; autofix records only under --report-autofix,
    otherwise one summary line (docs/AUTOFIX-REPORT.md). Returns new from. */
-static size_t print_diags(Opts *o, HgDiags *d, size_t from) {
+size_t hg_print_diags(HgOpts *o, HgDiags *d, size_t from) {
     hg_diags_print_range(d, from, o->json, o->report_autofix, stderr);
     if (!o->report_autofix && !o->json && from == 0) {
         int n = hg_diags_autofix_count(d, 0);
@@ -183,44 +183,18 @@ static int fmt_main(int argc, char **argv) {
     return rc;
 }
 
-int hg_driver_main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "fmt") == 0) return fmt_main(argc, argv);
-    if (argc < 3) { usage(); return 2; }
-    Opts o = {0};
-    o.autofix_budget = -1;
-    o.cmd = argv[1];
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--diagnostics=json") == 0) o.json = true;
-        else if (strcmp(argv[i], "--report-autofix") == 0) o.report_autofix = true;
-        else if (strcmp(argv[i], "--strict-ownership") == 0) o.strict_ownership = true;
-        else if (strncmp(argv[i], "--autofix-budget=", 17) == 0)
-            o.autofix_budget = atoi(argv[i] + 17);
-        else if (strcmp(argv[i], "--dump-ast") == 0) o.dump_ast = true;
-        else if (strcmp(argv[i], "--emit-c") == 0) o.emit_c = true;
-        else if (strcmp(argv[i], "--backend=fast") == 0) o.backend_fast = true;
-        else if (strcmp(argv[i], "--backend=c") == 0) o.backend_fast = false;
-        else if (strcmp(argv[i], "--emit-ssa") == 0) o.emit_ssa = true;
-        else if (strcmp(argv[i], "--target=x86_64") == 0) o.target = 0;
-        else if (strcmp(argv[i], "--target=aarch64") == 0) o.target = 1;
-        else if (strncmp(argv[i], "--emit-header=", 14) == 0) o.emit_header = argv[i] + 14;
-        else if (strcmp(argv[i], "--lib") == 0) o.lib = true;
-        else if (strncmp(argv[i], "--filter=", 9) == 0) o.filter = argv[i] + 9;
-        else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) o.out = argv[++i];
-        else if (argv[i][0] == '-') { fprintf(stderr, "heng: unknown flag %s\n", argv[i]); return 2; }
-        else o.file = argv[i];
-    }
-    if (!o.file) { usage(); return 2; }
+int hg_driver_execute(HgOpts *op) {
+    HgOpts o = *op;
     bool is_check = strcmp(o.cmd, "check") == 0;
     bool is_build = strcmp(o.cmd, "build") == 0;
     bool is_run = strcmp(o.cmd, "run") == 0;
     bool is_test = strcmp(o.cmd, "test") == 0;
     if (!is_check && !is_build && !is_run && !is_test) { usage(); return 2; }
-
     HgArena *arena = hg_arena_new();
     HgDiags diags; char *src = NULL;
-    HgNode *mod = compile_front(arena, &o, &diags, &src);
+    HgNode *mod = hg_compile_front(arena, &o, &diags, &src);
     if (!mod) { hg_arena_free(arena); return 2; }
-    size_t printed = print_diags(&o, &diags, 0);
+    size_t printed = hg_print_diags(&o, &diags, 0);
     int rc = hg_diags_has_errors(&diags) ? 1 : 0;
 
     if (rc == 0 && o.emit_header) {
@@ -251,7 +225,7 @@ int hg_driver_main(int argc, char **argv) {
                                    .test_filter = o.filter,
                                    .main_file = o.file };
             SsaModule *ssa = hg_ssa_lower(arena, mod, &diags, &sopts);
-            print_diags(&o, &diags, printed);
+            hg_print_diags(&o, &diags, printed);
             if (!ssa || hg_diags_has_errors(&diags)) {
                 rc = 1;
             } else if (o.emit_ssa) {
@@ -294,7 +268,7 @@ int hg_driver_main(int argc, char **argv) {
                                 .test_mode = is_test,
                                 .test_filter = o.filter };
         char *c_src = hg_codegen_c_opts(arena, mod, &diags, &copts);
-        print_diags(&o, &diags, printed);
+        hg_print_diags(&o, &diags, printed);
         if (hg_diags_has_errors(&diags) || !c_src) rc = 1;
         else if (o.emit_c) { fputs(c_src, stdout); }
         else {
@@ -333,3 +307,76 @@ int hg_driver_main(int argc, char **argv) {
     hg_arena_free(arena);
     return rc;
 }
+
+int hg_driver_main(int argc, char **argv) {
+    if (argc >= 2 && (strcmp(argv[1], "--help") == 0 ||
+                      strcmp(argv[1], "-h") == 0 ||
+                      strcmp(argv[1], "help") == 0)) {
+        usage();
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "fmt") == 0) return fmt_main(argc, argv);
+    if (argc >= 2 && hg_tools_is_cmd(argv[1])) return hg_tools_main(argc, argv);
+    if (argc < 3) { usage(); return 2; }
+    HgOpts o = {0};
+    o.autofix_budget = -1;
+    o.watch_interval_ms = 300;
+    o.cmd = argv[1];
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--diagnostics=json") == 0) o.json = true;
+        else if (strcmp(argv[i], "--report-autofix") == 0) o.report_autofix = true;
+        else if (strcmp(argv[i], "--strict-ownership") == 0) o.strict_ownership = true;
+        else if (strncmp(argv[i], "--autofix-budget=", 17) == 0)
+            o.autofix_budget = atoi(argv[i] + 17);
+        else if (strcmp(argv[i], "--dump-ast") == 0) o.dump_ast = true;
+        else if (strcmp(argv[i], "--emit-c") == 0) o.emit_c = true;
+        else if (strcmp(argv[i], "--backend=fast") == 0) o.backend_fast = true;
+        else if (strcmp(argv[i], "--backend=c") == 0) o.backend_fast = false;
+        else if (strcmp(argv[i], "--emit-ssa") == 0) o.emit_ssa = true;
+        else if (strcmp(argv[i], "--target=x86_64") == 0) o.target = 0;
+        else if (strcmp(argv[i], "--target=aarch64") == 0) o.target = 1;
+        else if (strncmp(argv[i], "--emit-header=", 14) == 0) o.emit_header = argv[i] + 14;
+        else if (strcmp(argv[i], "--lib") == 0) o.lib = true;
+        else if (strncmp(argv[i], "--filter=", 9) == 0) o.filter = argv[i] + 9;
+        else if (strcmp(argv[i], "--watch") == 0) o.watch = true;
+        else if (strncmp(argv[i], "--watch-max=", 12) == 0)
+            o.watch_max = atoi(argv[i] + 12);
+        else if (strncmp(argv[i], "--watch-interval-ms=", 20) == 0)
+            o.watch_interval_ms = atoi(argv[i] + 20);
+        else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) o.out = argv[++i];
+        else if (argv[i][0] == '-') { fprintf(stderr, "heng: unknown flag %s\n", argv[i]); return 2; }
+        else o.file = argv[i];
+    }
+    if (!o.file) { usage(); return 2; }
+    if (o.watch) {
+        if (strcmp(o.cmd, "check") != 0) {
+            fprintf(stderr, "heng: --watch 只支持 check\n");
+            return 2;
+        }
+        /* Poll mtime+size; rerun check on change (DESIGN \u00a79.1
+           check --watch). --watch-max caps runs for scripts/tests. */
+        int runs = 0, rc = 0;
+        long last_mtime = -1, last_size = -1;
+        for (;;) {
+            struct stat st;
+            long mt = -1, sz = -1;
+            if (stat(o.file, &st) == 0) {
+                mt = (long)st.st_mtime;
+                sz = (long)st.st_size;
+            }
+            if (runs == 0 || mt != last_mtime || sz != last_size) {
+                last_mtime = mt; last_size = sz;
+                rc = hg_driver_execute(&o);
+                runs++;
+                fprintf(stderr, "watch: check #%d rc=%d\n", runs, rc);
+                fflush(stderr);
+                if (o.watch_max > 0 && runs >= o.watch_max) return rc;
+            }
+            struct timespec ts = { o.watch_interval_ms / 1000,
+                                   (long)(o.watch_interval_ms % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    return hg_driver_execute(&o);
+}
+

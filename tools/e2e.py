@@ -1294,6 +1294,79 @@ fn main() !io !alloc { io.println("before"); process.exit(3); }
             if q2.returncode != 0 or q2.stdout != q1.stdout: bad.append(f)
         check("fmt corpus idempotent", not bad, f"bad={bad}")
 
+    # M3-c batch1: lint / explain / new / check --watch
+    with tempfile.TemporaryDirectory() as td:
+        f = os.path.join(td, "lint.heng")
+        with open(f, "w") as fh:
+            fh.write("import std.io;\nimport std.fs;\n"
+                     "extern \"C\" { fn abs(x: i32) -> i32; }\n"
+                     "unsafe fn raw() -> i64 { 7 }\n"
+                     "fn Unused() -> i64 { Some(1).unwrap() }\n"
+                     "pub fn go() !io { io.println(\"hi\"); }\n"
+                     "fn main() !io { go(); }\n")
+        p = run_heng(["lint", f])
+        check("lint rules W0201/W0202/W0203/W0204/W0702/W0703",
+              p.returncode == 0 and all(c in p.stderr for c in
+              ["W0201","W0202","W0203","W0204","W0702","W0703"]) and
+              "unsafe_fns=1" in p.stderr and "extern=1" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:300]!r}")
+        p = run_heng(["lint", "--deny=W0702", f])
+        check("lint --deny promotes to failure", p.returncode == 1,
+              f"rc={p.returncode}")
+        p = run_heng(["lint", "--allow=W0201", "--allow=W0202",
+                      "--allow=W0203", "--allow=W0204", "--allow=W0702",
+                      "--allow=W0703", f])
+        check("lint --allow silences", p.returncode == 0 and
+              "warnings=0" in p.stderr, f"err={p.stderr[:200]!r}")
+        p = run_heng(["lint", "--deny-effect=io", f])
+        check("lint --deny-effect E0602",
+              p.returncode == 1 and "E0602" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:200]!r}")
+        p = run_heng(["lint", "--max-unsafe=1", f])
+        check("lint --max-unsafe E0705",
+              p.returncode == 1 and "E0705" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:200]!r}")
+        p = run_heng(["lint", "--diagnostics=json", f])
+        lines = [json.loads(l) for l in p.stdout.splitlines() if l.strip()]
+        check("lint json summary", lines and
+              lines[-1]["lint"]["unsafe_fns"] == 1 and
+              "io" in lines[-1]["lint"]["effects"], f"out={p.stdout[:200]!r}")
+        p = run_heng(["explain", "E0501"])
+        check("explain E0501", p.returncode == 0 and "use-after-take" in p.stdout
+              and "SPEC" in p.stdout, f"out={p.stdout[:200]!r}")
+        p = run_heng(["explain", "A7"])
+        check("explain A7", p.returncode == 0 and "迭代" in p.stdout,
+              f"out={p.stdout[:200]!r}")
+        p = run_heng(["explain", "E9999"])
+        check("explain unknown rc2", p.returncode == 2, f"rc={p.returncode}")
+        p = subprocess.run([HENG, "new", "demo_pkg"], capture_output=True,
+                           text=True, cwd=td, timeout=30)
+        check("new scaffolds package", p.returncode == 0 and
+              os.path.exists(os.path.join(td, "demo_pkg", "heng.toml")) and
+              os.path.exists(os.path.join(td, "demo_pkg", "src", "main.heng")),
+              f"rc={p.returncode} err={p.stderr[:200]!r}")
+        p = subprocess.run([HENG, "new", "demo_pkg"], capture_output=True,
+                           text=True, cwd=td, timeout=30)
+        check("new refuses existing", p.returncode == 2, f"rc={p.returncode}")
+        # watch: change file while watching, expect 2 checks
+        wf = os.path.join(td, "watch.heng")
+        with open(wf, "w") as fh: fh.write("fn main() {}\n")
+        proc = subprocess.Popen([HENG, "check", "--watch", "--watch-max=2",
+                                 "--watch-interval-ms=50", wf],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=td, env=ENV)
+        import time as _time
+        _time.sleep(0.6)
+        with open(wf, "w") as fh: fh.write("fn main() { let x = 1; }\n")
+        try:
+            _, werr = proc.communicate(timeout=20)
+            check("check --watch reruns on change",
+                  proc.returncode == 0 and "watch: check #2" in werr,
+                  f"rc={proc.returncode} err={werr[:200]!r}")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            check("check --watch reruns on change", False, "timeout")
+
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")
         return 1

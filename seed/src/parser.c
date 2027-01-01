@@ -300,7 +300,7 @@ static HgNode *parse_struct(Parser *p, int flags) {
     expect_punct(p, "{");
     while (!is_punct(p, "}") && cur(p)->kind != TK_EOF) {
         HgNode *f = node(p, ND_FIELD, cur(p)->span);
-        if (eat_kw(p, "pub")) { f->flags |= HG_FLAG_PUB; if (eat_punct(p, "(")) { advance(p); expect_punct(p, ")"); } }
+        if (eat_kw(p, "pub")) { f->flags |= HG_FLAG_PUB; if (eat_punct(p, "(")) { advance(p); f->flags |= HG_FLAG_PUB_CRATE; expect_punct(p, ")"); } }
         f->name = dup(p, advance(p)->text);
         expect_punct(p, ":");
         hg_node_add(f, parse_type(p));
@@ -477,7 +477,11 @@ static HgNode *parse_item(Parser *p) {
     int flags = 0;
     if (eat_kw(p, "pub")) {
         flags |= HG_FLAG_PUB;
-        if (eat_punct(p, "(")) { advance(p); expect_punct(p, ")"); }
+        if (eat_punct(p, "(")) {
+            advance(p); /* crate */
+            flags |= HG_FLAG_PUB_CRATE;
+            expect_punct(p, ")");
+        }
     }
     HgNode *item = NULL;
     if (is_kw(p, "import") || is_ident(p, "use")) {
@@ -1121,7 +1125,19 @@ HgNode *hg_parse(HgArena *arena, const char *file, const char *src, size_t len, 
                  .toks = (HgToken **)toks.toks.items, .len = toks.toks.len };
     HgNode *mod = node(&p, ND_MODULE, (HgSpan){ file, 1, 1, 1, 1 });
     mod->name = dup(&p, file);
+    /* //! module doc (SPEC \u00a72.5): only before the first item */
+    while (cur(&p)->kind == TK_MODDOC) {
+        HgToken *t = advance(&p);
+        if (!mod->doc) mod->doc = dup(&p, t->text ? t->text : "");
+        else {
+            char buf[8192];
+            snprintf(buf, sizeof buf, "%s\n%s", mod->doc,
+                     t->text ? t->text : "");
+            mod->doc = hg_arena_strdup(arena, buf);
+        }
+    }
     while (cur(&p)->kind != TK_EOF) {
+        if (cur(&p)->kind == TK_MODDOC) { advance(&p); continue; }
         size_t before = p.pos;
         hg_node_add(mod, parse_item(&p));
         if (p.pos == before) advance(&p); /* progress guarantee */
