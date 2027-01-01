@@ -49,8 +49,14 @@ typedef struct HgNode {
 #define HG_FLAG_CELL_MUTEX 1024  /* S6: shared cell carries a mutex (A8) */ /* S6: Shared value crossing a task/channel
                                     boundary; codegen upgrades in place (A8) */
 
-HgNode *hg_node_new(HgArena *a, HgNodeKind kind, HgSpan span);
-void hg_node_add(HgNode *parent, HgNode *kid);
+static inline HgNode *hg_node_new(HgArena *a, HgNodeKind kind, HgSpan span) {
+    HgNode *n = hg_arena_alloc(a, sizeof *n); /* arena zeroes the rest */
+    n->kind = kind; n->span = span;
+    return n;
+}
+static inline void hg_node_add(HgNode *parent, HgNode *kid) {
+    if (kid) hg_vec_push(&parent->kids, kid);
+}
 static inline HgNode *hg_node_kid(HgNode *n, size_t i) {
     return i < n->kids.len ? (HgNode *)n->kids.items[i] : NULL;
 }

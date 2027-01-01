@@ -13,16 +13,18 @@ static void *xrealloc(void *p, size_t n) {
 }
 
 /* arena */
-struct HgBlock { struct HgBlock *next; size_t cap, used; char data[]; };
-struct HgArena { struct HgBlock *head; size_t next_cap; };
-HgArena *hg_arena_new(void) { HgArena *a = xmalloc(sizeof *a); a->head = NULL; return a; }
+HgArena *hg_arena_new(void) {
+    HgArena *a = xmalloc(sizeof *a);
+    a->head = NULL; a->next_cap = 0;
+    return a;
+}
 void hg_arena_free(HgArena *a) {
     if (!a) return;
     struct HgBlock *b = a->head;
     while (b) { struct HgBlock *n = b->next; free(b); b = n; }
     free(a);
 }
-void *hg_arena_alloc_raw(HgArena *a, size_t n) {
+void *hg_arena_alloc_slow(HgArena *a, size_t n) {
     n = (n + 15) & ~(size_t)15;
     if (!a->head || a->head->used + n > a->head->cap) {
         /* geometric block growth (64KiB -> 4MiB cap): fewer mallocs and
@@ -38,11 +40,6 @@ void *hg_arena_alloc_raw(HgArena *a, size_t n) {
     a->head->used += n;
     return p;
 }
-void *hg_arena_alloc(HgArena *a, size_t n) {
-    void *p = hg_arena_alloc_raw(a, n);
-    memset(p, 0, (n + 15) & ~(size_t)15);
-    return p;
-}
 char *hg_arena_strndup(HgArena *a, const char *s, size_t n) {
     char *p = hg_arena_alloc_raw(a, n + 1); memcpy(p, s, n); p[n] = 0; return p;
 }
@@ -51,7 +48,7 @@ char *hg_arena_strdup(HgArena *a, const char *s) { return hg_arena_strndup(a, s,
 /* vec: storage from a process-lifetime arena (compiler is short-lived;
    AST/token vecs are never individually freed, M1-PLAN arena discipline) */
 static HgArena *vec_arena;
-void hg_vec_push(HgVec *v, void *item) {
+void hg_vec_push_slow(HgVec *v, void *item) {
     if (v->len == v->cap) {
         if (!vec_arena) vec_arena = hg_arena_new();
         size_t ncap = v->cap ? v->cap * 2 : 8;

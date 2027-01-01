@@ -1,11 +1,5 @@
 #include "ast.h"
 
-HgNode *hg_node_new(HgArena *a, HgNodeKind kind, HgSpan span) {
-    HgNode *n = hg_arena_alloc(a, sizeof *n);
-    n->kind = kind; n->span = span;
-    return n;
-}
-void hg_node_add(HgNode *parent, HgNode *kid) { if (kid) hg_vec_push(&parent->kids, kid); }
 
 const char *hg_node_kind_name(HgNodeKind k) {
     static const char *names[] = {
