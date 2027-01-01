@@ -25,11 +25,13 @@
 
 - 本机无 MinGW 交叉工具链；`clang --target=x86_64-windows-gnu` 因缺
   Windows sysroot 头文件（`setjmp.h` not found）不可用。
-- 已做替代核对：`python3 tools/win_syntax_check.py` 以桩 Win32 声明
-  （SRWLOCK/CONDITION_VARIABLE/CreateThread/io.h）对 `-D_WIN32` 的
-  `heng_rt.c` 做 `-fsyntax-only -Wall -Wextra -Werror` 类型检查，通过。
-  这只证明 Win32 分支代码隔离与类型自洽，**不证明**真实 windows.h
-  兼容、MinGW/MSVC 链接成功或 Windows 真机运行正确。
+- 已做替代核对：`python3 tools/win_syntax_check.py` 按编译器目标分流
+  ——非 Windows 目标以桩 Win32 声明（SRWLOCK/CONDITION_VARIABLE/
+  CreateThread/io.h）对 `-D_WIN32` 的 `heng_rt.c` 做
+  `-fsyntax-only -Wall -Wextra -Werror` 类型检查；Windows 目标
+  （原生 MinGW/交叉）不用桩（桩头会遮蔽真实 windows.h/io.h 并与 CRT
+  声明冲突，CI 首跑已证），同口径对真实头检查。两者都只证明 Win32
+  分支类型自洽，**不证明** MinGW/MSVC 链接成功或 Windows 真机运行正确。
 - Linux 侧 `make test` / `make SAN=1 test` / conformance 全绿，证明
   POSIX 分支无回退。
 
@@ -66,8 +68,9 @@
 |---|---|---|
 | Linux | `make test` + conformance 全集 + dual-run + win-check + `make SAN=1 clean test` | — |
 | macOS | `make test` + conformance 全集 | dual-run（快速后端只出 Linux ELF）；SAN（macOS ASan 未验，Linux 为消毒门） |
-| Windows | MinGW gcc 以真实 Win32 头编译 `heng_rt.c` 为 Windows 对象 + win-check 桩核对 | `heng` 本体构建/运行（宿主仍 POSIX，见上「仍未移植」）；conformance 在 Windows 运行 |
+| Windows | MinGW gcc 以真实 Win32 头编译 `heng_rt.c` 为 Windows 对象 + win-check 真实头 `-Werror` 核对 | `heng` 本体构建/运行（宿主仍 POSIX，见上「仍未移植」）；conformance 在 Windows 运行 |
 
 Windows job 只证明运行时 Win32 分支在真实 MinGW 头下可编译，
-不证明链接、运行或工具链全链；真机验收清单见上。CI 配置本身
-未经 GitHub 实跑验证（本地只校验 YAML 结构与各命令在本机等价物）。
+不证明链接、运行或工具链全链；真机验收清单见上。CI 首跑
+（2027-01-01）三 job 均红：Windows 真实头编译步绿、桩核对步因
+桩头遮蔽真实头而红（已按上分流修复，待下一轮 CI 验证）。

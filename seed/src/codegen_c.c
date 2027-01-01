@@ -1,4 +1,5 @@
 #define _DEFAULT_SOURCE 1
+#define _DARWIN_C_SOURCE 1 /* macOS: expose mkdtemp despite -D_POSIX_C_SOURCE */
 #include "codegen.h"
 #include "check.h"
 #include "mir.h"

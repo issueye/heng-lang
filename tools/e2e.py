@@ -31,6 +31,12 @@ def check(name, cond, detail=""):
     else:
         failures.append(name)
         print(f"  FAIL {name} {detail}")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Surface as a check-run annotation: visible via the public
+            # API even when job logs are not.
+            msg = f"{name} {detail}"[:900]
+            msg = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=e2e FAIL::{msg}")
 
 def expect_run(name, src, want_stdout):
     with tempfile.TemporaryDirectory() as cwd:

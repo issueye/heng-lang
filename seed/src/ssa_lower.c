@@ -438,7 +438,7 @@ static const char *synth_sym(Lower *lo, const char *kind, const char *ty) {
     const char *sym = hg_arena_strdup(lo->arena, name);
     hg_hash_put(lo->synth_done, hg_arena_strdup(lo->arena, key), (void *)sym);
     char *job = hg_arena_alloc(lo->arena, strlen(kind) + strlen(ty) + 2);
-    sprintf(job, "%s\t%s", kind, ty);
+    snprintf(job, strlen(kind) + strlen(ty) + 2, "%s\t%s", kind, ty);
     hg_vec_push(&lo->synth_queue, job);
     return sym;
 }

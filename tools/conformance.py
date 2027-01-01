@@ -218,6 +218,9 @@ def main():
         print(f"  SKIP {s}")
     for f in failures:
         print(f"  FAIL {f}")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            m = f[:900].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=conformance FAIL::{m}")
     return 1 if failed else 0
 
 

@@ -120,6 +120,9 @@ def main():
             failed += 1
             failures.append(f"{name} {case}: {detail}")
             print(f"DIFF {name} {case}: {detail}")
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                m = f"{name} {case}: {detail}"[:900].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                print(f"::error title=dual-run DIFF::{m}")
     print(f"dual-run: {passed} passed, {failed} failed, "
           f"{skipped} skipped (c-only), {passed + failed + skipped} total")
     return 1 if failed else 0

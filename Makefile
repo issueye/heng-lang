@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -O2
 WARN := -Wall -Wextra -Werror
 STD := -std=c11
-CPPFLAGS += -D_POSIX_C_SOURCE=200809L -Iseed/src -Iseed/runtime
+CPPFLAGS += -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -Iseed/src -Iseed/runtime
 ifeq ($(SAN),1)
 SANFLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g
 else
@@ -66,8 +66,9 @@ conformance: build/heng
 dual-run: build/heng build/fast-rt/x86_64/heng_rt.o build/fast-rt/x86_64/heng_fast_rt.o
 	python3 tools/dual_run.py
 
-# Windows runtime branch syntax/type check vs stub Win32 decls
-# (no cross toolchain here; see docs/WINDOWS.md for unverified scope)
+# Windows runtime branch syntax/type check: stub Win32 decls on
+# non-Windows targets, real headers on Windows targets (script
+# probes the compiler; see docs/WINDOWS.md for unverified scope)
 win-check:
 	python3 tools/win_syntax_check.py
 

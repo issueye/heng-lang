@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: Register gcc problem matcher (diagnostics as annotations)
+        run: echo "::add-matcher::.github/problem-matchers/gcc.json"
       - name: Toolchain versions
         run: |
           cc --version
@@ -29,7 +31,7 @@ jobs:
         run: make conformance
       - name: Dual-backend run (C vs fast, c-only skips printed)
         run: make dual-run
-      - name: Windows runtime stub syntax check
+      - name: Windows runtime syntax check (stub headers on Linux)
         run: make win-check
       # SAN last: `clean` wipes build/, so it must not precede the
       # gates above that reuse the normal build.
@@ -42,6 +44,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: Register gcc problem matcher (diagnostics as annotations)
+        run: echo "::add-matcher::.github/problem-matchers/gcc.json"
       - name: Toolchain versions
         run: |
           cc --version
@@ -72,6 +76,8 @@ jobs:
             mingw-w64-x86_64-gcc
             make
             python
+      - name: Register gcc problem matcher (diagnostics as annotations)
+        run: echo "::add-matcher::.github/problem-matchers/gcc.json"
       - name: Toolchain versions
         run: |
           gcc --version
@@ -86,5 +92,5 @@ jobs:
           gcc -std=c11 -O2 -Wall -Wextra -Iseed/runtime \
             -c seed/runtime/heng_rt.c -o /tmp/heng_rt.o
           ls -l /tmp/heng_rt.o
-      - name: Windows runtime stub syntax check (same as Linux gate)
+      - name: Windows runtime syntax check (real headers, -Werror)
         run: CC=gcc python3 tools/win_syntax_check.py
