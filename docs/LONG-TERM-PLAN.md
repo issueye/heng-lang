@@ -18,7 +18,7 @@
 | M2-b stage1 全量 | own/autofix/codegen-C 移植；接口文件（§10.3）+ 增量缓存（模块哈希）；bindgen 子集；`select` | stage0 编译 stage1 成功；stage1 编译 examples+conformance 全过；增量目标实测报告 |（2027-01-01 完成：批1 own/autofix、批2 codegen-C、批3 driver/build/run/test/fmt、批4 接口/增量、批5 bindgen/select；验收与未验证见 docs/STAGE1.md、docs/INCREMENTAL.md）
 | M3-a fixpoint ✅ | stage1 自编译 hengc2/hengc3 字节一致（发布后端转译 C、确定性构建） | 已验收：`make fixpoint`（tools/fixpoint.py）生成 C 与两代二进制逐字节一致，conformance 在 hengc2 下全过；确定性审计与未验证边界见 docs/FIXPOINT.md |
 | M3-b 快速后端 ✅ | QBE 式 SSA 直出机器码 x86-64/aarch64 + 增量链接；双后端 conformance 双跑（2027-01-01 完成，批1–6；aarch64 交叉链接为限、未运行，见 docs/FAST-BACKEND.md） | 已验收：`make dual-run` examples+conformance 全一致；开发冷编译 mixed 5,005 行 ≈108,845 行/秒达 §13 量级，增量改一函数 49ms（docs/BENCH.md） |
-| M3-c 工具链 | `heng` 全子命令（fmt/lint/doc/pkg）、LSP、包管理（§10.2）、bindgen 完整 | 子命令 e2e；LSP 基础请求（诊断/跳转） |
+| M3-c 工具链 ✅ | `heng` 全子命令（fmt/lint/doc/pkg/explain/new/bindgen/lsp + check --watch）、LSP、包管理（§10.2）、bindgen 完整（2027-01-01 完成，批1–6；seed 先行、stage1 滞后一版，见 docs/TOOLCHAIN.md） | 已验收：子命令 e2e 全过（lint/doc/pkg/bindgen/lsp/explain/new/watch）；LSP 诊断/跳转/hover/符号 e2e；四门禁 test/SAN/conformance/dual-run 绿 |
 | 1.0 前 | conformance 全集扩充（§14：全集+自动化解三件套+双后端双跑）、跨平台三平台 CI、文档（语言手册/API）、发布打包与版本策略 | §14 一致性条款全满足 |
 
 ## 每阶段纪律

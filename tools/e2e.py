@@ -1481,7 +1481,8 @@ fn main() !io !alloc { io.println("before"); process.exit(3); }
         os.rename(os.path.join(td, "greeter.bak"), os.path.join(td, "greeter"))
         os.rename(os.path.join(td, "base.bak"), os.path.join(td, "base"))
         # checksum drift -> verify fails, update fixes
-        with open(os.path.join(td, "base/src/lib.heng"), "a") as fh:
+        # (after vendor, the lock pins vendor/ copies, so drift there)
+        with open(os.path.join(app, "vendor/base/src/lib.heng"), "a") as fh:
             fh.write("// drift\n")
         p = pkg("verify")
         check("pkg verify detects drift", p.returncode == 1,

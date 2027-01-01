@@ -160,3 +160,23 @@ M0 冻结时发现并已按定版决策修正的不一致（SPEC 为准）：
   拒绝输出并退出 1，保证输出只有 `<>` 形式、诊断码不被掩盖。
 - 验收：examples+conformance+lib 全语料往返幂等 e2e
   （parse 错误用例被拒绝属预期）。
+
+## 14. M3-c 工具链（2027-01-01，批1–6）
+
+- 工具链先行于 seed（`seed/src/tools.c` + driver 管线抽取），与
+  M3-b 快速后端同为 seed 先行；stage1 滞后一版明示，不把 lint
+  警告塞进普通 check 凑对比。
+- 新增诊断码：E0602（lint --deny-effect）、E0705（lint
+  --max-unsafe）、W0201–W0205（lint 规则）、W0703（extern 未标
+  owned/borrowed）；`heng explain` 覆盖全部诊断码 + A1–A10。
+- 包管理整程序 AST 合并：模块声明改名进命名空间后走正常管线，
+  C/快速双后端均可；`heng.lock` 确定性 + SHA-256 内容校验和；
+  无注册表（纯版本依赖明示报错），path/git/vendor 三源。
+- bindgen 内置 C 头文件解析（非 libclang，M2 路线定版）：宏求值/
+  条件编译/本地 include、union 字节存储、位域 backing+访问器
+  （LP64+小端近似注明）、默认 #[borrowed]。
+- 语言面扩展：extern 变参、fn 类型变参、extern static 变量
+  （写须 unsafe）、`!unsafe` 效应、pub(crate) 与 `//!` 模块文档
+  真区分；快速后端对变参/extern 变量明示 E0902。
+- LSP：stdio JSON-RPC，full sync，utf-32/utf-16 协商；rename/
+  references 为文件内 token 级。

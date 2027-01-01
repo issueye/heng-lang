@@ -74,6 +74,9 @@ W0702）、所有权核心（资源 use-after-take E0501、逃逸捕获 E0404、
   末行无换行时补换行）。
 - 增量只加速无变更重编；改函数体全量重编（docs/INCREMENTAL.md）。
 - bindgen 子集外：函数指针/位域/union/变参/宏展开，跳过并注释。
+- M3-c 工具链（lint/doc/pkg/lsp/explain/new/watch + bindgen 完整版
+  + 变参/extern static 语法）先行于 seed，stage1 滞后一版未跟进
+  （docs/TOOLCHAIN.md）；stage1 不识变参/extern static 源码。
 - select 为 100us 轮询（无 condvar fan-in），无超时变体；
   嵌套元组模式 `Some((a, b))` 绑定 codegen 损坏（stage0 同病），
   用 `Some(pair)` + `pair.0`。
