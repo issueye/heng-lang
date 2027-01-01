@@ -22,11 +22,12 @@ build/heng: $(OBJ)
 	@mkdir -p build
 	$(CC) $(ALLFLAGS) $(OBJ) -o $@
 
-build/obj/%.o: seed/src/%.c
+HDR := $(wildcard seed/src/*.h seed/runtime/*.h)
+build/obj/%.o: seed/src/%.c $(HDR)
 	@mkdir -p build/obj
 	$(CC) $(ALLFLAGS) $(CPPFLAGS) -c $< -o $@
 
-build/tests/%: seed/tests/%.c $(LIB_OBJ) seed/runtime/heng_rt.c
+build/tests/%: seed/tests/%.c $(LIB_OBJ) seed/runtime/heng_rt.c $(HDR)
 	@mkdir -p build/tests
 	$(CC) $(ALLFLAGS) $(CPPFLAGS) $< $(LIB_OBJ) seed/runtime/heng_rt.c -lm -pthread -o $@
 

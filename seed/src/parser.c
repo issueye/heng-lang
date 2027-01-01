@@ -32,6 +32,20 @@ static void expect_punct(Parser *p, const char *s) {
 static HgNode *node(Parser *p, HgNodeKind k, HgSpan span) { return hg_node_new(p->arena, k, span); }
 static char *dup(Parser *p, const char *s) { return hg_arena_strdup(p->arena, s); }
 
+/* Collect consecutive /// doc tokens; returns joined text or NULL. */
+static char *collect_doc(Parser *p) {
+    char *out = NULL;
+    while (cur(p)->kind == TK_DOC) {
+        HgToken *t = advance(p);
+        if (!out) out = dup(p, t->text ? t->text : "");
+        else {
+            char buf[4096];
+            snprintf(buf, sizeof buf, "%s\n%s", out, t->text ? t->text : "");
+            out = dup(p, buf);
+        }
+    }
+    return out;
+}
 static HgNode *parse_expr(Parser *p);
 static HgNode *parse_block(Parser *p);
 static HgNode *parse_type(Parser *p);
@@ -162,6 +176,7 @@ static HgNode *parse_fn(Parser *p, int flags) {
     if (eat_kw(p, "unsafe")) fn->flags |= HG_FLAG_UNSAFE;
     if (is_kw(p, "extern")) {
         advance(p);
+        fn->flags |= HG_FLAG_EXTERN;
         if (cur(p)->kind == TK_STRING) { fn->aux = dup(p, cur(p)->text ? cur(p)->text : ""); advance(p); }
     }
     if (!eat_kw(p, "fn")) {
@@ -293,6 +308,7 @@ static HgNode *parse_enum(Parser *p, int flags) {
 }
 
 static HgNode *parse_item(Parser *p);
+static HgNode *parse_attr(Parser *p);
 
 static HgNode *parse_impl(Parser *p, int flags) {
     HgNode *n = node(p, ND_IMPL, cur(p)->span); n->flags = flags;
@@ -311,9 +327,17 @@ static HgNode *parse_impl(Parser *p, int flags) {
     }
     expect_punct(p, "{");
     while (!is_punct(p, "}") && cur(p)->kind != TK_EOF) {
+        char *doc = collect_doc(p);
+        HgVec attrs = {0};
+        while (is_punct(p, "#")) hg_vec_push(&attrs, parse_attr(p));
+        if (!doc) doc = collect_doc(p);
         int mf = 0;
         if (eat_kw(p, "pub")) mf |= HG_FLAG_PUB;
-        hg_node_add(n, parse_fn(p, mf));
+        HgNode *m = parse_fn(p, mf);
+        m->doc = doc;
+        for (size_t i = 0; i < attrs.len; i++) hg_node_add(m, attrs.items[i]);
+        hg_vec_free(&attrs);
+        hg_node_add(n, m);
     }
     expect_punct(p, "}");
     return n;
@@ -332,6 +356,10 @@ static HgNode *parse_trait(Parser *p, int flags) {
     }
     expect_punct(p, "{");
     while (!is_punct(p, "}") && cur(p)->kind != TK_EOF) {
+        char *doc = collect_doc(p);
+        HgVec attrs = {0};
+        while (is_punct(p, "#")) hg_vec_push(&attrs, parse_attr(p));
+        if (!doc) doc = collect_doc(p);
         if (is_kw(p, "type")) {
             advance(p);
             HgNode *a = node(p, ND_TYPE_ALIAS, cur(p)->span);
@@ -340,10 +368,16 @@ static HgNode *parse_trait(Parser *p, int flags) {
                 for (;;) { hg_node_add(a, parse_type(p)); if (!eat_punct(p, "+")) break; }
             }
             eat_punct(p, ";");
+            a->doc = doc;
+            for (size_t i = 0; i < attrs.len; i++) hg_node_add(a, attrs.items[i]);
             hg_node_add(n, a);
         } else {
-            hg_node_add(n, parse_fn(p, 0));
+            HgNode *m = parse_fn(p, 0);
+            m->doc = doc;
+            for (size_t i = 0; i < attrs.len; i++) hg_node_add(m, attrs.items[i]);
+            hg_node_add(n, m);
         }
+        hg_vec_free(&attrs);
     }
     expect_punct(p, "}");
     return n;
@@ -372,7 +406,13 @@ static HgNode *parse_attr(Parser *p) {
 
 static HgNode *parse_item(Parser *p) {
     HgVec attrs = {0};
-    while (is_punct(p, "#")) hg_vec_push(&attrs, parse_attr(p));
+    char *doc = NULL;
+    for (;;) {
+        char *d = collect_doc(p);
+        if (d && !doc) doc = d;
+        if (is_punct(p, "#")) { hg_vec_push(&attrs, parse_attr(p)); continue; }
+        break;
+    }
     int flags = 0;
     if (eat_kw(p, "pub")) {
         flags |= HG_FLAG_PUB;
@@ -414,7 +454,19 @@ static HgNode *parse_item(Parser *p) {
         item = node(p, ND_EXTERN_BLOCK, cur(p)->span);
         item->aux = dup(p, cur(p)->text ? cur(p)->text : ""); advance(p);
         expect_punct(p, "{");
-        while (!is_punct(p, "}") && cur(p)->kind != TK_EOF) hg_node_add(item, parse_fn(p, 0));
+        while (!is_punct(p, "}") && cur(p)->kind != TK_EOF) {
+            char *mdoc = collect_doc(p);
+            HgVec mattrs = {0};
+            while (is_punct(p, "#")) hg_vec_push(&mattrs, parse_attr(p));
+            if (!mdoc) mdoc = collect_doc(p);
+            int mf = 0;
+            if (eat_kw(p, "pub")) mf |= HG_FLAG_PUB;
+            HgNode *m = parse_fn(p, mf);
+            m->doc = mdoc;
+            for (size_t i = 0; i < mattrs.len; i++) hg_node_add(m, mattrs.items[i]);
+            hg_vec_free(&mattrs);
+            hg_node_add(item, m);
+        }
         expect_punct(p, "}");
     } else if (is_kw(p, "test")) {
         advance(p);
@@ -430,6 +482,7 @@ static HgNode *parse_item(Parser *p) {
         eat_punct(p, ";");
         item = node(p, ND_EXPR_STMT, cur(p)->span);
     }
+    item->doc = doc;
     for (size_t i = 0; i < attrs.len; i++) hg_node_add(item, attrs.items[i]);
     hg_vec_free(&attrs);
     return item;
@@ -742,7 +795,8 @@ static HgNode *parse_postfix(Parser *p) {
 }
 
 static HgNode *parse_unary(Parser *p) {
-    if (is_punct(p, "-") || is_punct(p, "!")) {
+    /* S8: prefix *p dereference (SPEC §11); checker requires unsafe */
+    if (is_punct(p, "-") || is_punct(p, "!") || is_punct(p, "*")) {
         HgToken *t = advance(p);
         HgNode *n = node(p, ND_UNARY, t->span);
         n->name = dup(p, t->text);
@@ -859,6 +913,7 @@ static bool is_assign_op(Parser *p) {
 
 static HgNode *parse_stmt(Parser *p) {
     while (eat_punct(p, ";")) {}
+    collect_doc(p); /* stray /// inside a body: not attached */
     HgSpan span = cur(p)->span;
     if (is_kw(p, "let") || is_kw(p, "var")) {
         bool is_var = is_kw(p, "var");

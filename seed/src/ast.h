@@ -27,6 +27,7 @@ typedef struct HgNode {
     char *ty;          /* inferred type, canonical string e.g. List[Shape] */
     void *decl;        /* resolved declaration node */
     int flags;
+    char *doc;         /* /// doc comment text joined by \n, or NULL (S8) */
 } HgNode;
 
 #define HG_FLAG_PUB      1
@@ -44,6 +45,7 @@ typedef struct HgNode {
 #define HG_FLAG_EVAL_FIRST 256   /* S6: pure read reordered before a mut
                                     borrow of the same root (A2) */
 #define HG_FLAG_SYNC_UPGRADE 512
+#define HG_FLAG_EXTERN   2048  /* S8: extern "C" declaration or definition */
 #define HG_FLAG_CELL_MUTEX 1024  /* S6: shared cell carries a mutex (A8) */ /* S6: Shared value crossing a task/channel
                                     boundary; codegen upgrades in place (A8) */
 

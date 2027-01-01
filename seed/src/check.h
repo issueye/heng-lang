@@ -27,4 +27,12 @@ bool hg_is_core_trait(const char *trait);
    Generic variables are the caller's concern (bounds). */
 bool hg_type_has_trait(const char *trait, const char *ty);
 
+/* S8 FFI helpers shared with codegen/driver. */
+HgNode *hg_node_attr(HgNode *n, const char *name); /* ND_ATTR kid or NULL */
+/* First meaningful token of #[name(...)] aux ("m" from link("m")/link(name="m")). */
+const char *hg_attr_arg(HgArena *arena, HgNode *attr);
+bool hg_is_repr_c(HgNode *decl, bool *packed_out);
+bool hg_link_lib_valid(const char *lib);
+bool hg_ffi_safe_ty(const char *ty, bool is_return);
+
 #endif

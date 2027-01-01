@@ -6,7 +6,8 @@
 typedef enum {
     TK_EOF, TK_IDENT, TK_KEYWORD, TK_RESERVED,
     TK_INT, TK_FLOAT, TK_CHAR, TK_STRING, TK_BYTES,
-    TK_PUNCT /* text holds operator */
+    TK_PUNCT, /* text holds operator */
+    TK_DOC   /* /// doc comment, text is the content after /// (S8) */
 } HgTokKind;
 
 typedef struct {

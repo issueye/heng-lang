@@ -19,7 +19,7 @@ static const char *PRELUDE[] = {
     "Option","Result","Ordering","Channel","BufWriter","Formatter","FmtError",
     "Some","None","Ok","Err","Ord","Eq","Hash","Display","Debug","Iterator","Error",
     "Sender","Receiver","Mutex","RwLock","JoinHandle","Duration","Instant","File","Chars",
-    "Scope","PanicError","SendError", NULL
+    "Scope","PanicError","SendError","CString","CStr","CBox", NULL
 };
 bool hg_is_primitive(const char *name) {
     for (int i = 0; PRIMITIVES[i]; i++) if (strcmp(name, PRIMITIVES[i]) == 0) return true;
@@ -189,7 +189,8 @@ static bool root_known(Resolve *r, const char *root) {
            strncmp(root, "__rt_", 5) == 0 ||
            strcmp(root, "panic") == 0 || strcmp(root, "assert") == 0 ||
            strcmp(root, "unreachable") == 0 ||
-           strcmp(root, "self") == 0 || strcmp(root, "Self") == 0;
+           strcmp(root, "self") == 0 || strcmp(root, "Self") == 0 ||
+           strcmp(root, "mem") == 0; /* S8 std.mem unsafe module */
 }
 static void resolve_node(Resolve *r, HgNode *n);
 
@@ -383,6 +384,17 @@ void hg_resolve(HgArena *arena, HgNode *mod, HgDiags *diags) {
                 hg_diag_add(diags, "E0202", item->span, "重复定义 '%s'", item->name);
             else
                 hg_hash_put(g_decls, item->name, item);
+        } else if (item->kind == ND_EXTERN_BLOCK) {
+            for (size_t j = 0; j < item->kids.len; j++) {
+                HgNode *k = hg_node_kid(item, j);
+                if (k->kind != ND_FN || !k->name) continue;
+                k->flags |= HG_FLAG_EXTERN;
+                if (!k->aux) k->aux = item->aux;
+                if (hg_hash_get(g_decls, k->name))
+                    hg_diag_add(diags, "E0202", k->span, "重复定义 '%s'", k->name);
+                else
+                    hg_hash_put(g_decls, k->name, k);
+            }
         } else if (item->kind == ND_IMPL) {
             char base[128] = "";
             for (size_t j = 0; j < item->kids.len; j++) {
@@ -639,6 +651,142 @@ static HgNode *variant_decl(const char *base, const char *variant) {
     return NULL;
 }
 
+
+
+/* ---- S8: FFI / unsafe helpers (SPEC §11) ---- */
+HgNode *hg_node_attr(HgNode *n, const char *name) {
+    if (!n) return NULL;
+    for (size_t i = 0; i < n->kids.len; i++) {
+        HgNode *k = hg_node_kid(n, i);
+        if (k->kind == ND_ATTR && k->name && strcmp(k->name, name) == 0) return k;
+    }
+    return NULL;
+}
+const char *hg_attr_arg(HgArena *arena, HgNode *attr) {
+    if (!attr || !attr->aux) return NULL;
+    char buf[256]; snprintf(buf, sizeof buf, "%s", attr->aux);
+    for (char *tok = strtok(buf, " ,"); tok; tok = strtok(NULL, " ,")) {
+        if (strcmp(tok, "=") == 0 || strcmp(tok, "name") == 0) continue;
+        return hg_arena_strdup(arena, tok);
+    }
+    return NULL;
+}
+static bool attr_has_token(HgNode *attr, const char *want) {
+    if (!attr || !attr->aux) return false;
+    char buf[256]; snprintf(buf, sizeof buf, "%s", attr->aux);
+    for (char *tok = strtok(buf, " ,"); tok; tok = strtok(NULL, " ,"))
+        if (strcmp(tok, want) == 0) return true;
+    return false;
+}
+bool hg_is_repr_c(HgNode *decl, bool *packed_out) {
+    HgNode *a = hg_node_attr(decl, "repr");
+    if (packed_out) *packed_out = a && attr_has_token(a, "packed");
+    return a && attr_has_token(a, "C");
+}
+bool hg_link_lib_valid(const char *lib) {
+    if (!lib || !*lib || lib[0] == '-') return false;
+    for (const char *q = lib; *q; q++)
+        if (!isalnum((unsigned char)*q) && *q != '_' && *q != '-' && *q != '.')
+            return false;
+    return true;
+}
+static bool ffi_safe_rec(const char *ty, bool is_return, int depth) {
+    if (!ty || depth > 16) return false;
+    if (strcmp(ty, "()") == 0) return is_return;
+    if (ty[0] == '*') {
+        const char *inner = ty + 1;
+        if (strcmp(inner, "()") == 0) return true;
+        return ffi_safe_rec(inner, false, depth + 1);
+    }
+    if (strncmp(ty, "fn(", 3) == 0) {
+        char params[8][256], ret[256]; int convs[8], np = 0;
+        if (!parse_fn_ty(ty, params, convs, &np, ret, sizeof ret)) return false;
+        for (int i = 0; i < np; i++) {
+            if (convs[i] != 0) return false;
+            if (!ffi_safe_rec(params[i], false, depth + 1)) return false;
+        }
+        return ffi_safe_rec(ret, true, depth + 1);
+    }
+    static const char *ok[] = {"bool","char","i8","i16","i32","i64","isize",
+        "u8","u16","u32","u64","usize","f32","f64", NULL};
+    for (int i = 0; ok[i]; i++) if (strcmp(ty, ok[i]) == 0) return true;
+    char base[128]; hg_type_base(ty, base, sizeof base);
+    if (strcmp(base, ty) != 0) return false; /* generic instantiation */
+    HgNode *decl = hg_decl_lookup(base);
+    if (decl && decl->kind == ND_STRUCT && hg_is_repr_c(decl, NULL)) {
+        for (size_t i = 0; i < decl->kids.len; i++) {
+            HgNode *f = hg_node_kid(decl, i);
+            if (f->kind != ND_FIELD) continue;
+            const char *ft = hg_type_string(g_arena, hg_node_kid(f, 0));
+            if (ft[0] == '[') { /* fixed array field [T; N] */
+                char elem[256];
+                const char *semi = strchr(ft, ';');
+                if (!semi) return false;
+                snprintf(elem, sizeof elem, "%.*s", (int)(semi - ft - 1), ft + 1);
+                if (!ffi_safe_rec(elem, false, depth + 1)) return false;
+            } else if (!ffi_safe_rec(ft, false, depth + 1)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+bool hg_ffi_safe_ty(const char *ty, bool is_return) {
+    return ffi_safe_rec(ty, is_return, 0);
+}
+static bool is_ptr_ty(const char *ty) { return ty && ty[0] == '*'; }
+static void unsafe_guard(Check *c, HgNode *n, const char *what, HgNode *decl) {
+    if (c->unsafe_depth > 0) return;
+    hg_diag_add_fix(c->diags, "E0701", n->span,
+                    "把该操作放进 unsafe { ... } 块",
+                    "%s只能在 unsafe 块内进行（SPEC §11）", what);
+    if (decl)
+        hg_diag_label_last(c->diags, decl->span, "声明在此处");
+}
+static void check_link_attr(HgDiags *diags, HgNode *holder) {
+    HgNode *a = hg_node_attr(holder, "link");
+    if (!a) return;
+    const char *lib = hg_attr_arg(g_arena, a);
+    if (!hg_link_lib_valid(lib))
+        hg_diag_add(diags, "E0704", a->span,
+                    "#[link] 库名不合法: '%s'（只允许字母数字 _ - .）",
+                    lib ? lib : "");
+}
+static void check_ffi_signature(HgDiags *diags, HgNode *fn) {
+    for (size_t i = 0; i < fn->kids.len; i++) {
+        HgNode *k = hg_node_kid(fn, i);
+        if (k->kind == ND_GENERIC)
+            hg_diag_add(diags, "E0704", k->span,
+                        "extern 函数 '%s' 不能有泛型参数", fn->name);
+        if (k->kind == ND_PARAM) {
+            if (k->name && strcmp(k->name, "self") == 0) {
+                hg_diag_add(diags, "E0704", k->span,
+                            "extern 函数 '%s' 不能有 self 接收者", fn->name);
+                continue;
+            }
+            if (k->flags & (HG_FLAG_MUT | HG_FLAG_TAKE))
+                hg_diag_add(diags, "E0704", k->span,
+                            "extern 参数不能用 mut/take 约定；可变性用 *T 表达");
+            const char *pty = k->kids.len
+                ? hg_type_string(g_arena, hg_node_kid(k, 0)) : "?";
+            if (!hg_ffi_safe_ty(pty, false))
+                hg_diag_add(diags, "E0704", k->span,
+                            "extern 参数类型 %s 不是 FFI 安全类型（SPEC §11）", pty);
+        }
+    }
+    const char *rt = fn_return_ty(fn);
+    if (!hg_ffi_safe_ty(rt, true))
+        hg_diag_add(diags, "E0704", fn->span,
+                    "extern 返回类型 %s 不是 FFI 安全类型（SPEC §11）", rt);
+    check_link_attr(diags, fn);
+}
+static void check_w0702(HgDiags *diags, HgNode *fn) {
+    if (!(fn->flags & HG_FLAG_UNSAFE)) return;
+    if (fn->flags & HG_FLAG_EXTERN) return; /* C declarations need no doc */
+    if (!fn->doc || !strstr(fn->doc, "# Safety"))
+        hg_diag_add_fix(diags, "W0702", fn->span,
+                        "添加 /// # Safety 文档小节说明调用方须保证的条件",
+                        "unsafe fn '%s' 缺少 # Safety 文档（SPEC §11）", fn->name);
+}
 
 /* ---- S4: generics / trait helpers ---- */
 static bool is_var_name(const char *ty) {
@@ -1140,6 +1288,24 @@ static const char *check_fn_call(Check *c, HgNode *n, const char *fn_ty) {
 
 static const char *check_call(Check *c, HgNode *n) {
     HgNode *callee = hg_node_kid(n, 0);
+    /* mem.alloc[T](n) -> *T (unsafe, SPEC §11) */
+    if (callee->kind == ND_INDEX) {
+        HgNode *inner0 = hg_node_kid(callee, 0);
+        if (inner0->kind == ND_FIELD_ACCESS) {
+            HgNode *o0 = hg_node_kid(inner0, 0);
+            if (o0->kind == ND_PATH && strcmp(o0->name, "mem") == 0 &&
+                strcmp(inner0->name, "alloc") == 0 && !env_get(c, "mem")) {
+                unsafe_guard(c, n, "mem.alloc", NULL);
+                HgNode *idx = hg_node_kid(callee, 1);
+                const char *elem = idx->kind == ND_PATH ? idx->name
+                    : idx->kind == ND_TYPE ? hg_type_string(g_arena, idx) : "?";
+                for (size_t i = 1; i < n->kids.len; i++)
+                    check_expr(c, hg_node_kid(n, i), "usize");
+                char buf[300]; snprintf(buf, sizeof buf, "*%s", elem);
+                return hg_arena_strdup(g_arena, buf);
+            }
+        }
+    }
     /* Channel.bounded[T](cap) / Channel.unbounded[T]() */
     if (callee->kind == ND_INDEX) {
         HgNode *inner = hg_node_kid(callee, 0);
@@ -1167,7 +1333,8 @@ static const char *check_call(Check *c, HgNode *n) {
            Channel.bounded, task.scope, BufWriter.new ... */
         HgNode *obj = hg_node_kid(callee, 0);
         bool is_module = obj->kind == ND_PATH && !env_get(c, obj->name) &&
-                         (hg_hash_get(g_imports, obj->name) || hg_is_prelude_type(obj->name) ||
+                         (strcmp(obj->name, "mem") == 0 ||
+                          hg_hash_get(g_imports, obj->name) || hg_is_prelude_type(obj->name) ||
                           (hg_decl_lookup(obj->name) &&
                            (hg_decl_lookup(obj->name)->kind == ND_STRUCT ||
                             hg_decl_lookup(obj->name)->kind == ND_ENUM)));
@@ -1280,10 +1447,50 @@ static const char *check_call(Check *c, HgNode *n) {
             if (strcmp(obj->name, "List") == 0 && strcmp(method, "new") == 0)
                 return nargs ? arg_tys[0] : "List[?]";
             if (strcmp(obj->name, "task") == 0) return "()";
+            if (strcmp(obj->name, "mem") == 0) {
+                if (strcmp(method, "free") == 0) {
+                    unsafe_guard(c, n, "mem.free", NULL);
+                    if (nargs && !is_ptr_ty(arg_tys[0]) && !ty_unknown(arg_tys[0]))
+                        hg_diag_add(c->diags, "E0200", n->span,
+                                    "mem.free 期望裸指针，得到 %s", arg_tys[0]);
+                    return "()";
+                }
+                if (strcmp(method, "alloc") == 0) {
+                    unsafe_guard(c, n, "mem.alloc", NULL);
+                    hg_diag_add(c->diags, "E0200", n->span,
+                                "mem.alloc 需要显式元素类型: mem.alloc[T](n)");
+                    return "*()";
+                }
+                hg_diag_add(c->diags, "E0200", n->span, "mem 没有成员 %s", method);
+                return "?";
+            }
+            if (strcmp(obj->name, "CString") == 0 &&
+                strcmp(method, "from_string") == 0)
+                return "Option[CString]";
+            if (strcmp(obj->name, "CStr") == 0 &&
+                strcmp(method, "from_ptr") == 0) {
+                unsafe_guard(c, n, "CStr.from_ptr", NULL);
+                if (nargs && strcmp(arg_tys[0], "*u8") != 0 && !ty_unknown(arg_tys[0]))
+                    hg_diag_add(c->diags, "E0200", n->span,
+                                "CStr.from_ptr 期望 *u8，得到 %s", arg_tys[0]);
+                return "CStr";
+            }
+            if (strcmp(obj->name, "CBox") == 0 &&
+                strcmp(method, "from_ptr") == 0) {
+                unsafe_guard(c, n, "CBox.from_ptr", NULL);
+                char buf[300];
+                snprintf(buf, sizeof buf, "CBox[%s]",
+                         nargs && is_ptr_ty(arg_tys[0]) ? arg_tys[0] + 1 : "?");
+                return hg_arena_strdup(g_arena, buf);
+            }
             {
                 /* associated function Type.method(...) from user impl */
                 HgNode *m = hg_method_lookup(obj->name, method);
-                if (m) return fn_return_ty(m);
+                if (m) {
+                    if (m->flags & HG_FLAG_UNSAFE)
+                        unsafe_guard(c, n, "unsafe fn 调用", m);
+                    return fn_return_ty(m);
+                }
             }
             return "?";
         }
@@ -1346,6 +1553,8 @@ static const char *check_call(Check *c, HgNode *n) {
         /* user method (inherent or trait impl), with impl/fn generic subst */
         HgNode *m = hg_method_lookup(base, method);
         if (m) {
+            if (m->flags & HG_FLAG_UNSAFE)
+                unsafe_guard(c, n, "unsafe fn 调用", m);
             HgHash *subst = hg_hash_new();
             char key[256]; snprintf(key, sizeof key, "%s.%s", base, method);
             HgNode *impl = g_method_impl ? hg_hash_get(g_method_impl, key) : NULL;
@@ -1465,12 +1674,45 @@ static const char *check_call(Check *c, HgNode *n) {
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(method, "get") == 0) {
+            if (strcmp(base, "CBox") == 0) {
+                unsafe_guard(c, n, "CBox.get", NULL);
+                if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner))
+                    return hg_arena_strdup(g_arena, inner);
+                return "?";
+            }
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) {
                 char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", inner);
                 return hg_arena_strdup(g_arena, buf);
             }
             return "Option[?]";
         }
+        if (strcmp(method, "get_unchecked") == 0) {
+            unsafe_guard(c, n, "get_unchecked", NULL);
+            if (strcmp(base, "List") != 0 && strcmp(base, "Span") != 0 &&
+                !ty_unknown(recv_ty))
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "get_unchecked 只适用于 List/Span，得到 %s", recv_ty);
+            if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner))
+                return hg_arena_strdup(g_arena, inner);
+            return "?";
+        }
+        if (strcmp(method, "as_ptr") == 0) {
+            if (strcmp(base, "CString") == 0 || strcmp(base, "CStr") == 0)
+                return "*u8";
+            if (strcmp(base, "CBox") == 0) {
+                char buf[300];
+                ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+                snprintf(buf, sizeof buf, "*%s", inner);
+                return hg_arena_strdup(g_arena, buf);
+            }
+            if (!ty_unknown(recv_ty))
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "as_ptr 只适用于 CString/CStr/CBox，得到 %s", recv_ty);
+            return "*()";
+        }
+        if (strcmp(method, "to_string") == 0 &&
+            (strcmp(base, "CString") == 0 || strcmp(base, "CStr") == 0))
+            return "String";
         if (strcmp(method, "span") == 0) {
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) {
                 char buf[300]; snprintf(buf, sizeof buf, "Span[%s]", inner);
@@ -1596,6 +1838,10 @@ static const char *check_call(Check *c, HgNode *n) {
         }
         HgNode *fn = hg_decl_lookup(path);
         if (fn && fn->kind == ND_FN) {
+            if ((fn->flags & HG_FLAG_UNSAFE) ||
+                ((fn->flags & HG_FLAG_EXTERN) && !fn_body(fn)))
+                unsafe_guard(c, n, (fn->flags & HG_FLAG_EXTERN)
+                             ? "extern 函数调用" : "unsafe fn 调用", fn);
             /* generic inference: explicit type args, then unify params */
             HgHash *subst = hg_hash_new();
             {
@@ -1681,12 +1927,36 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
         HgNode *decl = hg_decl_lookup(n->name);
         if (decl && (decl->kind == ND_CONST || decl->kind == ND_STATIC))
             ty = hg_type_string(g_arena, hg_node_kid(decl, 0));
+        else if (decl && decl->kind == ND_FN) {
+            /* function name as callback value: fn(P...)->R */
+            char buf[1024] = "fn(";
+            bool first = true;
+            for (size_t i = 0; i < decl->kids.len; i++) {
+                HgNode *k = hg_node_kid(decl, i);
+                if (k->kind != ND_PARAM) continue;
+                if (!first) strcat(buf, ",");
+                first = false;
+                strcat(buf, k->kids.len
+                       ? hg_type_string(g_arena, hg_node_kid(k, 0)) : "?");
+            }
+            strcat(buf, ")->");
+            strcat(buf, fn_return_ty(decl));
+            ty = hg_arena_strdup(g_arena, buf);
+        }
         else ty = "?";
         break;
     }
     case ND_CALL: ty = check_call(c, n); break;
     case ND_FIELD_ACCESS: {
         const char *recv = check_expr(c, hg_node_kid(n, 0), NULL);
+        if (is_ptr_ty(recv)) {
+            unsafe_guard(c, n, "裸指针字段访问", NULL);
+            const char *pointee = recv + 1;
+            char pb[128]; hg_type_base(pointee, pb, sizeof pb);
+            const char *ft = field_ty_subst(pointee, n->name);
+            ty = ft ? ft : "?";
+            break;
+        }
         char base[128]; hg_type_base(recv, base, sizeof base);
         const char *eff_recv = recv;
         if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
@@ -1733,7 +2003,10 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
             break;
         }
         check_expr(c, idx, "usize");
-        if (strcmp(recv, "String") == 0) {
+        if (is_ptr_ty(recv)) {
+            unsafe_guard(c, n, "裸指针索引", NULL);
+            ty = hg_arena_strdup(g_arena, recv + 1);
+        } else if (strcmp(recv, "String") == 0) {
             hg_diag_add(c->diags, "E0200", n->span,
                         "String 不能按字节索引（SPEC §4.5）；用 chars() 或 slice(a, b)");
             ty = "u8";
@@ -1759,7 +2032,11 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
     case ND_AS: {
         const char *from = check_expr(c, hg_node_kid(n, 0), NULL);
         const char *to = hg_type_string(g_arena, hg_node_kid(n, 1));
-        bool ok = (is_numeric(from) && is_numeric(to)) ||
+        bool ptr_cast = (is_ptr_ty(from) && (is_ptr_ty(to) || is_int_ty(to))) ||
+                        (is_int_ty(from) && is_ptr_ty(to));
+        if (ptr_cast) unsafe_guard(c, n, "裸指针 as 转换", NULL);
+        bool ok = ptr_cast ||
+                  (is_numeric(from) && is_numeric(to)) ||
                   (strcmp(from, "char") == 0 && is_int_ty(to)) ||
                   (is_int_ty(to) && hg_decl_lookup(from) && hg_decl_lookup(from)->kind == ND_ENUM) ||
                   ty_unknown(from);
@@ -1767,14 +2044,42 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
         ty = to; break;
     }
     case ND_UNARY: {
-        const char *inner_ty = check_expr(c, hg_node_kid(n, 0), NULL);
-        ty = strcmp(n->name, "!") == 0 ? "bool" : inner_ty;
+        const char *inner_ty = check_expr(c, hg_node_kid(n, 0),
+                                          strcmp(n->name, "-") == 0 ? expected : NULL);
+        if (strcmp(n->name, "*") == 0) {
+            unsafe_guard(c, n, "裸指针解引用", NULL);
+            if (is_ptr_ty(inner_ty)) ty = hg_arena_strdup(g_arena, inner_ty + 1);
+            else {
+                if (!ty_unknown(inner_ty))
+                    hg_diag_add(c->diags, "E0200", n->span,
+                                "解引用 * 只适用于裸指针，得到 %s", inner_ty);
+                ty = "?";
+            }
+        } else ty = strcmp(n->name, "!") == 0 ? "bool" : inner_ty;
         break;
     }
     case ND_BINARY: {
         const char *lt = check_expr(c, hg_node_kid(n, 0), NULL);
-        const char *rt = check_expr(c, hg_node_kid(n, 1), lt);
+        const char *rt = check_expr(c, hg_node_kid(n, 1),
+                                      is_ptr_ty(lt) ? NULL : lt);
         const char *op = n->name;
+        if (is_ptr_ty(lt) || is_ptr_ty(rt)) {
+            unsafe_guard(c, n, "裸指针算术/比较", NULL);
+            bool cmp = strcmp(op,"==")==0 || strcmp(op,"!=")==0 ||
+                       strcmp(op,"<")==0 || strcmp(op,"<=")==0 ||
+                       strcmp(op,">")==0 || strcmp(op,">=")==0;
+            if (cmp) ty = "bool";
+            else if (is_ptr_ty(lt) && is_int_ty(rt) &&
+                     (strcmp(op,"+")==0 || strcmp(op,"-")==0)) ty = lt;
+            else if (is_int_ty(lt) && is_ptr_ty(rt) && strcmp(op,"+")==0) ty = rt;
+            else if (is_ptr_ty(lt) && is_ptr_ty(rt) && strcmp(op,"-")==0) ty = "isize";
+            else {
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "非法裸指针运算: %s %s %s", lt, op, rt);
+                ty = "?";
+            }
+            break;
+        }
         if (strcmp(op,"&&")==0 || strcmp(op,"||")==0) {
             expect_compat(c, n, "bool", lt, "逻辑运算");
             expect_compat(c, n, "bool", rt, "逻辑运算");
@@ -2073,8 +2378,16 @@ static void check_stmt(Check *c, HgNode *n) {
     }
     case ND_ASSIGN: {
         const char *lt = check_expr(c, hg_node_kid(n, 0), NULL);
-        const char *rt = check_expr(c, hg_node_kid(n, 1), lt);
-        expect_compat(c, n, lt, rt, "赋值");
+        bool ptr_compound = is_ptr_ty(lt) && n->name &&
+            (strcmp(n->name, "+=") == 0 || strcmp(n->name, "-=") == 0);
+        const char *rt = check_expr(c, hg_node_kid(n, 1),
+                                    ptr_compound ? NULL : lt);
+        if (ptr_compound) {
+            unsafe_guard(c, n, "裸指针算术", NULL);
+            if (!is_int_ty(rt) && !ty_unknown(rt))
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "裸指针 +=/-= 期望整数，得到 %s", rt);
+        } else expect_compat(c, n, lt, rt, "赋值");
         break;
     }
     case ND_DEFER: check_expr(c, hg_node_kid(n, 0), NULL); break;
@@ -2100,6 +2413,7 @@ static const char *check_block(Check *c, HgNode *block) {
 
 static void check_fn(Check *c, HgNode *fn, const char *self_ty, HgNode *impl) {
     HgNode *body = fn_body(fn);
+    check_w0702(c->diags, fn);
     if ((fn->flags & HG_FLAG_PUB) && !fn_has_any_effect(fn) && body)
         hg_diag_add(c->diags, "E0601", fn->span,
                     "公开函数 '%s' 必须标注效应（可为 pure，SPEC §8.2）", fn->name);
@@ -2150,6 +2464,12 @@ void hg_check(HgArena *arena, HgNode *mod, HgDiags *diags) {
     for (size_t i = 0; i < mod->kids.len; i++) {
         HgNode *item = hg_node_kid(mod, i);
         if (item->kind == ND_STRUCT) {
+            bool packed = false;
+            bool repr_c = hg_is_repr_c(item, &packed);
+            HgNode *ra = hg_node_attr(item, "repr");
+            if (ra && !repr_c)
+                hg_diag_add(diags, "E0704", ra->span,
+                            "#[repr] 只支持 C / C,packed（SPEC §11）");
             for (size_t j = 0; j < item->kids.len; j++) {
                 HgNode *f = hg_node_kid(item, j);
                 if (f->kind != ND_FIELD) continue;
@@ -2158,11 +2478,44 @@ void hg_check(HgArena *arena, HgNode *mod, HgDiags *diags) {
                 if (strcmp(base, "Span") == 0)
                     hg_diag_add(diags, "E0401", f->span,
                                 "Span 不能作字段类型（借用视图，SPEC §5.4）；改用 List");
-                if (ft[0] == '*')
-                    hg_diag_add(diags, "E0701", f->span, "裸指针字段只能在 unsafe/extern 上下文");
+                if (ft[0] == '*' && !repr_c)
+                    hg_diag_add_fix(diags, "E0703", f->span,
+                                    "改用 CBox[T] 持有，或把结构体标为 #[repr(C)]",
+                                    "safe 结构体字段不能是裸指针 %s（SPEC §11）", ft);
+                if (repr_c && !hg_ffi_safe_ty(item->name, false)) {
+                    /* report once per struct, on first bad field */
+                    bool field_ok;
+                    if (ft[0] == '[') {
+                        char elem[256]; const char *semi = strchr(ft, ';');
+                        field_ok = semi && (snprintf(elem, sizeof elem, "%.*s",
+                            (int)(semi - ft - 1), ft + 1),
+                            hg_ffi_safe_ty(elem, false));
+                    } else field_ok = hg_ffi_safe_ty(ft, false);
+                    if (!field_ok)
+                        hg_diag_add(diags, "E0704", f->span,
+                                    "#[repr(C)] 字段类型 %s 不是 FFI 安全类型", ft);
+                }
                 if (strcmp(ft, item->name) == 0)
                     hg_diag_add_fix(diags, "E0405", f->span, "经 Option/List/Shared 间接持有",
                                     "结构体 '%s' 直接自包含，尺寸无限", item->name);
+            }
+        } else if (item->kind == ND_ENUM) {
+            if (hg_node_attr(item, "repr"))
+                hg_diag_add(diags, "E0704", item->span,
+                            "#[repr(C)] enum 尚未支持（S8 边界，见 docs/FFI.md）");
+        } else if (item->kind == ND_EXTERN_BLOCK) {
+            if (!item->aux || strcmp(item->aux, "C") != 0)
+                hg_diag_add(diags, "E0704", item->span,
+                            "extern 块只支持 \"C\" ABI，得到 \"%s\"",
+                            item->aux ? item->aux : "");
+            check_link_attr(diags, item);
+            for (size_t j = 0; j < item->kids.len; j++) {
+                HgNode *k = hg_node_kid(item, j);
+                if (k->kind != ND_FN) continue;
+                if (fn_body(k))
+                    hg_diag_add(diags, "E0704", k->span,
+                                "extern 块内 '%s' 不能有函数体", k->name);
+                check_ffi_signature(diags, k);
             }
         } else if (item->kind == ND_IMPL) {
             char base[128] = "";
@@ -2205,6 +2558,17 @@ void hg_check(HgArena *arena, HgNode *mod, HgDiags *diags) {
                 if (k->kind == ND_FN) check_fn(&c, k, target_ty, item);
             }
         } else if (item->kind == ND_FN) {
+            if (item->flags & HG_FLAG_EXTERN) {
+                if (!item->aux || strcmp(item->aux, "C") != 0)
+                    hg_diag_add(diags, "E0704", item->span,
+                                "extern fn 只支持 \"C\" ABI，得到 \"%s\"",
+                                item->aux ? item->aux : "");
+                if (!fn_body(item))
+                    hg_diag_add(diags, "E0704", item->span,
+                                "extern \"C\" fn \'%s\' 定义缺少函数体；声明请放进 extern 块",
+                                item->name);
+                check_ffi_signature(diags, item);
+            }
             check_fn(&c, item, NULL, NULL);
         } else if (item->kind == ND_TRAIT) {
             for (size_t j = 0; j < item->kids.len; j++) {

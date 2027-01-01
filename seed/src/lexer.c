@@ -268,7 +268,24 @@ HgTokens hg_lex(HgArena *arena, const char *file, const char *src, size_t len, H
         int c = peekc(&l);
         int line = l.line, col = l.col;
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { adv(&l); continue; }
-        if (c == '/' && peek2(&l) == '/') { while (peekc(&l) >= 0 && peekc(&l) != '\n') adv(&l); continue; }
+        if (c == '/' && peek2(&l) == '/') {
+            /* /// doc comment (not ////) becomes a token for W0702 etc. */
+            bool doc = l.pos + 2 < l.len && src[l.pos + 2] == '/' &&
+                       !(l.pos + 3 < l.len && src[l.pos + 3] == '/');
+            adv(&l); adv(&l);
+            if (doc) {
+                adv(&l);
+                if (peekc(&l) == ' ') adv(&l);
+                size_t start = l.pos;
+                while (peekc(&l) >= 0 && peekc(&l) != '\n') adv(&l);
+                HgToken *t = tok_new(&l, TK_DOC, line, col);
+                t->text = hg_arena_strndup(arena, src + start, l.pos - start);
+                t->span = span_at(&l, line, col);
+            } else {
+                while (peekc(&l) >= 0 && peekc(&l) != '\n') adv(&l);
+            }
+            continue;
+        }
         if (c == '/' && peek2(&l) == '*') {
             adv(&l); adv(&l); int depth = 1;
             while (depth > 0 && peekc(&l) >= 0) {

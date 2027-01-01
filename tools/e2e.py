@@ -211,6 +211,41 @@ fn main() !io !alloc {
     check("s8 diag json default has no autofix records",
           all(r["severity"] != "autofix" for r in recs), f"recs={recs!r}")
 
+    # S8 batch3: unsafe/extern checker guards
+    expect_check_error("s8 extern call outside unsafe E0701", """
+extern "C" { fn abs(x: i32) -> i32; }
+fn main() { let v = abs(-3); }
+""", "E0701")
+    expect_check_error("s8 unsafe fn call outside unsafe E0701", """
+/// # Safety
+/// none.
+unsafe fn raw() -> i64 { 7 }
+fn main() { let v = raw(); }
+""", "E0701")
+    expect_check_error("s8 ptr field in safe struct E0703",
+                       "struct Bad { p: *u8 }\nfn main() {}\n", "E0703")
+    expect_check_error("s8 extern non-FFI param E0704", """
+extern "C" { fn f(s: String) -> i32; }
+fn main() {}
+""", "E0704")
+    expect_check_error("s8 deref outside unsafe E0701", """
+fn f(p: *i64) -> i64 { *p }
+fn main() {}
+""", "E0701")
+    expect_check_error("s8 get_unchecked outside unsafe E0701", """
+fn main() !alloc { let xs = [1, 2]; let v = xs.get_unchecked(0); }
+""", "E0701")
+    # W0702 warning only: check passes, warning on stderr
+    with tempfile.TemporaryDirectory() as cwd:
+        path = os.path.join(cwd, "case.heng")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("unsafe fn raw() -> i64 { 7 }\nfn main() {}\n")
+        p = subprocess.run([HENG, "check", path], capture_output=True,
+                           text=True, cwd=cwd, env=ENV, timeout=60)
+        check("s8 W0702 missing Safety doc warns",
+              p.returncode == 0 and "W0702" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:200]!r}")
+
     expect_run("cow string alias", '''
 import std.io;
 fn main() !io !alloc {
