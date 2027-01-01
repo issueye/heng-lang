@@ -8,9 +8,9 @@ with --strict-ownership, then built to build/heng1.
 Subcommands:
   build    amalgamate + stage0 strict check + build build/heng1
   compare  stage0 vs stage1 `check` over examples+conformance:
-           exit code and diagnostic error-code sequence must match
-           (warnings reported separately, not gated: autofix W0501
-           reporting is M2-b own/autofix scope)
+           exit code, diagnostic error-code sequence and
+           --report-autofix lines must match (warnings reported
+           separately, not gated)
 """
 import glob
 import os
@@ -95,8 +95,15 @@ def compare(extra_args=None):
         rc1, _, err1 = run([STAGE1_BIN, "check"] + extra_args + [path], timeout=30)
         e0, w0 = diag_codes(err0)
         e1, w1 = diag_codes(err1)
+        # M2-b: autofix report lines must match stage0 exactly
+        _, _, af0 = run([STAGE0, "check", "--report-autofix"] + extra_args + [path], timeout=30)
+        _, _, af1 = run([STAGE1_BIN, "check", "--report-autofix"] + extra_args + [path], timeout=30)
+        fix0 = [l for l in af0.splitlines() if l.startswith("autofix[")]
+        fix1 = [l for l in af1.splitlines() if l.startswith("autofix[")]
         if rc0 != rc1 or e0 != e1:
             bad.append(f"{name}: stage0 rc={rc0} errors={e0} vs stage1 rc={rc1} errors={e1}")
+        elif fix0 != fix1:
+            bad.append(f"{name}: autofix stage0={fix0} vs stage1={fix1}")
         elif w0 != w1:
             warn_diff.append(f"{name}: stage0 warnings={w0} vs stage1 warnings={w1}")
     print(f"stage1 compare: {len(files) - len(bad)}/{len(files)} match "

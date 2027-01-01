@@ -80,6 +80,10 @@ struct Checker {
     own_loops: List<String>,
     own_loop_reported: List<bool>,
     own_last_use: Map<String, i64>,
+    own_budget: i64,
+    own_tier2_count: i64,
+    own_closure_counter: i64,
+    own_dict_lines: List<String>,
 }
 
 struct OwnVar {
@@ -94,6 +98,11 @@ struct OwnVar {
     span_src: String,
     param_conv: i64,
     active: bool,
+    decl_node: i64,
+    moved_nodes: List<i64>,
+    reported_snapshot: bool,
+    reported_alias: bool,
+    capture_mode: String,
 }
 
 fn checker_new(take ast: Ast, take diags: Diags, strict: bool,
@@ -109,6 +118,8 @@ fn checker_new(take ast: Ast, take diags: Diags, strict: bool,
         main_file: main_file, own_vars: [], own_scope: 0, own_generics: [],
         own_reported: [], own_report_enabled: true, own_cur_body: -1,
         own_loops: [], own_loop_reported: [], own_last_use: Map.new(),
+        own_budget: -1, own_tier2_count: 0, own_closure_counter: 0,
+        own_dict_lines: [],
     }
 }
 
@@ -4014,10 +4025,11 @@ impl Checker {
     }
 }
 
-// ---------- 所有权核心（own.c 口径子集） ----------
-// 覆盖：档③资源 use-after-take/逃逸捕获/跨任务、两 mut 同位、
-// 档②严格转报错与默认 W0501（A1/A2/A4/A5/A8/A9/A10 主要触发点）。
-// 未覆盖：autofix 报告与计数、预算 E0508、A6 装箱报告、纯读重排标注。
+// ---------- 所有权分析 + 自动化解（own.c 全量移植，SPEC §6/§7） ----------
+// autofix 记录（rule/kind/tier）入 Diags severity=2；档② W0501、
+// 严格转 E05xx、预算 E0508；标注 FLAG_AUTOFIX_CLONE/EVAL_FIRST/
+// SYNC_UPGRADE/CELL_CAPTURE 与闭包捕获计划（节点 aux）供 codegen。
+// ctx 位掩码：1 escape、2 spawn、4 defer。
 
 struct PlaceInfo {
     ok: bool,
@@ -4031,6 +4043,11 @@ struct CaptureInfo {
     is_var: bool,
     taken: bool,
     mutated: bool,
+    decl_node: i64,
+    param_conv: i64,
+    mode: String,
+    nested_escape: bool,
+    nested_spawn: bool,
 }
 
 impl Checker {
@@ -4145,7 +4162,8 @@ impl Checker {
     }
 
     mut fn own_var_add(self, take name: String, take ty: String,
-                       is_var: bool, param_conv: i64) -> i64 {
+                       is_var: bool, param_conv: i64,
+                       decl_node: i64) -> i64 {
         let old = self.own_var_idx(name);
         if old >= 0 &&
            self.own_vars[old as usize].scope == self.own_scope {
@@ -4156,6 +4174,9 @@ impl Checker {
             is_var: is_var, scope: self.own_scope, reported: false,
             alias: "".copy(), span_src: "".copy(),
             param_conv: param_conv, active: true,
+            decl_node: decl_node, moved_nodes: [],
+            reported_snapshot: false, reported_alias: false,
+            capture_mode: "".copy(),
         });
         (self.own_vars.len() as i64) - 1
     }
@@ -4230,8 +4251,8 @@ impl Checker {
         self.strict || self.fn_strict
     }
 
-    mut fn own_report_fix(self, rule: String, tier: i64, node: i64,
-                          what: String, msg: String) {
+    mut fn own_report_fix(self, rule: String, kind: String, tier: i64,
+                          node: i64, what: String, msg: String) {
         if !self.own_report_enabled {
             return;
         }
@@ -4242,17 +4263,21 @@ impl Checker {
         }
         self.own_reported.push(key.copy());
         if tier == 2 {
+            self.own_tier2_count += 1;
             if self.own_strict_now() {
                 let code = strict_code_for(rule);
                 let full = "{msg}（档②有成本自动修，严格模式转报错）";
                 self.diag_fix_at(code, node, full.copy(),
-                                 strict_fix_for(rule));
-            } else {
-                let full = "{msg}（档②有成本自动修）";
-                self.diags.add_warning("W0501".copy(), n.file.copy(),
-                                       n.line, n.col, full.copy());
+                                 strict_fix_for(rule, kind));
+                return;
             }
+            let full = "{msg}（档②有成本自动修）";
+            self.diags.add_warning("W0501".copy(), n.file.copy(),
+                                   n.line, n.col, full.copy());
         }
+        self.diags.add_autofix(rule.copy(), kind.copy(), tier,
+                               n.file.copy(), n.line, n.col, n.end_line,
+                               n.end_col, msg.copy());
     }
 
     mut fn own_check_read(self, idx: i64, field: String, node: i64) {
@@ -4298,9 +4323,13 @@ impl Checker {
         let vname = v.name;
         let kind_word = if tier == 1 { " COW " } else { "深" };
         let msg = "{vname} 交出后又被使用，已在交出点插入{kind_word}克隆";
-        self.own_report_fix(rule, tier, node, vname, msg);
+        self.own_report_fix(rule, "clone".copy(), tier, node, vname, msg);
+        for mn in self.own_vars[idx as usize].moved_nodes {
+            self.ast.add_flags(mn, FLAG_AUTOFIX_CLONE);
+        }
         self.own_vars[idx as usize].moved = false;
         self.own_vars[idx as usize].partial = [];
+        self.own_vars[idx as usize].moved_nodes = [];
     }
 
     fn own_span_pos(self, node: i64) -> i64 {
@@ -4315,7 +4344,7 @@ impl Checker {
             if self.own_loops[i as usize] == root &&
                !self.own_loop_reported[i as usize] {
                 self.own_loop_reported[i as usize] = true;
-                self.own_report_fix("A7".copy(), 1, node, root,
+                self.own_report_fix("A7".copy(), "snapshot".copy(), 1, node, root,
                     "迭代时修改容器，已快照迭代（COW 缓冲区共享，写入时复制）".copy());
             }
             i += 1;
@@ -4325,19 +4354,45 @@ impl Checker {
         while i < (self.own_vars.len() as i64) {
             let sv = self.own_vars[i as usize];
             if sv.active && !sv.span_src.is_empty() &&
+               !sv.reported_snapshot &&
                self.own_resolve_alias(sv.span_src) == root {
                 let last = match self.own_last_use.get(sv.name) {
                     Some(v) => v,
                     None => 0,
                 };
                 if last > self.own_span_pos(node) {
+                    self.own_vars[i as usize].reported_snapshot = true;
                     let svname = sv.name;
                     let msg = "只读视图 {svname} 与 {root} 的修改重叠，只读侧已快照（COW）";
-                    self.own_report_fix("A2".copy(), 1, node, svname,
+                    self.own_report_fix("A2".copy(), "snapshot".copy(), 1, node, svname,
                                         msg);
                 }
             }
             i += 1;
+        }
+        self.own_alias_cow_event(root_name, node);
+    }
+
+    mut fn own_alias_cow_event(self, root_name: String, node: i64) {
+        let idx = self.own_var_idx(root_name);
+        if idx < 0 {
+            return;
+        }
+        let v = self.own_vars[idx as usize];
+        if v.alias.is_empty() || v.reported_alias || v.alias == v.name {
+            return;
+        }
+        let last = match self.own_last_use.get(v.alias) {
+            Some(x) => x,
+            None => 0,
+        };
+        if last > self.own_span_pos(node) {
+            self.own_vars[idx as usize].reported_alias = true;
+            let vname = v.name;
+            let alias = v.alias;
+            let msg = "别名 {vname} 首次写入时 COW 克隆，{alias} 不受影响";
+            self.own_report_fix("A2".copy(), "clone".copy(), 1, node,
+                                vname, msg);
         }
     }
 
@@ -4362,17 +4417,32 @@ impl Checker {
         } else {
             self.own_vars[idx as usize].moved = true;
         }
+        if self.own_vars[idx as usize].moved_nodes.len() < 4 {
+            self.own_vars[idx as usize].moved_nodes.push(node);
+        }
     }
 
-    // 快照：moved 标志 + partial 拼接
+    // 快照：state;partial(csv);moved_nodes(csv);reported
     fn own_snapshot(self) -> List<String> {
         var out: List<String> = [];
         for v in self.own_vars {
             var entry = if v.moved { "1".copy() } else { "0".copy() };
+            entry.push_char(';');
+            var first = true;
             for f in v.partial {
-                entry.push_char('|');
+                if !first { entry.push_char(','); }
+                first = false;
                 entry.push_str(f);
             }
+            entry.push_char(';');
+            first = true;
+            for mn in v.moved_nodes {
+                if !first { entry.push_char(','); }
+                first = false;
+                entry.push_str("{mn}");
+            }
+            entry.push_char(';');
+            entry.push_str(if v.reported { "1" } else { "0" });
             out.push(entry.copy());
         }
         out
@@ -4382,17 +4452,25 @@ impl Checker {
         var i: i64 = 0;
         while i < (snap.len() as i64) &&
               i < (self.own_vars.len() as i64) {
-            let entry = snap[i as usize];
-            let parts = split_char(entry, '|');
+            let parts = split_char(snap[i as usize], ';');
             self.own_vars[i as usize].moved =
                 parts.len() > 0 && parts[0] == "1";
             var partial: List<String> = [];
-            var j: i64 = 1;
-            while j < (parts.len() as i64) {
-                partial.push(parts[j as usize].copy());
-                j += 1;
+            if parts.len() > 1 && !parts[1].is_empty() {
+                for f in split_char(parts[1], ',') {
+                    partial.push(f.copy());
+                }
             }
             self.own_vars[i as usize].partial = partial;
+            var moved_nodes: List<i64> = [];
+            if parts.len() > 2 && !parts[2].is_empty() {
+                for t in split_char(parts[2], ',') {
+                    moved_nodes.push(parse_i64_text(t));
+                }
+            }
+            self.own_vars[i as usize].moved_nodes = moved_nodes;
+            self.own_vars[i as usize].reported =
+                parts.len() > 3 && parts[3] == "1";
             i += 1;
         }
     }
@@ -4401,19 +4479,36 @@ impl Checker {
         var i: i64 = 0;
         while i < (snap.len() as i64) &&
               i < (self.own_vars.len() as i64) {
-            let entry = snap[i as usize];
-            let parts = split_char(entry, '|');
+            let parts = split_char(snap[i as usize], ';');
             if parts.len() > 0 && parts[0] == "1" {
-                self.own_vars[i as usize].moved = true;
-            }
-            var j: i64 = 1;
-            while j < (parts.len() as i64) {
-                let f = parts[j as usize];
-                if !str_list_contains(
-                    self.own_vars[i as usize].partial, f) {
-                    self.own_vars[i as usize].partial.push(f.copy());
+                if !self.own_vars[i as usize].moved {
+                    self.own_vars[i as usize].moved = true;
+                    var moved_nodes: List<i64> = [];
+                    if parts.len() > 2 && !parts[2].is_empty() {
+                        for t in split_char(parts[2], ',') {
+                            moved_nodes.push(parse_i64_text(t));
+                        }
+                    }
+                    self.own_vars[i as usize].moved_nodes = moved_nodes;
+                } else if parts.len() > 2 && !parts[2].is_empty() {
+                    for t in split_char(parts[2], ',') {
+                        if self.own_vars[i as usize].moved_nodes.len() < 4 {
+                            self.own_vars[i as usize].moved_nodes.push(
+                                parse_i64_text(t));
+                        }
+                    }
                 }
-                j += 1;
+            }
+            if parts.len() > 1 && !parts[1].is_empty() {
+                for f in split_char(parts[1], ',') {
+                    if !str_list_contains(
+                        self.own_vars[i as usize].partial, f) {
+                        self.own_vars[i as usize].partial.push(f.copy());
+                    }
+                }
+            }
+            if parts.len() > 3 && parts[3] == "1" {
+                self.own_vars[i as usize].reported = true;
             }
             i += 1;
         }
@@ -4430,7 +4525,7 @@ impl Checker {
                 ty = "?".copy();
             }
             let idx = self.own_var_add(self.ast.name(pat).copy(), ty,
-                                       false, -1);
+                                       false, -1, pat);
             if !alias.is_empty() {
                 self.own_vars[idx as usize].alias = alias;
             }
@@ -4467,7 +4562,7 @@ impl Checker {
         let root = place.root;
         let kind_word = if tier == 1 { "COW " } else { "深" };
         let msg = "返回借用别名 {root}，已提升为拥有的值（{kind_word}克隆）";
-        self.own_report_fix("A4".copy(), tier, node, root, msg);
+        self.own_report_fix("A4".copy(), "clone".copy(), tier, node, root, msg);
     }
 
     mut fn own_check_escape_place(self, node: i64) {
@@ -4493,7 +4588,7 @@ impl Checker {
         }
         let root = place.root;
         let msg = "借用别名 {root} 逃逸存入容器/字段，已提升克隆";
-        self.own_report_fix("A9".copy(), tier, node, root, msg);
+        self.own_report_fix("A9".copy(), "clone".copy(), tier, node, root, msg);
     }
 }
 
@@ -4510,12 +4605,15 @@ fn strict_code_for(rule: String) -> String {
     "E0500".copy()
 }
 
-fn strict_fix_for(rule: String) -> String {
+fn strict_fix_for(rule: String, kind: String) -> String {
     if rule == "A5" {
         return "显式 .copy() 后捕获副本，或改借用参数传入（严格模式档②不自动修）".copy();
     }
     if rule == "A6" {
         return "显式写 Shared<T> 包装（严格模式档②不自动修）".copy();
+    }
+    if rule == "A8" && kind == "lock-wrap" {
+        return "显式写 SyncShared<Mutex<T>> 并用 with_lock（严格模式档②不自动修）".copy();
     }
     if rule == "A8" {
         return "显式写 SyncShared<T>（严格模式档②不自动修）".copy();
@@ -4691,6 +4789,51 @@ impl Checker {
         result
     }
 
+    // 纯读根：place 读、len/is_empty、纯读算术/比较（S6 重排）
+    fn pure_read_root(self, node: i64) -> String {
+        if node < 0 {
+            return "".copy();
+        }
+        let place = self.place_info(node);
+        if place.ok {
+            return place.root;
+        }
+        let kind = self.ast.kind(node);
+        if kind == ND_CALL {
+            let callee = self.ast.kid(node, 0);
+            if self.ast.kind(callee) == ND_FIELD_ACCESS &&
+               self.ast.kids(node).len() == 1 &&
+               (self.ast.name(callee) == "len" ||
+                self.ast.name(callee) == "is_empty") {
+                return self.pure_read_root(self.ast.kid(callee, 0));
+            }
+            return "".copy();
+        }
+        if kind == ND_BINARY || kind == ND_UNARY {
+            var root = "".copy();
+            var ok = true;
+            for kid in self.ast.kids(node) {
+                let r = self.pure_read_root(kid);
+                if r.is_empty() {
+                    let k = self.ast.kind(kid);
+                    if k != ND_INT && k != ND_FLOAT && k != ND_BOOL &&
+                       k != ND_CHAR {
+                        ok = false;
+                    }
+                } else if root.is_empty() {
+                    root = r;
+                } else if root != r {
+                    ok = false;
+                }
+            }
+            if ok {
+                return root;
+            }
+            return "".copy();
+        }
+        "".copy()
+    }
+
     mut fn own_visit_call(self, node: i64) {
         let callee = self.ast.kid(node, 0);
         let convs = self.own_call_convs(node);
@@ -4711,13 +4854,13 @@ impl Checker {
                (convs.self_conv == 1 || method == "with_lock" ||
                 method == "with_read" || method == "with_write") {
                 let msg = "SyncShared 可变访问 {method} 已锁包装（锁点为本次访问）";
-                self.own_report_fix("A8".copy(), 2, node, method, msg);
+                self.own_report_fix("A8".copy(), "lock-wrap".copy(), 2, node, method, msg);
             }
             if (base == "Mutex" && method == "with_lock") ||
                (base == "RwLock" &&
                 (method == "with_read" || method == "with_write")) {
                 let msg = "{base}.{method} 已锁包装（锁点为闭包调用）";
-                self.own_report_fix("A8".copy(), 2, node, method, msg);
+                self.own_report_fix("A8".copy(), "lock-wrap".copy(), 2, node, method, msg);
             }
             if (method == "send" || method == "try_send") &&
                self.ast.kids(node).len() > 1 {
@@ -4725,7 +4868,8 @@ impl Checker {
                 let sent_ty = self.ast.ty(sent);
                 let sb = ty_base(sent_ty);
                 if sb == "Shared" {
-                    self.own_report_fix("A8".copy(), 2, node,
+                    self.ast.add_flags(sent, FLAG_SYNC_UPGRADE);
+                    self.own_report_fix("A8".copy(), "shared".copy(), 2, node,
                         "send".copy(),
                         "经 channel 发送 Shared，已原地升级 SyncShared".copy());
                 } else if self.clone_tier(sent_ty, 0) == 3 &&
@@ -4748,32 +4892,81 @@ impl Checker {
             pconvs.push(convs.arg_convs[(ai - 1) as usize]);
             ai += 1;
         }
-        // 冲突：两 mut 同位 E0503；mut/borrow 同位档②快照
+        // 冲突检查（own.c check_call_conflicts）：纯读重排、两 mut
+        // 同位 E0503/不相交字段拆分、mut/borrow 两阶段/快照/拆分、
+        // take/borrow 克隆交出。
         var i: i64 = 0;
         while i < (nodes.len() as i64) {
             var j = i + 1;
             while j < (nodes.len() as i64) {
+                let ca = pconvs[i as usize];
+                let cb = pconvs[j as usize];
                 let pa = self.place_info(nodes[i as usize]);
                 let pb = self.place_info(nodes[j as usize]);
-                if pa.ok && pb.ok {
+                var handled = false;
+                // 纯读 vs mut 同根：求值重排（接收者 mut 除外）
+                var mut_idx: i64 = -1;
+                var pure_idx: i64 = -1;
+                if ca == 1 && pa.ok { mut_idx = i; }
+                if cb == 1 && pb.ok { mut_idx = j; }
+                if ca == 0 && !self.pure_read_root(nodes[i as usize]).is_empty() {
+                    pure_idx = i;
+                }
+                if cb == 0 && !self.pure_read_root(nodes[j as usize]).is_empty() {
+                    pure_idx = j;
+                }
+                if mut_idx >= 0 && pure_idx >= 0 && mut_idx != pure_idx &&
+                   !(i == 0 && receiver_mut) {
+                    let mut_place = self.place_info(nodes[mut_idx as usize]);
+                    let pure_root = self.pure_read_root(
+                        nodes[pure_idx as usize]);
+                    if self.clone_tier(
+                           self.ast.ty(nodes[pure_idx as usize]), 0) == 0 &&
+                       self.own_resolve_alias(mut_place.root) ==
+                           self.own_resolve_alias(pure_root) {
+                        self.ast.add_flags(nodes[pure_idx as usize],
+                                           FLAG_EVAL_FIRST);
+                        let mroot = mut_place.root;
+                        let msg = "纯字段读与 mut 借用同根 {mroot} 冲突，已求值重排（只读侧先求值）";
+                        self.own_report_fix("A2".copy(),
+                            "borrow-shrink".copy(), 1, node, mroot, msg);
+                        handled = true;
+                    }
+                }
+                if !handled && pa.ok && pb.ok {
                     let ra = self.own_resolve_alias(pa.root);
                     let rb = self.own_resolve_alias(pb.root);
                     if ra == rb {
-                        let ca = pconvs[i as usize];
-                        let cb = pconvs[j as usize];
                         let same_field = pa.field == pb.field;
-                        if ca == 1 && cb == 1 && same_field {
-                            if self.own_report_enabled {
-                                let msg = "两个 mut 借用同一位置 {ra}，两处改动无法自动决定可见性";
-                                self.diag_fix_at("E0503".copy(), node,
-                                    msg.copy(),
-                                    "拆成两次调用，或把一侧改为借用参数".copy());
+                        if ca == 1 && cb == 1 {
+                            if same_field {
+                                let n = self.ast.nodes[node as usize];
+                                let key = "A3:{n.file}:{n.line}:{n.col}:{ra}";
+                                if self.own_report_enabled &&
+                                   !str_list_contains(self.own_reported, key) {
+                                    self.own_reported.push(key.copy());
+                                    let dot = if pa.field.is_empty() {
+                                        "".copy()
+                                    } else {
+                                        ".".copy()
+                                    };
+                                    let msg = "两个 mut 借用同一位置 {ra}{dot}，两处改动无法自动决定可见性";
+                                    self.diag_fix_at("E0503".copy(), node,
+                                        msg.copy(),
+                                        "拆成两次调用，或把一侧改为借用参数".copy());
+                                }
+                            } else {
+                                let fa = pa.field;
+                                let fb = pb.field;
+                                let msg = "同根不相交字段 {ra}.{fa} 与 {rb}.{fb} 并行 mut 借用，已字段拆分";
+                                self.own_report_fix("A3".copy(),
+                                    "borrow-shrink".copy(), 1, node, ra, msg);
                             }
                         } else if (ca == 1 && cb == 0) ||
                                   (ca == 0 && cb == 1) {
                             if i == 0 && receiver_mut {
-                                self.own_report_fix("A2".copy(), 1,
-                                    node, ra,
+                                self.own_report_fix("A2".copy(),
+                                    "borrow-shrink".copy(), 1, node, ra,
                                     "接收者 mut 借用与参数只读借用同根，已两阶段借用（参数先求值）".copy());
                             } else if same_field {
                                 let borrow_node = if ca == 0 {
@@ -4784,11 +4977,29 @@ impl Checker {
                                 let tier = self.clone_tier(
                                     self.ast.ty(borrow_node), 0);
                                 if tier == 1 || tier == 2 {
+                                    self.ast.add_flags(borrow_node,
+                                        FLAG_AUTOFIX_CLONE);
                                     let msg = "只读借用与 mut 借用同根 {ra} 重叠，只读侧已快照克隆";
                                     self.own_report_fix("A2".copy(),
-                                        tier, node, ra, msg);
+                                        "snapshot".copy(), tier, node, ra, msg);
                                 }
+                            } else {
+                                self.own_report_fix("A2".copy(),
+                                    "borrow-shrink".copy(), 1, node, ra,
+                                    "同根不相交字段借用重叠，已字段拆分".copy());
                             }
+                        } else if (ca == 2 && cb == 0) ||
+                                  (ca == 0 && cb == 2) {
+                            let take_node = if ca == 2 {
+                                nodes[i as usize]
+                            } else {
+                                nodes[j as usize]
+                            };
+                            self.ast.add_flags(take_node,
+                                               FLAG_AUTOFIX_CLONE);
+                            let msg = "take 与只读借用同根 {ra} 同调用，已克隆交出值、借用读原值";
+                            self.own_report_fix("A2".copy(),
+                                "clone".copy(), 1, node, ra, msg);
                         }
                     }
                 }
@@ -4834,7 +5045,7 @@ impl Checker {
 // 闭包捕获扫描与 own 遍历
 impl Checker {
     mut fn cap_scan(self, node: i64, mut bound: List<String>,
-                    mut caps: List<CaptureInfo>) {
+                    mut caps: List<CaptureInfo>, ctx: i64) {
         if node < 0 {
             return;
         }
@@ -4842,17 +5053,17 @@ impl Checker {
         if kind == ND_PATH {
             let name = self.ast.name(node);
             if !str_contains(name, ".") {
-                self.cap_add(name, bound, caps, false, false);
+                self.cap_add(name, bound, caps, false, false, ctx);
             }
             return;
         }
         if kind == ND_FIELD_ACCESS {
             let place = self.place_info(node);
             if place.ok {
-                self.cap_add(place.root, bound, caps, false, false);
+                self.cap_add(place.root, bound, caps, false, false, ctx);
                 return;
             }
-            self.cap_scan(self.ast.kid(node, 0), bound, caps);
+            self.cap_scan(self.ast.kid(node, 0), bound, caps, 0);
             return;
         }
         if kind == ND_CLOSURE {
@@ -4864,7 +5075,7 @@ impl Checker {
             }
             let body = self.ast.kid(
                 node, (self.ast.kids(node).len() as i64) - 1);
-            self.cap_scan(body, inner_bound, caps);
+            self.cap_scan(body, inner_bound, caps, ctx);
             return;
         }
         if kind == ND_CALL {
@@ -4873,31 +5084,37 @@ impl Checker {
             if self.ast.kind(callee) == ND_FIELD_ACCESS {
                 let obj = self.ast.kid(callee, 0);
                 let place = self.place_info(obj);
-                if place.ok {
+                if place.ok && !convs.is_module {
                     self.cap_add(place.root, bound, caps,
                                  convs.self_conv == 2,
-                                 convs.self_conv == 1);
-                } else {
-                    self.cap_scan(obj, bound, caps);
+                                 convs.self_conv == 1, 0);
+                } else if !convs.is_module {
+                    self.cap_scan(obj, bound, caps, 0);
                 }
             } else if self.ast.kind(callee) == ND_PATH {
                 let name = self.ast.name(callee);
                 if !str_contains(name, ".") {
-                    self.cap_add(name, bound, caps, false, false);
+                    self.cap_add(name, bound, caps, false, false, 0);
                 }
             } else {
-                self.cap_scan(callee, bound, caps);
+                self.cap_scan(callee, bound, caps, 0);
             }
             var i: i64 = 1;
             while i < (self.ast.kids(node).len() as i64) {
                 let arg = self.ast.kid(node, i);
                 let conv = convs.arg_convs[(i - 1) as usize];
+                var actx: i64 = 0;
+                if convs.is_spawn && i == 1 {
+                    actx = 2;
+                } else if conv == 2 {
+                    actx = 1;
+                }
                 let place = self.place_info(arg);
                 if place.ok {
                     self.cap_add(place.root, bound, caps, conv == 2,
-                                 conv == 1);
+                                 conv == 1, actx);
                 } else {
-                    self.cap_scan(arg, bound, caps);
+                    self.cap_scan(arg, bound, caps, actx);
                 }
                 i += 1;
             }
@@ -4908,7 +5125,7 @@ impl Checker {
             var i: i64 = 1;
             while i < (kids.len() as i64) {
                 if self.ast.kind(kids[i as usize]) != ND_TYPE {
-                    self.cap_scan(kids[i as usize], bound, caps);
+                    self.cap_scan(kids[i as usize], bound, caps, 0);
                 }
                 i += 1;
             }
@@ -4916,14 +5133,14 @@ impl Checker {
             return;
         }
         if kind == ND_FOR {
-            self.cap_scan(self.ast.kid(node, 1), bound, caps);
+            self.cap_scan(self.ast.kid(node, 1), bound, caps, 0);
             var inner_bound = bound.copy();
             self.cap_bind_pattern(self.ast.kid(node, 0), inner_bound);
-            self.cap_scan(self.ast.kid(node, 2), inner_bound, caps);
+            self.cap_scan(self.ast.kid(node, 2), inner_bound, caps, 0);
             return;
         }
         if kind == ND_MATCH {
-            self.cap_scan(self.ast.kid(node, 0), bound, caps);
+            self.cap_scan(self.ast.kid(node, 0), bound, caps, 0);
             var i: i64 = 1;
             let kids = self.ast.kids(node);
             while i < (kids.len() as i64) {
@@ -4934,7 +5151,8 @@ impl Checker {
                 var j: i64 = 1;
                 let akids = self.ast.kids(arm);
                 while j < (akids.len() as i64) {
-                    self.cap_scan(akids[j as usize], inner_bound, caps);
+                    self.cap_scan(akids[j as usize], inner_bound, caps,
+                                  ctx);
                     j += 1;
                 }
                 i += 1;
@@ -4943,13 +5161,54 @@ impl Checker {
         }
         if kind == ND_ASSIGN {
             let place_node = self.ast.kid(node, 0);
-            self.cap_scan(self.ast.kid(node, 1), bound, caps);
             let place = self.place_info(place_node);
-            if place.ok {
-                self.cap_add(place.root, bound, caps, false, true);
+            let rctx = if place.ok && !place.field.is_empty() {
+                1
             } else {
-                self.cap_scan(place_node, bound, caps);
+                0
+            };
+            self.cap_scan(self.ast.kid(node, 1), bound, caps, rctx);
+            if place.ok {
+                self.cap_add(place.root, bound, caps, false, true, 0);
+            } else {
+                self.cap_scan(place_node, bound, caps, 0);
             }
+            return;
+        }
+        if kind == ND_RETURN {
+            if self.ast.kids(node).len() > 0 {
+                self.cap_scan(self.ast.kid(node, 0), bound, caps, 1);
+            }
+            return;
+        }
+        if kind == ND_STRUCT_LIT {
+            for kid in self.ast.kids(node) {
+                if self.ast.kind(kid) == ND_FIELD_INIT &&
+                   self.ast.kids(kid).len() > 0 {
+                    self.cap_scan(self.ast.kid(kid, 0), bound, caps, 1);
+                }
+            }
+            return;
+        }
+        if kind == ND_LIST_LIT || kind == ND_TUPLE_LIT {
+            for kid in self.ast.kids(node) {
+                self.cap_scan(kid, bound, caps, 1);
+            }
+            return;
+        }
+        if kind == ND_BLOCK {
+            for kid in self.ast.kids(node) {
+                if self.ast.kind(kid) == ND_EXPR_STMT &&
+                   (self.ast.flags(kid) & FLAG_TAIL) != 0 {
+                    self.cap_scan(self.ast.kid(kid, 0), bound, caps, ctx);
+                } else {
+                    self.cap_scan(kid, bound, caps, 0);
+                }
+            }
+            return;
+        }
+        if kind == ND_DEFER {
+            self.cap_scan(self.ast.kid(node, 0), bound, caps, 0);
             return;
         }
         for kid in self.ast.kids(node) {
@@ -4958,13 +5217,13 @@ impl Checker {
                k == ND_GENERIC || k == ND_EFFECT || k == ND_ATTR {
                 continue;
             }
-            self.cap_scan(kid, bound, caps);
+            self.cap_scan(kid, bound, caps, ctx);
         }
     }
 
     mut fn cap_add(self, name: String, bound: List<String>,
                    mut caps: List<CaptureInfo>, taken: bool,
-                   mutated: bool) {
+                   mutated: bool, ctx: i64) {
         if str_list_contains(bound, name) {
             return;
         }
@@ -4977,9 +5236,18 @@ impl Checker {
                 if mutated {
                     caps[i as usize].mutated = true;
                 }
+                if (ctx & 1) != 0 {
+                    caps[i as usize].nested_escape = true;
+                }
+                if (ctx & 2) != 0 {
+                    caps[i as usize].nested_spawn = true;
+                }
                 return;
             }
             i += 1;
+        }
+        if caps.len() >= 32 {
+            return;
         }
         let idx = self.own_var_idx(name);
         if idx < 0 {
@@ -4988,7 +5256,10 @@ impl Checker {
         let v = self.own_vars[idx as usize];
         caps.push(CaptureInfo {
             name: name.copy(), ty: v.ty.copy(), is_var: v.is_var,
-            taken: taken, mutated: mutated,
+            taken: taken, mutated: mutated, decl_node: v.decl_node,
+            param_conv: v.param_conv, mode: "".copy(),
+            nested_escape: (ctx & 1) != 0,
+            nested_spawn: (ctx & 2) != 0,
         });
     }
 
@@ -5007,7 +5278,7 @@ impl Checker {
         }
     }
 
-    // name 在当前函数体中是否逃逸/跨任务（let 闭包值用）
+    // name 在当前函数体中的逃逸/跨任务位掩码（let 闭包值用）
     fn own_usage_ctx(self, name: String) -> i64 {
         if self.own_cur_body < 0 {
             return 0;
@@ -5036,11 +5307,8 @@ impl Checker {
                 } else if conv == 2 {
                     actx = 1;
                 }
-                let sub = self.usage_ctx_scan(
-                    self.ast.kid(node, i), name, actx);
-                if sub > found {
-                    found = sub;
-                }
+                found = found |
+                    self.usage_ctx_scan(self.ast.kid(node, i), name, actx);
                 i += 1;
             }
             return found;
@@ -5052,10 +5320,7 @@ impl Checker {
            kind == ND_TUPLE_LIT {
             var found: i64 = 0;
             for kid in self.ast.kids(node) {
-                let sub = self.usage_ctx_scan(kid, name, 1);
-                if sub > found {
-                    found = sub;
-                }
+                found = found | self.usage_ctx_scan(kid, name, 1);
             }
             return found;
         }
@@ -5078,10 +5343,7 @@ impl Checker {
                 } else {
                     0
                 };
-                let sub = self.usage_ctx_scan(kid, name, actx);
-                if sub > found {
-                    found = sub;
-                }
+                found = found | self.usage_ctx_scan(kid, name, actx);
             }
             return found;
         }
@@ -5092,17 +5354,14 @@ impl Checker {
                k == ND_GENERIC || k == ND_EFFECT || k == ND_ATTR {
                 continue;
             }
-            let sub = self.usage_ctx_scan(kid, name, ctx);
-            if sub > found {
-                found = sub;
-            }
+            found = found | self.usage_ctx_scan(kid, name, ctx);
         }
         found
     }
 
     mut fn own_analyze_closure(self, node: i64, ctx: i64) {
-        let spawn = ctx == 2;
-        let escape = ctx == 1 || spawn;
+        let spawn = (ctx & 2) != 0;
+        let escape = (ctx & 1) != 0 || spawn;
         var bound: List<String> = [];
         for kid in self.ast.kids(node) {
             if self.ast.kind(kid) == ND_PARAM {
@@ -5112,8 +5371,17 @@ impl Checker {
         let body = self.ast.kid(
             node, (self.ast.kids(node).len() as i64) - 1);
         var caps: List<CaptureInfo> = [];
-        self.cap_scan(body, bound, caps);
-        for cap in caps {
+        // 尾/return 逃逸出闭包
+        self.cap_scan(body, bound, caps, 1);
+        let cid = self.own_closure_counter;
+        self.own_closure_counter += 1;
+        var plan = "{cid}\n";
+        for line in self.own_dict_lines {
+            plan.push_str(line);
+        }
+        var ci: i64 = 0;
+        while ci < (caps.len() as i64) {
+            let cap = caps[ci as usize];
             let idx = self.own_var_idx(cap.name);
             if idx >= 0 {
                 self.own_check_read(idx, "".copy(), node);
@@ -5132,6 +5400,7 @@ impl Checker {
                            base != "Scope";
             let cname = cap.name;
             let cty = cap.ty;
+            var mode = "clone".copy();
             if spawn {
                 if resource {
                     if self.own_report_enabled {
@@ -5141,26 +5410,35 @@ impl Checker {
                             "改用 SyncShared<Mutex<T>> 共享，或在 spawn 前完成使用".copy());
                     }
                 } else if is_shared {
+                    mode = "sync-shared".copy();
                     let msg = "跨任务捕获 Shared {cname}，已原地升级 SyncShared（原子计数+锁）";
-                    self.own_report_fix("A8".copy(), 2, node, cname,
-                                        msg);
+                    self.own_report_fix("A8".copy(), "shared".copy(), 2,
+                                        node, cname, msg);
                 } else if is_sync || is_sender || sync_handle ||
                           base == "Receiver" || base == "JoinHandle" ||
                           base == "Scope" {
                     // 句柄捕获：无后续使用则移动（关闭 channel 等）
-                    if idx >= 0 && self.own_cur_body >= 0 &&
+                    let handle = is_sender || sync_handle ||
+                                 base == "Receiver" ||
+                                 base == "JoinHandle" || base == "Scope";
+                    if handle && self.own_cur_body >= 0 &&
                        self.uses_after(self.own_cur_body, cname,
                                        node) == 0 {
-                        self.own_vars[idx as usize].moved = true;
+                        mode = "move".copy();
+                        if idx >= 0 {
+                            self.own_vars[idx as usize].moved = true;
+                        }
                     }
                 } else if cap.is_var {
+                    mode = "shared-mutex".copy();
                     let msg = "跨任务捕获可变变量 {cname}，已包装共享单元+锁（锁点为闭包调用）";
-                    self.own_report_fix("A8".copy(), 2, node, cname,
-                                        msg);
+                    self.own_report_fix("A8".copy(), "lock-wrap".copy(),
+                                        2, node, cname, msg);
                 } else if tier != 0 {
+                    mode = "clone-sync".copy();
                     let msg = "跨任务捕获不可变值 {cname}，已升级 SyncShared 快照";
-                    self.own_report_fix("A8".copy(), 2, node, cname,
-                                        msg);
+                    self.own_report_fix("A8".copy(), "shared".copy(), 2,
+                                        node, cname, msg);
                 }
             } else if escape {
                 if resource {
@@ -5171,9 +5449,10 @@ impl Checker {
                             "先 let g = Shared.new(资源) 再捕获，或改参数传入".copy());
                     }
                 } else if cap.is_var {
+                    mode = "shared-cell".copy();
                     let msg = "逃逸闭包捕获 var {cname}，已改共享单元（闭包内改动外部可见）";
-                    self.own_report_fix("A5".copy(), 2, node, cname,
-                                        msg);
+                    self.own_report_fix("A5".copy(), "shared".copy(), 2,
+                                        node, cname, msg);
                 } else {
                     var ctier: i64 = 2;
                     if tier == 0 || is_shared || is_sync || is_sender ||
@@ -5183,23 +5462,36 @@ impl Checker {
                         ctier = 1;
                     }
                     let msg = "逃逸闭包克隆捕获 {cname}";
-                    self.own_report_fix("A5".copy(), ctier, node,
-                                        cname, msg);
+                    self.own_report_fix("A5".copy(), "clone".copy(),
+                                        ctier, node, cname, msg);
                 }
             } else {
+                mode = "borrow".copy();
                 let msg = "不逃逸闭包借捕获 {cname}";
-                self.own_report_fix("A5".copy(), 1, node, cname, msg);
+                self.own_report_fix("A5".copy(), "borrow-shrink".copy(),
+                                    1, node, cname, msg);
                 if resource && cap.taken && self.own_report_enabled {
                     let msg2 = "借捕获资源 {cname} 在闭包内被交出，重复调用将双消费";
                     self.diag_fix_at("E0501".copy(), node, msg2.copy(),
                         "在闭包外完成消费，或改 take 参数传入".copy());
                 }
             }
+            caps[ci as usize].mode = mode.copy();
+            if (mode == "shared-cell" || mode == "shared-mutex") &&
+               cap.decl_node >= 0 {
+                self.ast.add_flags(cap.decl_node, FLAG_CELL_CAPTURE);
+                if mode == "shared-mutex" {
+                    self.ast.add_flags(cap.decl_node, FLAG_CELL_MUTEX);
+                }
+            }
             if cap.mutated {
                 self.own_mutation_event(cname, node);
             }
+            plan.push_str("cap\t{cname}\t{mode}\t{cty}\n");
+            ci += 1;
         }
-        // 分析闭包体：参数 + 捕获绑定
+        self.ast.set_aux(node, plan);
+        // 分析闭包体：参数 + 捕获绑定（按 mode 调整约定/类型）
         let save_len = self.own_vars.len() as i64;
         let save_scope = self.own_scope;
         self.own_scope += 1;
@@ -5221,12 +5513,30 @@ impl Checker {
                 let _ = self.own_var_add(self.ast.name(kid).copy(),
                                          pty,
                                          (self.ast.flags(kid) &
-                                          FLAG_MUT) != 0, conv);
+                                          FLAG_MUT) != 0, conv, kid);
             }
         }
         for cap in caps {
-            let _ = self.own_var_add(cap.name.copy(), cap.ty.copy(),
-                                     cap.is_var, -1);
+            var vty = cap.ty.copy();
+            var conv: i64 = -1;
+            var is_var = cap.is_var;
+            if cap.mode == "borrow" {
+                conv = if cap.mutated { 1 } else { 0 };
+                is_var = cap.mutated;
+            } else if cap.mode == "shared-cell" ||
+                      cap.mode == "shared-mutex" {
+                conv = 1;
+                is_var = true;
+            } else if cap.mode == "sync-shared" {
+                let inner = ty_arg(cap.ty, 0);
+                vty = "SyncShared<{inner}>";
+                is_var = false;
+            } else {
+                is_var = false;
+            }
+            let cidx = self.own_var_add(cap.name.copy(), vty, is_var,
+                                        conv, cap.decl_node);
+            self.own_vars[cidx as usize].capture_mode = cap.mode.copy();
         }
         if self.ast.kind(body) == ND_BLOCK {
             self.own_visit_block(body, true, 1);
@@ -5551,7 +5861,7 @@ impl Checker {
                     ty = "?".copy();
                 }
                 let idx = self.own_var_add(self.ast.name(pat).copy(),
-                                           ty, is_var, -1);
+                                           ty, is_var, -1, node);
                 if init >= 0 {
                     let place = self.place_info(init);
                     if place.ok &&
@@ -5645,7 +5955,7 @@ impl Checker {
                 self.own_check_escape_place(rhs);
                 let pobj = self.ast.kid(place_node, 0);
                 if ty_base(self.ast.ty(pobj)) == "SyncShared" {
-                    self.own_report_fix("A8".copy(), 2, place_node,
+                    self.own_report_fix("A8".copy(), "lock-wrap".copy(), 2, place_node,
                         place.root,
                         "SyncShared 字段写入已锁包装（锁点为本次写入）".copy());
                 }
@@ -5666,7 +5976,8 @@ impl Checker {
             return;
         }
         if kind == ND_DEFER {
-            self.own_visit_expr(self.ast.kid(node, 0), false, 0);
+            // defer 注册时借捕获、块尾求值：闭包不逃逸
+            self.own_visit_expr(self.ast.kid(node, 0), false, 4);
             return;
         }
         if kind == ND_EXPR_STMT {
@@ -5689,7 +6000,7 @@ impl Checker {
                 if tail_return {
                     self.own_check_return_place(expr);
                 }
-                let ectx = if tail_return { 1 } else { ctx };
+                let ectx = if tail_return { ctx | 1 } else { ctx };
                 self.own_visit_expr(expr, tail_return, ectx);
             } else {
                 self.own_visit_stmt(kid);
@@ -5748,6 +6059,33 @@ impl Checker {
                 self.own_generics.push(self.ast.name(kid).copy());
             }
         }
+        self.own_dict_lines = [];
+        if impl_id >= 0 {
+            for kid in self.ast.kids(impl_id) {
+                if self.ast.kind(kid) == ND_GENERIC {
+                    for bk in self.ast.kids(kid) {
+                        if self.ast.kind(bk) == ND_TYPE {
+                            let gname = self.ast.name(kid);
+                            let bound = self.ast.name(bk);
+                            self.own_dict_lines.push(
+                                "dict\t{gname}\t{bound}\n");
+                        }
+                    }
+                }
+            }
+        }
+        for kid in self.ast.kids(fn_id) {
+            if self.ast.kind(kid) == ND_GENERIC {
+                for bk in self.ast.kids(kid) {
+                    if self.ast.kind(bk) == ND_TYPE {
+                        let gname = self.ast.name(kid);
+                        let bound = self.ast.name(bk);
+                        self.own_dict_lines.push(
+                            "dict\t{gname}\t{bound}\n");
+                    }
+                }
+            }
+        }
         self.own_vars = [];
         self.own_last_use = Map.new();
         self.own_last_use_walk(body);
@@ -5774,7 +6112,7 @@ impl Checker {
             if (self.ast.flags(kid) & FLAG_MUT) != 0 { conv = 1; }
             else if (self.ast.flags(kid) & FLAG_TAKE) != 0 { conv = 2; }
             let _ = self.own_var_add(pname.copy(), pty,
-                (self.ast.flags(kid) & FLAG_MUT) != 0, conv);
+                (self.ast.flags(kid) & FLAG_MUT) != 0, conv, kid);
         }
         self.own_cur_body = body;
         self.own_visit_block(body, true, 1);
@@ -5831,6 +6169,14 @@ impl Checker {
                 }
             }
         }
+        if self.own_budget >= 0 &&
+           self.own_tier2_count > self.own_budget {
+            let count = self.own_tier2_count;
+            let budget = self.own_budget;
+            let msg = "档②自动修 {count} 处，超过预算 {budget}";
+            self.diag_fix_at("E0508".copy(), module_id, msg.copy(),
+                "显式写 .copy() 降低档②处数，或调高 --autofix-budget".copy());
+        }
     }
 
     mut fn own_check_recursive(self, decl: i64) {
@@ -5868,7 +6214,88 @@ impl Checker {
                         }
                     }
                 }
+                if ty_mentions_base(fty, base) {
+                    let fb = ty_base(fty);
+                    if fty == base &&
+                       self.ast.kind(decl) == ND_STRUCT {
+                        // 直接自包含已在 checker 报 E0405
+                    } else if contains_unboxed_self(fty, base) {
+                        let msg = "递归类型 {base} 的字段 {fty} 已自动堆装箱";
+                        self.own_report_fix("A6".copy(), "box".copy(),
+                                            1, f, base, msg);
+                    } else if fb == "List" || fb == "Map" ||
+                              fb == "Set" || fb == "Deque" {
+                        let msg = "递归类型 {base} 经容器 {fb} 间接持有，已自动装箱";
+                        self.own_report_fix("A6".copy(), "box".copy(),
+                                            1, f, base, msg);
+                    }
+                }
             }
         }
     }
+}
+
+fn ty_mentions_base(ty: String, base: String) -> bool {
+    let cs = ty.chars().collect();
+    var i: i64 = 0;
+    while i < (cs.len() as i64) {
+        let c = cs[i as usize];
+        if is_upper_c(c) || is_lower_c(c) || c == '_' {
+            var ident = "".copy();
+            while i < (cs.len() as i64) {
+                let d = cs[i as usize];
+                if is_upper_c(d) || is_lower_c(d) || is_digit_c(d) ||
+                   d == '_' {
+                    ident.push_char(d);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if ident == base {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+// 字段类型是否无堆间接地到达 base（Option/Result/tuple 为值容器）
+fn contains_unboxed_self(ty: String, base: String) -> bool {
+    if ty == base {
+        return true;
+    }
+    let fb = ty_base(ty);
+    if fb == "List" || fb == "Map" || fb == "Set" || fb == "Deque" ||
+       fb == "Shared" || fb == "SyncShared" || fb == "Weak" ||
+       fb == "Span" || fb == "Channel" || fb == "Sender" ||
+       fb == "Receiver" {
+        return false;
+    }
+    if str_starts_with(ty, "fn(") || str_starts_with(ty, "dyn ") {
+        return false;
+    }
+    if fb == "Option" || fb == "Result" {
+        var i: i64 = 0;
+        while i < 2 {
+            let arg = ty_arg(ty, i);
+            if !arg.is_empty() && contains_unboxed_self(arg, base) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    let cs = ty.chars().collect();
+    if cs.len() > 0 && cs[0] == '(' {
+        for elem in tuple_elems(ty) {
+            if contains_unboxed_self(elem, base) {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
 }

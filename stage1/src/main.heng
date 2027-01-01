@@ -48,7 +48,7 @@ fn dump_tokens(toks: List<Token>) {
 }
 
 fn usage() {
-    io.eprintln("usage: heng1 <check> [--diagnostics=json] [--strict-ownership] [--dump-ast] [--dump-tokens] <file.heng>");
+    io.eprintln("usage: heng1 <check> [--diagnostics=json] [--report-autofix] [--strict-ownership] [--autofix-budget=N] [--dump-ast] [--dump-tokens] <file.heng>");
     io.eprintln("       heng1 --version");
 }
 
@@ -62,6 +62,8 @@ fn main() !io !alloc {
     var file = "";
     var json = false;
     var strict = false;
+    var report_autofix = false;
+    var budget: i64 = -1;
     var dump_ast = false;
     var dump_tok = false;
     var i: i64 = 1;
@@ -71,6 +73,10 @@ fn main() !io !alloc {
             json = true;
         } else if a == "--strict-ownership" {
             strict = true;
+        } else if a == "--report-autofix" {
+            report_autofix = true;
+        } else if str_starts_with(a, "--autofix-budget=") {
+            budget = parse_i64_text(str_after(a, 17));
         } else if a == "--dump-ast" {
             dump_ast = true;
         } else if a == "--dump-tokens" {
@@ -98,7 +104,7 @@ fn main() !io !alloc {
             process.exit(2);
         }
     }
-    let code = run_check(file, src, json, strict, dump_ast, dump_tok);
+    let code = run_check(file, src, json, strict, dump_ast, dump_tok, report_autofix, budget);
     if code != 0 {
         process.exit(code);
     }
@@ -107,7 +113,8 @@ fn main() !io !alloc {
 // 全流水线（对齐 seed driver compile_front）：
 // parse -> std 合并 -> resolve -> check -> own-core，逐段短路。
 fn run_check(file: String, src: String, json: bool, strict: bool,
-             dump_ast: bool, dump_tok: bool) -> i64 {
+             dump_ast: bool, dump_tok: bool, report_autofix: bool,
+             budget: i64) -> i64 {
     if dump_tok {
         let lexed = lex_source(file.copy(), src.copy());
         dump_tokens(lexed.toks);
@@ -132,6 +139,7 @@ fn run_check(file: String, src: String, json: bool, strict: bool,
         print_ast(ast, mod_id, 0);
     }
     var checker = checker_new(ast, diags, strict, file.copy());
+    checker.own_budget = budget;
     if !checker.diags.has_errors() {
         checker.resolve_module(mod_id);
         if !checker.diags.has_errors() {
@@ -142,9 +150,17 @@ fn run_check(file: String, src: String, json: bool, strict: bool,
         }
     }
     if json {
-        print_diags_json(checker.diags);
+        print_diags_json(checker.diags, report_autofix);
     } else {
-        print_diags_human(checker.diags, file, src);
+        print_diags_human(checker.diags, file, src, report_autofix);
+        if !report_autofix {
+            let n = checker.diags.autofix_count(0);
+            if n > 0 {
+                let t1 = checker.diags.autofix_count(1);
+                let t2 = checker.diags.autofix_count(2);
+                io.eprintln("autofix: {n} 处自动修（档① {t1}，档② {t2}）；--report-autofix 查看详情");
+            }
+        }
     }
     if checker.diags.has_errors() { 1 } else { 0 }
 }

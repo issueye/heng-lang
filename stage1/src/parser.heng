@@ -65,6 +65,11 @@ const FLAG_TAKE: i64 = 4;
 const FLAG_UNSAFE: i64 = 8;
 const FLAG_TAIL: i64 = 16;
 const FLAG_VAR: i64 = 32;
+const FLAG_AUTOFIX_CLONE: i64 = 64;
+const FLAG_CELL_CAPTURE: i64 = 128;
+const FLAG_EVAL_FIRST: i64 = 256;
+const FLAG_SYNC_UPGRADE: i64 = 512;
+const FLAG_CELL_MUTEX: i64 = 1024;
 const FLAG_EXTERN: i64 = 2048;
 
 fn node_kind_name(kind: i64) -> String {
