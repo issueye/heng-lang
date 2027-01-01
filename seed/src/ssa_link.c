@@ -395,6 +395,105 @@ static size_t align_up(size_t v, size_t a) {
     return a <= 1 ? v : (v + a - 1) & ~(a - 1);
 }
 
+
+/* ---- incremental per-function blob cache (M3-b batch 5) ----
+   Key: hg_ssa_fn_hash(fn, target) (includes backend version seed).
+   Dir: $HENG_FAST_CACHE or ~/.cache/heng/fast/<target>;
+   HENG_FAST_NO_CACHE=1 disables; HENG_FAST_CACHE_STATS=1 reports
+   hits/misses to stderr. Format: magic HGB1, u64 hash, u32 len,
+   u32 nrelocs, code bytes, then relocs {u32 off, u32 kind,
+   i64 addend, u32 symlen, sym bytes}. Corrupt/short files are
+   treated as misses and overwritten. */
+static int g_cache_hits, g_cache_misses;
+
+static void cache_dir(int target, char *buf, size_t cap) {
+    const char *env = getenv("HENG_FAST_CACHE");
+    if (env && *env) {
+        snprintf(buf, cap, "%s/%s", env, target ? "aarch64" : "x86_64");
+        return;
+    }
+    const char *home = getenv("HOME");
+    snprintf(buf, cap, "%s/.cache/heng/fast/%s", home ? home : "/tmp",
+             target ? "aarch64" : "x86_64");
+}
+static void mkdir_p(const char *path) {
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(tmp, 0777); *p = '/'; }
+    }
+    mkdir(tmp, 0777);
+}
+static int cache_load(const char *dir, uint64_t hash, EmitBlob *out) {
+    char path[1400];
+    snprintf(path, sizeof path, "%s/%016llx.hgb", dir,
+             (unsigned long long)hash);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t hdr[20];
+    int ok = fread(hdr, 1, 20, f) == 20 && memcmp(hdr, "HGB1", 4) == 0;
+    uint64_t h = 0; uint32_t len = 0, nrel = 0;
+    if (ok) {
+        memcpy(&h, hdr + 4, 8); memcpy(&len, hdr + 12, 4);
+        memcpy(&nrel, hdr + 16, 4);
+        ok = h == hash && len <= (64u << 20) && nrel <= (1u << 20);
+    }
+    if (ok) {
+        uint8_t *bytes = malloc(len ? len : 1);
+        ok = fread(bytes, 1, len, f) == len;
+        if (ok) emit_blob_put(out, bytes, len);
+        free(bytes);
+    }
+    for (uint32_t i = 0; ok && i < nrel; i++) {
+        uint8_t rh[20];
+        ok = fread(rh, 1, 20, f) == 20;
+        if (!ok) break;
+        uint32_t off, kind, symlen; int64_t addend;
+        memcpy(&off, rh, 4); memcpy(&kind, rh + 4, 4);
+        memcpy(&addend, rh + 8, 8); memcpy(&symlen, rh + 16, 4);
+        if (symlen > 4096 || off > len) { ok = 0; break; }
+        char *sym = malloc(symlen + 1);
+        ok = fread(sym, 1, symlen, f) == symlen;
+        if (ok) {
+            sym[symlen] = 0;
+            emit_blob_reloc(out, off, (int)kind, sym, addend);
+            /* sym intentionally leaked: reloc names live for the
+               link duration, same as arena strings elsewhere */
+        } else free(sym);
+    }
+    fclose(f);
+    if (!ok) { emit_blob_free(out); emit_blob_init(out); }
+    return ok;
+}
+static void cache_store(const char *dir, uint64_t hash, EmitBlob *b) {
+    mkdir_p(dir);
+    char path[1400], tmp[1450];
+    snprintf(path, sizeof path, "%s/%016llx.hgb", dir,
+             (unsigned long long)hash);
+    snprintf(tmp, sizeof tmp, "%s.tmp%ld", path, (long)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    uint8_t hdr[20];
+    memcpy(hdr, "HGB1", 4);
+    memcpy(hdr + 4, &hash, 8);
+    uint32_t len = (uint32_t)b->len, nrel = (uint32_t)b->nrelocs;
+    memcpy(hdr + 12, &len, 4); memcpy(hdr + 16, &nrel, 4);
+    fwrite(hdr, 1, 20, f);
+    fwrite(b->bytes, 1, b->len, f);
+    for (size_t i = 0; i < b->nrelocs; i++) {
+        EmitReloc *r = &b->relocs[i];
+        uint8_t rh[20];
+        uint32_t off = (uint32_t)r->offset, kind = (uint32_t)r->kind;
+        uint32_t symlen = (uint32_t)strlen(r->sym);
+        memcpy(rh, &off, 4); memcpy(rh + 4, &kind, 4);
+        memcpy(rh + 8, &r->addend, 8); memcpy(rh + 16, &symlen, 4);
+        fwrite(rh, 1, 20, f);
+        fwrite(r->sym, 1, symlen, f);
+    }
+    if (fclose(f) == 0) rename(tmp, path);
+    else unlink(tmp);
+}
+
 int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
                            const char *out_path) {
     (void)arena;
@@ -406,14 +505,25 @@ int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
         return 2;
     }
     EmitBlob *blobs = xcalloc(m->fns.len ? m->fns.len : 1, sizeof *blobs);
+    int use_cache = !getenv("HENG_FAST_NO_CACHE");
+    char cdir[1200];
+    cache_dir(target, cdir, sizeof cdir);
+    g_cache_hits = g_cache_misses = 0;
     for (size_t i = 0; i < m->fns.len; i++) {
         SsaFn *fn = m->fns.items[i];
         emit_blob_init(&blobs[i]);
-        int rc = target == 0 ? hg_ssa_emit_x64(fn, &blobs[i])
-                             : hg_ssa_emit_arm64(fn, &blobs[i]);
-        if (rc != 0) {
-            fprintf(stderr, "heng: 快速后端发射失败 %s\n", fn->name);
-            return 2;
+        uint64_t hash = hg_ssa_fn_hash(fn, target);
+        if (use_cache && cache_load(cdir, hash, &blobs[i])) {
+            g_cache_hits++;
+        } else {
+            g_cache_misses++;
+            int rc = target == 0 ? hg_ssa_emit_x64(fn, &blobs[i])
+                                 : hg_ssa_emit_arm64(fn, &blobs[i]);
+            if (rc != 0) {
+                fprintf(stderr, "heng: 快速后端发射失败 %s\n", fn->name);
+                return 2;
+            }
+            if (use_cache) cache_store(cdir, hash, &blobs[i]);
         }
         int item = add_item(&lk, fn->name, 0, blobs[i].bytes, blobs[i].len,
                             blobs[i].len, 16, -1, -1);
@@ -1037,5 +1147,8 @@ int hg_ssa_link_executable(HgArena *arena, SsaModule *m, int target,
     fwrite(out.buf, 1, out.len, f);
     fclose(f);
     chmod(out_path, 0755);
+    if (getenv("HENG_FAST_CACHE_STATS"))
+        fprintf(stderr, "heng: fast cache hits=%d misses=%d\n",
+                g_cache_hits, g_cache_misses);
     return 0;
 }
