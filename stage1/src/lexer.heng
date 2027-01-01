@@ -1,0 +1,687 @@
+// stage1 lexer：逐条对齐 seed/src/lexer.c（SPEC §2）。
+// 词法诊断：E0101 非法 UTF-8/无法识别字符、E0102 保留字、
+// E0103 字符串/字符/转义、E0104 块注释未闭合。列号按码点计。
+
+const TK_EOF: i64 = 0;
+const TK_IDENT: i64 = 1;
+const TK_KEYWORD: i64 = 2;
+const TK_RESERVED: i64 = 3;
+const TK_INT: i64 = 4;
+const TK_FLOAT: i64 = 5;
+const TK_CHAR: i64 = 6;
+const TK_STRING: i64 = 7;
+const TK_BYTES: i64 = 8;
+const TK_PUNCT: i64 = 9;
+const TK_DOC: i64 = 10;
+
+struct StrPart {
+    is_expr: bool,
+    text: String, // 字面块（已解码）或插值表达式源码
+    fmt: String,  // ':' 后格式说明，无则 ""
+    has_fmt: bool,
+    line: i64,
+    col: i64,
+}
+
+struct Token {
+    kind: i64,
+    text: String,
+    suffix: String, // 数字后缀，无则 ""
+    parts: List<StrPart>, // TK_STRING/TK_BYTES
+    line: i64,
+    col: i64,
+    end_line: i64,
+    end_col: i64,
+}
+
+fn token_kind_name(kind: i64) -> String {
+    if kind == TK_EOF { "eof" }
+    else if kind == TK_IDENT { "ident" }
+    else if kind == TK_KEYWORD { "keyword" }
+    else if kind == TK_RESERVED { "reserved" }
+    else if kind == TK_INT { "int" }
+    else if kind == TK_FLOAT { "float" }
+    else if kind == TK_CHAR { "char" }
+    else if kind == TK_STRING { "string" }
+    else if kind == TK_BYTES { "bytes" }
+    else if kind == TK_PUNCT { "punct" }
+    else if kind == TK_DOC { "doc" }
+    else { "?" }
+}
+
+fn is_keyword_word(s: String) -> bool {
+    // SPEC §2.2 冻结 34 个（与 seed KEYWORDS 表一致）
+    s == "Self" || s == "as" || s == "break" || s == "const" ||
+    s == "continue" || s == "defer" || s == "dyn" || s == "else" ||
+    s == "enum" || s == "extern" || s == "false" || s == "fn" ||
+    s == "for" || s == "if" || s == "impl" || s == "import" ||
+    s == "in" || s == "let" || s == "loop" || s == "match" ||
+    s == "mut" || s == "pub" || s == "return" || s == "self" ||
+    s == "static" || s == "struct" || s == "take" || s == "test" ||
+    s == "trait" || s == "true" || s == "type" || s == "unsafe" ||
+    s == "var" || s == "while"
+}
+
+fn is_reserved_word(s: String) -> bool {
+    s == "async" || s == "await" || s == "comptime" ||
+    s == "macro" || s == "yield"
+}
+
+struct Lexer {
+    src: List<char>,
+    pos: i64,
+    line: i64,
+    col: i64,
+    file: String,
+    toks: List<Token>,
+    diags: Diags,
+}
+
+impl Lexer {
+    fn peek(self) -> i64 {
+        // 返回码点，EOF 为 -1（与 seed peekc 的字节口径在 ASCII 区一致；
+        // 非 ASCII 仅用于 ident 分类，见 ident_start）
+        if self.pos < (self.src.len() as i64) {
+            self.src[self.pos as usize] as i64
+        } else {
+            -1
+        }
+    }
+
+    fn peek_char(self) -> char {
+        if self.pos < (self.src.len() as i64) {
+            self.src[self.pos as usize]
+        } else {
+            '\0'
+        }
+    }
+
+    fn peek2(self) -> i64 {
+        if self.pos + 1 < (self.src.len() as i64) {
+            self.src[(self.pos + 1) as usize] as i64
+        } else {
+            -1
+        }
+    }
+
+    fn peek_at(self, off: i64) -> i64 {
+        if self.pos + off < (self.src.len() as i64) {
+            self.src[(self.pos + off) as usize] as i64
+        } else {
+            -1
+        }
+    }
+
+    mut fn adv(self) -> i64 {
+        if self.pos >= (self.src.len() as i64) { return -1; }
+        let c = self.src[self.pos as usize];
+        self.pos += 1;
+        if c == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        c as i64
+    }
+
+    mut fn adv_char(self) -> char {
+        if self.pos >= (self.src.len() as i64) { return '\0'; }
+        let c = self.src[self.pos as usize];
+        self.pos += 1;
+        if c == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        c
+    }
+
+    mut fn push_tok(self, kind: i64, take text: String, line: i64, col: i64) {
+        self.toks.push(Token {
+            kind: kind, text: text, suffix: "", parts: [],
+            line: line, col: col, end_line: self.line, end_col: self.col,
+        });
+    }
+
+    mut fn diag(self, take code: String, line: i64, col: i64, take message: String) {
+        self.diags.add(code, self.file.copy(), line, col, self.line, self.col, message);
+    }
+}
+
+fn ident_start_cp(cp: i64) -> bool {
+    (cp >= 97 && cp <= 122) || (cp >= 65 && cp <= 90) || cp == 95 || cp >= 128
+}
+
+fn ident_cont_cp(cp: i64) -> bool {
+    ident_start_cp(cp) || (cp >= 48 && cp <= 57)
+}
+
+// 对齐 seed validate_utf8：只查续字节形状，报首个非法字节 E0101。
+fn validate_utf8(mut lx: Lexer, src: String) {
+    let bytes = src.as_bytes();
+    let n = bytes.len() as i64;
+    var i: i64 = 0;
+    var line: i64 = 1;
+    var col: i64 = 1;
+    while i < n {
+        let c = bytes[i as usize] as i64;
+        var width: i64 = 0;
+        if c < 0x80 { width = 1; }
+        else if (c & 0xE0) == 0xC0 { width = 2; }
+        else if (c & 0xF0) == 0xE0 { width = 3; }
+        else if (c & 0xF8) == 0xF0 { width = 4; }
+        var ok = width > 0 && i + width <= n;
+        var j: i64 = 1;
+        while ok && j < width {
+            if (bytes[(i + j) as usize] as i64 & 0xC0) != 0x80 { ok = false; }
+            j += 1;
+        }
+        if !ok {
+            lx.diags.add("E0101", lx.file.copy(), line, col, line, col + 1,
+                         "非法 UTF-8 字节");
+            return;
+        }
+        if c == 10 {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+        i += width;
+    }
+}
+
+// 反斜杠已消费；失败返回 false（对齐 seed lex_escape）。
+// \xNN/\u{...} 非 ASCII 解码近似为 '�'（stage0 无 i64->char，见 STAGE1.md）。
+fn lex_escape(mut lx: Lexer, mut buf: String) -> bool {
+    let c = lx.adv();
+    if c == 110 { buf.push_char('\n'); return true; }
+    if c == 114 { buf.push_char('\r'); return true; }
+    if c == 116 { buf.push_char('\t'); return true; }
+    if c == 48 { buf.push_char('\0'); return true; }
+    if c == 92 { buf.push_char('\\'); return true; }
+    if c == 34 { buf.push_char('"'); return true; }
+    if c == 39 { buf.push_char('\''); return true; }
+    if c == 120 { // x
+        var v: i64 = 0;
+        var cnt: i64 = 0;
+        while cnt < 2 && lx.peek() >= 0 && is_hex_c(lx.peek_char()) {
+            v = v * 16 + hex_val(lx.adv_char());
+            cnt += 1;
+        }
+        if cnt == 0 { return false; }
+        buf.push_char(ascii_char(v));
+        return true;
+    }
+    if c == 117 { // u
+        if lx.peek() != 123 { return false; }
+        let _ = lx.adv();
+        var v: i64 = 0;
+        var cnt: i64 = 0;
+        while lx.peek() >= 0 && is_hex_c(lx.peek_char()) {
+            v = v * 16 + hex_val(lx.adv_char());
+            cnt += 1;
+        }
+        if cnt == 0 || lx.peek() != 125 { return false; }
+        let _ = lx.adv();
+        buf.push_char(ascii_char(v));
+        return true;
+    }
+    false
+}
+
+fn lex_string(mut lx: Lexer, line: i64, col: i64, is_bytes: bool) {
+    // 开引号已消费
+    var kind = TK_STRING;
+    if is_bytes { kind = TK_BYTES; }
+    var parts: List<StrPart> = [];
+    var cur = "";
+    loop {
+        let c = lx.peek();
+        if c < 0 || c == 10 {
+            lx.diag("E0103", line, col, "字符串未闭合");
+            break;
+        }
+        if c == 34 {
+            let _ = lx.adv();
+            break;
+        }
+        if c == 92 {
+            let _ = lx.adv();
+            if !lex_escape(lx, cur) {
+                let l2 = lx.line;
+                let c2 = lx.col;
+                lx.diag("E0103", l2, c2, "非法转义序列");
+            }
+            continue;
+        }
+        if !is_bytes && c == 123 {
+            if lx.peek2() == 123 {
+                let _ = lx.adv();
+                let _ = lx.adv();
+                cur.push_char('{');
+                continue;
+            }
+            parts.push(StrPart {
+                is_expr: false, text: cur.copy(), fmt: "", has_fmt: false,
+                line: line, col: col,
+            });
+            cur = "";
+            let eline = lx.line;
+            let ecol = lx.col;
+            let _ = lx.adv(); // {
+            var expr = "";
+            var depth: i64 = 1;
+            while depth > 0 {
+                let e = lx.peek();
+                if e < 0 {
+                    lx.diag("E0103", eline, ecol, "插值未闭合");
+                    break;
+                }
+                if e == 34 {
+                    // 嵌套字符串原样拷贝
+                    expr.push_char(lx.adv_char());
+                    while lx.peek() >= 0 && lx.peek() != 34 {
+                        if lx.peek() == 92 { expr.push_char(lx.adv_char()); }
+                        if lx.peek() >= 0 { expr.push_char(lx.adv_char()); }
+                    }
+                    if lx.peek() == 34 { expr.push_char(lx.adv_char()); }
+                    continue;
+                }
+                if e == 123 { depth += 1; }
+                if e == 125 {
+                    depth -= 1;
+                    if depth == 0 {
+                        let _ = lx.adv();
+                        break;
+                    }
+                }
+                expr.push_char(lx.adv_char());
+            }
+            // 顶层 ':' 切格式说明（非 ::、非嵌套内）
+            let ecs = expr.chars().collect();
+            var d2: i64 = 0;
+            var colon: i64 = -1;
+            var i: i64 = 0;
+            while i < (ecs.len() as i64) {
+                let ch = ecs[i as usize];
+                if ch == '(' || ch == '[' || ch == '{' {
+                    d2 += 1;
+                } else if ch == ')' || ch == ']' || ch == '}' {
+                    d2 -= 1;
+                } else if ch == ':' && d2 == 0 {
+                    var nxt: i64 = -1;
+                    if i + 1 < (ecs.len() as i64) {
+                        nxt = ecs[(i + 1) as usize] as i64;
+                    }
+                    if nxt != 58 {
+                        colon = i;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            var fmt = "";
+            var has_fmt = false;
+            var text = expr;
+            if colon >= 0 {
+                fmt = str_after(expr, colon + 1);
+                text = str_before(expr, colon);
+                has_fmt = true;
+            }
+            parts.push(StrPart {
+                is_expr: true, text: text, fmt: fmt, has_fmt: has_fmt,
+                line: eline, col: ecol,
+            });
+            continue;
+        }
+        if !is_bytes && c == 125 && lx.peek2() == 125 {
+            let _ = lx.adv();
+            let _ = lx.adv();
+            cur.push_char('}');
+            continue;
+        }
+        cur.push_char(lx.adv_char());
+    }
+    parts.push(StrPart {
+        is_expr: false, text: cur.copy(), fmt: "", has_fmt: false,
+        line: line, col: col,
+    });
+    var text = "";
+    if parts.len() == 1 {
+        text = parts[0].text.copy();
+    }
+    lx.toks.push(Token {
+        kind: kind, text: text, suffix: "", parts: parts,
+        line: line, col: col, end_line: lx.line, end_col: lx.col,
+    });
+}
+
+fn lex_raw_string(mut lx: Lexer, line: i64, col: i64, hashes: i64) {
+    // r###" 已消费
+    var cur = "";
+    loop {
+        let c = lx.peek();
+        if c < 0 {
+            lx.diag("E0103", line, col, "原始字符串未闭合");
+            break;
+        }
+        if c == 34 {
+            var close = true;
+            var i: i64 = 0;
+            while i < hashes {
+                if lx.peek_at(1 + i) != 35 { close = false; }
+                i += 1;
+            }
+            if close {
+                let _ = lx.adv();
+                var j: i64 = 0;
+                while j < hashes {
+                    let _ = lx.adv();
+                    j += 1;
+                }
+                break;
+            }
+        }
+        cur.push_char(lx.adv_char());
+    }
+    var parts: List<StrPart> = [];
+    parts.push(StrPart {
+        is_expr: false, text: cur.copy(), fmt: "", has_fmt: false,
+        line: line, col: col,
+    });
+    lx.toks.push(Token {
+        kind: TK_STRING, text: cur, suffix: "", parts: parts,
+        line: line, col: col, end_line: lx.line, end_col: lx.col,
+    });
+}
+
+fn lex_number(mut lx: Lexer, line: i64, col: i64) {
+    var text = "";
+    var is_float = false;
+    let p2 = lx.peek2();
+    if lx.peek() == 48 && (p2 == 120 || p2 == 98 || p2 == 111) {
+        text.push_char(lx.adv_char());
+        text.push_char(lx.adv_char());
+        while lx.peek() >= 0 && (ident_cont_cp(lx.peek()) ) {
+            let ch = lx.adv_char();
+            if ch != '_' { text.push_char(ch); }
+        }
+    } else {
+        while lx.peek() >= 0 && (is_digit_c(lx.peek_char()) || lx.peek() == 95) {
+            let ch = lx.adv_char();
+            if ch != '_' { text.push_char(ch); }
+        }
+        if lx.peek() == 46 && lx.peek2() >= 0 && is_digit_c(ascii_char(lx.peek2())) {
+            is_float = true;
+            text.push_char(lx.adv_char());
+            while lx.peek() >= 0 && (is_digit_c(lx.peek_char()) || lx.peek() == 95) {
+                let ch = lx.adv_char();
+                if ch != '_' { text.push_char(ch); }
+            }
+        }
+        if lx.peek() == 101 || lx.peek() == 69 {
+            // 指数仅当其后有数字（否则为后缀）：先试探
+            let save_pos = lx.pos;
+            let save_line = lx.line;
+            let save_col = lx.col;
+            var eb = "";
+            eb.push_char(lx.adv_char());
+            if lx.peek() == 43 || lx.peek() == 45 {
+                eb.push_char(lx.adv_char());
+            }
+            if lx.peek() >= 0 && is_digit_c(lx.peek_char()) {
+                is_float = true;
+                while lx.peek() >= 0 && is_digit_c(lx.peek_char()) {
+                    eb.push_char(lx.adv_char());
+                }
+                text.push_str(eb);
+            } else {
+                lx.pos = save_pos;
+                lx.line = save_line;
+                lx.col = save_col;
+            }
+        }
+    }
+    var suffix = "";
+    while lx.peek() >= 0 && lx.peek() < 128 &&
+          (is_digit_c(lx.peek_char()) || is_upper_c(lx.peek_char()) ||
+           is_lower_c(lx.peek_char())) {
+        suffix.push_char(lx.adv_char());
+    }
+    var kind = TK_INT;
+    if is_float { kind = TK_FLOAT; }
+    lx.toks.push(Token {
+        kind: kind, text: text, suffix: suffix, parts: [],
+        line: line, col: col, end_line: lx.line, end_col: lx.col,
+    });
+}
+
+// 运算符最大吞噬（对齐 seed 分派表）；返回 "" 表示非运算符。
+fn punct_at(mut lx: Lexer) -> String {
+    let c = lx.peek();
+    let c2 = lx.peek2();
+    let c3 = lx.peek_at(2);
+    if c == 40 { return "("; }
+    if c == 41 { return ")"; }
+    if c == 123 { return "{{"; }
+    if c == 125 { return "}}"; }
+    if c == 91 { return "["; }
+    if c == 93 { return "]"; }
+    if c == 44 { return ","; }
+    if c == 58 { return ":"; }
+    if c == 59 { return ";"; }
+    if c == 35 { return "#"; }
+    if c == 63 { return "?"; }
+    if c == 46 {
+        if c2 == 46 && c3 == 61 { return "..="; }
+        if c2 == 46 { return ".."; }
+        return ".";
+    }
+    if c == 43 {
+        if c2 == 61 { return "+="; }
+        return "+";
+    }
+    if c == 45 {
+        if c2 == 62 { return "->"; }
+        if c2 == 61 { return "-="; }
+        return "-";
+    }
+    if c == 42 {
+        if c2 == 61 { return "*="; }
+        return "*";
+    }
+    if c == 47 {
+        if c2 == 61 { return "/="; }
+        return "/";
+    }
+    if c == 37 {
+        if c2 == 61 { return "%="; }
+        return "%";
+    }
+    if c == 60 {
+        if c2 == 60 && c3 == 61 { return "<<="; }
+        if c2 == 60 { return "<<"; }
+        if c2 == 61 { return "<="; }
+        return "<";
+    }
+    if c == 62 {
+        if c2 == 62 && c3 == 61 { return ">>="; }
+        if c2 == 62 { return ">>"; }
+        if c2 == 61 { return ">="; }
+        return ">";
+    }
+    if c == 61 {
+        if c2 == 61 && c3 == 61 { return "==="; }
+        if c2 == 61 { return "=="; }
+        if c2 == 62 { return "=>"; }
+        return "=";
+    }
+    if c == 33 {
+        if c2 == 61 && c3 == 61 { return "!=="; }
+        if c2 == 61 { return "!="; }
+        return "!";
+    }
+    if c == 38 {
+        if c2 == 38 { return "&&"; }
+        if c2 == 61 { return "&="; }
+        return "&";
+    }
+    if c == 124 {
+        if c2 == 124 { return "||"; }
+        if c2 == 61 { return "|="; }
+        return "|";
+    }
+    if c == 94 {
+        if c2 == 61 { return "^="; }
+        return "^";
+    }
+    ""
+}
+
+struct LexResult {
+    toks: List<Token>,
+    diags: Diags,
+}
+
+// 全文词法。诊断追加到返回的 Diags；永不硬失败（对齐 seed hg_lex）。
+fn lex_source(file: String, src: String) -> LexResult {
+    var lx = Lexer {
+        src: src.chars().collect(), pos: 0, line: 1, col: 1,
+        file: file.copy(), toks: [], diags: diags_new(),
+    };
+    validate_utf8(lx, src);
+    while lx.pos < (lx.src.len() as i64) {
+        let c = lx.peek();
+        let line = lx.line;
+        let col = lx.col;
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            let _ = lx.adv();
+            continue;
+        }
+        if c == 47 && lx.peek2() == 47 {
+            // /// 文档注释（非 ////）成 token
+            let is_doc = lx.peek_at(2) == 47 && lx.peek_at(3) != 47;
+            let _ = lx.adv();
+            let _ = lx.adv();
+            if is_doc {
+                let _ = lx.adv();
+                if lx.peek() == 32 { let _ = lx.adv(); }
+                var text = "";
+                while lx.peek() >= 0 && lx.peek() != 10 {
+                    text.push_char(lx.adv_char());
+                }
+                lx.push_tok(TK_DOC, text, line, col);
+            } else {
+                while lx.peek() >= 0 && lx.peek() != 10 {
+                    let _ = lx.adv();
+                }
+            }
+            continue;
+        }
+        if c == 47 && lx.peek2() == 42 {
+            let _ = lx.adv();
+            let _ = lx.adv();
+            var depth: i64 = 1;
+            while depth > 0 && lx.peek() >= 0 {
+                if lx.peek() == 47 && lx.peek2() == 42 {
+                    let _ = lx.adv();
+                    let _ = lx.adv();
+                    depth += 1;
+                } else if lx.peek() == 42 && lx.peek2() == 47 {
+                    let _ = lx.adv();
+                    let _ = lx.adv();
+                    depth -= 1;
+                } else {
+                    let _ = lx.adv();
+                }
+            }
+            if depth > 0 {
+                lx.diag("E0104", line, col, "块注释未闭合");
+            }
+            continue;
+        }
+        if ident_start_cp(c) {
+            var word = "";
+            while lx.peek() >= 0 && ident_cont_cp(lx.peek()) {
+                word.push_char(lx.adv_char());
+            }
+            if word == "r" && (lx.peek() == 34 || lx.peek() == 35) {
+                var hashes: i64 = 0;
+                while lx.peek() == 35 {
+                    let _ = lx.adv();
+                    hashes += 1;
+                }
+                if lx.peek() == 34 {
+                    let _ = lx.adv();
+                    lex_raw_string(lx, line, col, hashes);
+                    continue;
+                }
+            }
+            if word == "b" && lx.peek() == 34 {
+                let _ = lx.adv();
+                lex_string(lx, line, col, true);
+                continue;
+            }
+            var kind = TK_IDENT;
+            if is_keyword_word(word) {
+                kind = TK_KEYWORD;
+            } else if is_reserved_word(word) {
+                kind = TK_RESERVED;
+            }
+            lx.push_tok(kind, word.copy(), line, col);
+            if kind == TK_RESERVED {
+                lx.diags.add_fix("E0102", lx.file.copy(), line, col,
+                                 lx.line, lx.col,
+                                 "'{word}' 是保留字（为未来特性预留），不能用作标识符",
+                                 "换一个名字");
+            }
+            continue;
+        }
+        if c >= 48 && c <= 57 {
+            lex_number(lx, line, col);
+            continue;
+        }
+        if c == 34 {
+            let _ = lx.adv();
+            lex_string(lx, line, col, false);
+            continue;
+        }
+        if c == 39 {
+            let _ = lx.adv();
+            var text = "";
+            if lx.peek() == 92 {
+                let _ = lx.adv();
+                if !lex_escape(lx, text) {
+                    lx.diag("E0103", line, col, "非法字符转义");
+                }
+            } else if lx.peek() >= 0 && lx.peek() != 39 {
+                text.push_char(lx.adv_char());
+            }
+            if lx.peek() == 39 {
+                let _ = lx.adv();
+            } else {
+                lx.diag("E0103", line, col, "字符字面量须为单个字符");
+            }
+            lx.push_tok(TK_CHAR, text, line, col);
+            continue;
+        }
+        let op = punct_at(lx);
+        if !op.is_empty() {
+            var i: i64 = 0;
+            let oplen = op.len() as i64;
+            while i < oplen {
+                let _ = lx.adv();
+                i += 1;
+            }
+            lx.push_tok(TK_PUNCT, op, line, col);
+            continue;
+        }
+        lx.diag("E0101", line, col, "无法识别的字符");
+        let _ = lx.adv();
+    }
+    lx.push_tok(TK_EOF, "", lx.line, lx.col);
+    LexResult { toks: lx.toks, diags: lx.diags }
+}

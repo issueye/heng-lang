@@ -1,0 +1,15 @@
+/// 文档注释
+import std.io;
+fn f(x: i64) -> String !io {
+    let a = 0xFFu32;
+    let b = 1_000;
+    let c = 3.5e-2f32;
+    let s = "值 {x:.2} {{字面}} \n";
+    let r = r#"raw "q" #"#;
+    let by = b"ab\x41";
+    let ch = '\u{41}';
+    var y = x;
+    y >>= 1;
+    if y === x && x ..= 9 == x { io.println(s); }
+    s
+}

@@ -52,3 +52,12 @@ clean:
 	rm -rf build
 
 .PHONY: all test conformance bench clean win-check
+
+# M2-a stage1 frontend (Heng sources in stage1/src, built by stage0)
+stage1: build/heng
+	python3 tools/stage1.py build
+
+stage1-compare: stage1
+	python3 tools/stage1.py compare
+
+.PHONY: stage1 stage1-compare

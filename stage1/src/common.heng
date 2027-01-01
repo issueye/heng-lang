@@ -1,0 +1,285 @@
+// stage1 前端（M2-a）：以 S0 Heng 重写 lexer/parser/check，由 stage0 编译。
+// 本文件为共享层：诊断、字符串工具。模块划分见 docs/STAGE1.md；
+// stage0 只编译单文件，故 tools/stage1.py 按序拼接各模块为一个编译单元。
+import std.io;
+import std.fs;
+import std.process;
+
+// ---------- 诊断（对齐 seed diag：error/warning，span，修复建议） ----------
+
+struct Diag {
+    code: String,
+    severity: i64, // 0 error, 1 warning
+    file: String,
+    line: i64,
+    col: i64,
+    end_line: i64,
+    end_col: i64,
+    message: String,
+    fix: String,
+}
+
+struct Diags {
+    items: List<Diag>,
+    errors: i64,
+}
+
+fn diags_new() -> Diags {
+    Diags { items: [], errors: 0 }
+}
+
+impl Diags {
+    mut fn add(self, take code: String, take file: String, line: i64, col: i64,
+               end_line: i64, end_col: i64, take message: String) {
+        self.add_fix(code, file, line, col, end_line, end_col, message, "");
+    }
+
+    mut fn add_fix(self, take code: String, take file: String, line: i64, col: i64,
+                   end_line: i64, end_col: i64, take message: String, take fix: String) {
+        var severity: i64 = 0;
+        let cs = code.chars().collect();
+        if cs.len() > 0 && cs[0] == 'W' { severity = 1; }
+        if severity == 0 { self.errors += 1; }
+        self.items.push(Diag {
+            code: code, severity: severity, file: file,
+            line: line, col: col, end_line: end_line, end_col: end_col,
+            message: message, fix: fix,
+        });
+    }
+
+    mut fn extend(self, take other: Diags) {
+        for d in other.items {
+            self.items.push(d.copy());
+        }
+        self.errors += other.errors;
+    }
+
+    fn has_errors(self) -> bool {
+        self.errors > 0
+    }
+}
+
+// ---------- 字符串工具（按 char 计位，与 stage0 列号口径一致） ----------
+
+fn str_chars(s: String) -> List<char> {
+    s.chars().collect()
+}
+
+fn str_len_chars(s: String) -> i64 {
+    s.chars().collect().len() as i64
+}
+
+fn str_starts_with(s: String, prefix: String) -> bool {
+    let a = s.chars().collect();
+    let b = prefix.chars().collect();
+    if b.len() > a.len() { return false; }
+    var i: i64 = 0;
+    while i < (b.len() as i64) {
+        if a[i as usize] != b[i as usize] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn str_ends_with(s: String, suffix: String) -> bool {
+    let a = s.chars().collect();
+    let b = suffix.chars().collect();
+    if b.len() > a.len() { return false; }
+    let off = (a.len() as i64) - (b.len() as i64);
+    var i: i64 = 0;
+    while i < (b.len() as i64) {
+        if a[(off + i) as usize] != b[i as usize] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// 字符下标；未找到 -1
+fn str_find(s: String, needle: String) -> i64 {
+    let a = s.chars().collect();
+    let b = needle.chars().collect();
+    if b.len() == 0 { return 0; }
+    if b.len() > a.len() { return -1; }
+    var i: i64 = 0;
+    while i + (b.len() as i64) <= (a.len() as i64) {
+        var ok = true;
+        var j: i64 = 0;
+        while j < (b.len() as i64) {
+            if a[(i + j) as usize] != b[j as usize] { ok = false; }
+            j += 1;
+        }
+        if ok { return i; }
+        i += 1;
+    };
+    -1
+}
+
+fn str_contains(s: String, needle: String) -> bool {
+    str_find(s, needle) >= 0
+}
+
+// 按字符下标切 [start, start+len)，越界钳制
+fn str_sub(s: String, start: i64, len: i64) -> String {
+    let a = s.chars().collect();
+    var out = "";
+    var i = start;
+    if i < 0 { i = 0; }
+    while i < start + len && i < (a.len() as i64) {
+        out.push_char(a[i as usize]);
+        i += 1;
+    }
+    out
+}
+
+fn str_after(s: String, start: i64) -> String {
+    str_sub(s, start, str_len_chars(s))
+}
+
+fn str_before(s: String, end: i64) -> String {
+    str_sub(s, 0, end)
+}
+
+// 最后一个 '.' 之后的部分（无 '.' 时为全串）
+fn str_last_segment(s: String) -> String {
+    let a = s.chars().collect();
+    var i = (a.len() as i64) - 1;
+    while i >= 0 {
+        if a[i as usize] == '.' {
+            return str_after(s, i + 1);
+        }
+        i -= 1;
+    }
+    s
+}
+
+fn str_first_segment(s: String) -> String {
+    let idx = str_find(s, ".");
+    if idx < 0 { s } else { str_before(s, idx) }
+}
+
+fn is_upper_c(c: char) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+fn is_lower_c(c: char) -> bool {
+    c >= 'a' && c <= 'z'
+}
+
+fn is_digit_c(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn is_hex_c(c: char) -> bool {
+    is_digit_c(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn hex_val(c: char) -> i64 {
+    if is_digit_c(c) {
+        c.to_digit()
+    } else if c >= 'a' && c <= 'f' {
+        (c as i64) - ('a' as i64) + 10
+    } else {
+        (c as i64) - ('A' as i64) + 10
+    }
+}
+
+// ASCII 码点 -> char。stage0 不允许 i64 as char（E0303），故查表；
+// 非 ASCII 返回 '�'（\u{...}/\xNN 高位解码近似，见 STAGE1.md 未覆盖项）。
+fn ascii_char(cp: i64) -> char {
+    if cp < 0 || cp >= 128 { return '�'; }
+    if cp == 0 { return '\0'; }
+    // 表为码点 1..127（字面量含 \0 会被 stage0 代码生成截断，故 0 特判）
+    let table = "\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\t\n\u{b}\u{c}\r\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f} !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~\u{7f}";
+    let cs = table.chars().collect();
+    cs[(cp - 1) as usize]
+}
+
+// ---------- 诊断输出（人类 / JSON，对齐 seed diag 形状） ----------
+
+fn source_line(src: String, want_line: i64) -> String {
+    let cs = src.chars().collect();
+    var line: i64 = 1;
+    var out = "";
+    var i: i64 = 0;
+    while i < (cs.len() as i64) {
+        let c = cs[i as usize];
+        if c == '\n' {
+            if line == want_line { return out; }
+            line += 1;
+            out = "";
+        } else if line == want_line {
+            out.push_char(c);
+        }
+        i += 1;
+    }
+    if line == want_line { out } else { "" }
+}
+
+fn print_diags_human(diags: Diags, main_file: String, src: String) {
+    for d in diags.items {
+        var sev = "error";
+        if d.severity == 1 { sev = "warning"; }
+        io.eprintln("{sev}[{d.code}]: {d.message}");
+        io.eprintln("  --> {d.file}:{d.line}:{d.col}");
+        if d.file == main_file && d.line > 0 {
+            let text = source_line(src, d.line);
+            io.eprintln("   | {text}");
+            var caret = "   | ";
+            var i: i64 = 1;
+            while i < d.col {
+                caret.push_char(' ');
+                i += 1;
+            }
+            caret.push_char('^');
+            io.eprintln(caret);
+        }
+        if !d.fix.is_empty() {
+            io.eprintln("  修复建议: {d.fix}");
+        }
+    }
+}
+
+fn json_escape(s: String) -> String {
+    var out = "";
+    for c in s.chars().collect() {
+        if c == '"' {
+            out.push_str("\\\"");
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if c == '\n' {
+            out.push_str("\\n");
+        } else if c == '\r' {
+            out.push_str("\\r");
+        } else if c == '\t' {
+            out.push_str("\\t");
+        } else if (c as i64) < 0x20 {
+            out.push_str("\\u00");
+            let hex = "0123456789abcdef".chars().collect();
+            out.push_char(hex[((c as i64) / 16) as usize]);
+            out.push_char(hex[((c as i64) % 16) as usize]);
+        } else {
+            out.push_char(c);
+        }
+    }
+    out
+}
+
+fn print_diags_json(diags: Diags) {
+    for d in diags.items {
+        var sev = "error";
+        if d.severity == 1 { sev = "warning"; }
+        var end_line = d.end_line;
+        var end_col = d.end_col;
+        if end_line == 0 { end_line = d.line; }
+        if end_col == 0 { end_col = d.col + 1; }
+        let code = json_escape(d.code);
+        let msg = json_escape(d.message);
+        let file = json_escape(d.file);
+        var fixes = "";
+        if !d.fix.is_empty() {
+            let fix = json_escape(d.fix);
+            fixes = "{{\"title\":\"{fix}\",\"edits\":[]}}";
+        }
+        io.eprintln("{{\"code\":\"{code}\",\"severity\":\"{sev}\",\"message\":\"{msg}\",\"span\":{{\"file\":\"{file}\",\"start\":{{\"line\":{d.line},\"col\":{d.col}}},\"end\":{{\"line\":{end_line},\"col\":{end_col}}}}},\"labels\":[],\"fixes\":[{fixes}],\"autofix\":null}}");
+    }
+}
