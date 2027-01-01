@@ -1,12 +1,200 @@
 // 接口文件 + 增量缓存（M2-b 批4，SPEC §10.3/§13）。
-// 桩：批4 实现。
+//
+// .hengi 落点：<out>.hengi（与产物同目录，不写源目录）。内容：
+// 公开签名 + 参数约定（borrow/mut/take）+ 效应 + trait impl 索引 +
+// 内联候选（小函数标记）+ 接口哈希；文件头另存源哈希供增量判定。
+// 增量语义：--incremental build -o 时先比源哈希，命中且产物存在
+// 则跳过全流水线（check+codegen+cc）。函数体改动（接口不变）仍
+// 全量重编——per-function 对象缓存未做，cc 冷编译是主要瓶颈，
+// 实测见 docs/INCREMENTAL.md。哈希为 FNV-1a（固定种子，确定性）。
 
-fn incremental_lookup(o: Opts) -> Option<i64> {
-    None
+// 双模多项式哈希（Heng 整数溢出 panic，无 wrapping 乘法；
+// 双 1e9 级素数模碰撞概率可忽略，确定性）
+fn fnv1a(s: String) -> String {
+    var h1: i64 = 0;
+    var h2: i64 = 0;
+    for c in s.chars() {
+        let v = (c as i64) + 1;
+        h1 = (h1 * 31 + v) % 1000000007;
+        h2 = (h2 * 37 + v) % 1000000009;
+    }
+    "{h1}-{h2}"
 }
 
-fn incremental_store(o: Opts, front: Front) {
+fn iface_fn_sig(ck: Checker, fn_id: i64) -> String {
+    var out = "fn {ck.ast.name(fn_id)}(";
+    var first = true;
+    var effects = "".copy();
+    var body_stmts: i64 = -1;
+    for kid in ck.ast.kids(fn_id) {
+        let k = ck.ast.kind(kid);
+        if k == ND_PARAM {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            let fl = ck.ast.flags(kid);
+            if (fl & FLAG_MUT) != 0 {
+                out.push_str("mut ");
+            } else if (fl & FLAG_TAKE) != 0 {
+                out.push_str("take ");
+            }
+            out.push_str(ck.ast.name(kid));
+            out.push_str(": ");
+            if ck.ast.kid_count(kid) > 0 {
+                out.push_str(ck.type_string(ck.ast.kid(kid, 0)));
+            } else {
+                out.push_str("?");
+            }
+        } else if k == ND_EFFECT {
+            effects.push_str(" !");
+            effects.push_str(ck.ast.name(kid));
+        } else if k == ND_BLOCK {
+            body_stmts = ck.ast.kid_count(kid);
+        }
+    }
+    out.push_str(") -> ");
+    out.push_str(ck.fn_ret_ty(fn_id));
+    out.push_str(effects);
+    if body_stmts >= 0 && body_stmts <= 3 {
+        out.push_str(" [inline-candidate]");
+    }
+    out
+}
+
+fn interface_text(ck: Checker, mod_id: i64) -> String {
+    var out = "".copy();
+    for item in ck.ast.kids(mod_id) {
+        let kind = ck.ast.kind(item);
+        let name = ck.ast.name(item);
+        let pub_mark = if (ck.ast.flags(item) & FLAG_PUB) != 0 {
+            "pub "
+        } else {
+            ""
+        };
+        if kind == ND_FN {
+            out.push_str(pub_mark);
+            out.push_str(iface_fn_sig(ck, item));
+            out.push_str("\n");
+        } else if kind == ND_STRUCT {
+            out.push_str("{pub_mark}struct {name} {{");
+            var first = true;
+            for kid in ck.ast.kids(item) {
+                if ck.ast.kind(kid) == ND_FIELD {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    out.push_str(ck.ast.name(kid));
+                    out.push_str(": ");
+                    if ck.ast.kid_count(kid) > 0 {
+                        out.push_str(
+                            ck.type_string(ck.ast.kid(kid, 0)));
+                    }
+                }
+            }
+            out.push_str(" }}\n");
+        } else if kind == ND_ENUM {
+            out.push_str("{pub_mark}enum {name} {{");
+            var first = true;
+            for kid in ck.ast.kids(item) {
+                if ck.ast.kind(kid) == ND_VARIANT {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    out.push_str(ck.ast.name(kid));
+                }
+            }
+            out.push_str(" }}\n");
+        } else if kind == ND_TRAIT {
+            out.push_str("{pub_mark}trait {name} {{\n");
+            for kid in ck.ast.kids(item) {
+                if ck.ast.kind(kid) == ND_FN {
+                    out.push_str("    ");
+                    out.push_str(iface_fn_sig(ck, kid));
+                    out.push_str("\n");
+                }
+            }
+            out.push_str("}}\n");
+        } else if kind == ND_IMPL {
+            var target = "".copy();
+            for kid in ck.ast.kids(item) {
+                if ck.ast.kind(kid) == ND_TYPE &&
+                   ck.ast.aux(kid) == "target" {
+                    target = ck.type_string(kid);
+                }
+            }
+            if name.is_empty() {
+                out.push_str("impl {target} {{\n");
+            } else {
+                out.push_str("impl {name} for {target} {{\n");
+            }
+            for kid in ck.ast.kids(item) {
+                if ck.ast.kind(kid) == ND_FN {
+                    out.push_str("    ");
+                    out.push_str(iface_fn_sig(ck, kid));
+                    out.push_str("\n");
+                }
+            }
+            out.push_str("}}\n");
+        } else if kind == ND_CONST || kind == ND_STATIC {
+            let kw = if kind == ND_CONST { "const" } else { "static" };
+            out.push_str("{pub_mark}{kw} {name}\n");
+        } else if kind == ND_TYPE_ALIAS {
+            out.push_str("{pub_mark}type {name}\n");
+        }
+    }
+    out
+}
+
+fn hengi_path(o: Opts) -> String {
+    "{o.out}.hengi"
 }
 
 fn write_interface_file(o: Opts, front: Front) {
+    let iface = interface_text(front.checker, front.mod_id);
+    let content = "# heng interface v1\n# source-hash: {fnv1a(front.src)}\n# interface-hash: {fnv1a(iface)}\n{iface}";
+    match fs.write_string(hengi_path(o), content) {
+        Ok(_) => {}
+        Err(e) => {
+            io.eprintln("heng: cannot write interface file");
+        }
+    }
+}
+
+fn incremental_store(o: Opts, front: Front) {
+    write_interface_file(o, front);
+}
+
+fn incremental_lookup(o: Opts) -> Option<i64> {
+    var cache = "".copy();
+    match fs.read_to_string(hengi_path(o)) {
+        Ok(s) => { cache = s; }
+        Err(e) => { return None; }
+    }
+    var stored = "".copy();
+    var have = false;
+    for line in str_split(cache, "\n") {
+        if str_starts_with(line, "# source-hash: ") {
+            stored = str_after(line, 15);
+            have = true;
+        }
+    }
+    if !have {
+        return None;
+    }
+    var src = "".copy();
+    match fs.read_to_string(o.file.copy()) {
+        Ok(s) => { src = s; }
+        Err(e) => { return None; }
+    }
+    if fnv1a(src) != stored {
+        return None;
+    }
+    if !fs.exists(o.out.copy()) {
+        return None;
+    }
+    io.eprintln("incremental: cache hit (source unchanged), skipping build");
+    Some(0)
 }

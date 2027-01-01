@@ -1,0 +1,22 @@
+// case: run
+// spec: §9.2
+// expect: stdout: sel 1 42 / closed
+// s0: no (stage1 M2-b select; stage0 未实现 chan.select)
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let (tx1, rx1) = Channel.unbounded<i64>();
+    let (tx2, rx2) = Channel.unbounded<i64>();
+    task.scope(|s| {
+        s.spawn(|| { tx2.send(42).unwrap(); });
+        s.spawn(|| { let _ = tx1; });
+        match chan.select([rx1, rx2]) {
+            Some(pair) => io.println("sel {pair.0} {pair.1}"),
+            None => io.println("none"),
+        }
+    });
+    match chan.select([rx1, rx2]) {
+        Some(pair) => io.println("sel {pair.0} {pair.1}"),
+        None => io.println("closed"),
+    }
+}

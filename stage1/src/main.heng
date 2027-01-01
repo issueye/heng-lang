@@ -301,8 +301,9 @@ fn driver_main(o: Opts) -> i64 {
             }
         }
     }
-    // 接口文件（批4）：check/build 成功后写 .hengi（旁路产物）
-    if rc == 0 && (o.cmd == "check" || is_build) {
+    // 接口文件（批4）：build -o 成功后写 <out>.hengi（旁路产物，
+    // 不写源目录，避免污染语料；check 不写）
+    if rc == 0 && is_build && !o.out.is_empty() {
         write_interface_file(o, front);
     }
     rc

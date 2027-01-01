@@ -1934,6 +1934,7 @@ bool hg_scope_join_all(void *scope, HgPanicInfo *info) {
 /* Channel: bounded (cap>0, send blocks when full) or unbounded (cap==0).
    Element bytes are moved into heap slots; drop_elem runs for values
    still queued when the receiver goes away. */
+void hg_rt_time_sleep_ns(uint64_t ns); /* defined below */
 typedef struct HgChan {
     _Atomic size_t rc;        /* handle references (senders+receiver) */
     size_t elem_size;
@@ -2077,6 +2078,26 @@ bool hg_channel_try_recv(void *receiver, void *out, int *state) {
     *state = ok ? 0 : (ch->senders == 0 ? 2 : 1);
     hg_os_mutex_unlock(&ch->mu);
     return ok;
+}
+int64_t hg_chan_select_any(void **receivers, int64_t count, void *out) {
+    if (count <= 0) return -1;
+    /* v1: round-robin polling with 100us backoff. A condvar fan-in
+       needs a shared waiter list in HgChan; polling keeps the ABI
+       unchanged and is correct, at up to ~100us wakeup latency. */
+    static _Atomic int64_t start_counter;
+    int64_t start = atomic_fetch_add_explicit(&start_counter, 1,
+                                              memory_order_relaxed);
+    for (;;) {
+        bool any_open = false;
+        for (int64_t k = 0; k < count; k++) {
+            int64_t i = (start + k) % count;
+            int state = 1;
+            if (hg_channel_try_recv(receivers[i], out, &state)) return i;
+            if (state != 2) any_open = true;
+        }
+        if (!any_open) return -1;
+        hg_rt_time_sleep_ns(100000);
+    }
 }
 void hg_elem_clone_sender(void *elem) { *(void **)elem = hg_sender_clone(*(void **)elem); }
 void hg_elem_drop_sender(void *elem) { hg_sender_drop(*(void **)elem); }

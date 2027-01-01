@@ -3986,7 +3986,7 @@ impl Gen {
         // 释放各 receiver 句柄引用（select 借用后归还）
         i = 0;
         while i < count {
-            self.emit("hg_chan_drop({arr.name}[{i}]); ");
+            self.emit("hg_receiver_drop({arr.name}[{i}]); ");
             i = i + 1;
         }
         self.emit("{r.name}; }})");

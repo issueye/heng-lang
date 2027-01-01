@@ -83,10 +83,53 @@ def diag_codes(err):
     return re.findall(r"error\[(E\d+)\]", err), re.findall(r"warning\[(W\d+)\]", err)
 
 
+def run_compare(files, stage1_only):
+    """M2-b: build+run every runnable case with both compilers and
+    compare stdout + exit code. stage1-only cases run under heng1
+    and must exit 0."""
+    env = dict(os.environ, HENG_CFLAGS="-O0")
+    ok = bad = skipped = 0
+    for path in files + stage1_only:
+        name = os.path.relpath(path, ROOT)
+        src = open(path).read()
+        if "fn main" not in src:
+            skipped += 1
+            continue
+        rc0, _, _ = run([STAGE0, "check", path], timeout=30)
+        if rc0 != 0 and path not in stage1_only:
+            skipped += 1
+            continue
+        outs = []
+        for tag, exe in [("s0", STAGE0), ("s1", STAGE1_BIN)]:
+            if tag == "s0" and path in stage1_only:
+                continue
+            out_bin = f"/tmp/heng-cmp-{tag}"
+            b = run([exe, "build", "-o", out_bin, path], timeout=180, env=env)
+            if b[0] != 0:
+                outs.append((tag, "build-fail", b[0], b[2][-300:]))
+                continue
+            r = run([out_bin], timeout=30)
+            outs.append((tag, "run", r[0], r[1]))
+        good = (len(outs) == 1 and outs[0][1] == "run" and outs[0][2] == 0) or \
+               (len(outs) == 2 and outs[0][1:] == outs[1][1:])
+        if good:
+            ok += 1
+        else:
+            bad += 1
+            print(f"  RUN-MISMATCH {name}: {outs}")
+    print(f"stage1 run-compare: {ok} ok, {bad} bad, {skipped} skipped")
+    return 1 if bad else 0
+
+
 def compare(extra_args=None):
     extra_args = extra_args or []
     files = sorted(glob.glob(os.path.join(ROOT, "docs", "examples", "*.heng")))
     files += sorted(glob.glob(os.path.join(ROOT, "docs", "conformance", "*.heng")))
+    # stage1-only cases (s0: no) are verified by run_compare below,
+    # not by diagnostic comparison against stage0
+    stage1_only = [f for f in files
+                   if re.search(r"^//\s*s0:\s*no", open(f).read(400), re.M)]
+    files = [f for f in files if f not in stage1_only]
     bad = []
     warn_diff = []
     for path in files:
@@ -106,13 +149,14 @@ def compare(extra_args=None):
             bad.append(f"{name}: autofix stage0={fix0} vs stage1={fix1}")
         elif w0 != w1:
             warn_diff.append(f"{name}: stage0 warnings={w0} vs stage1 warnings={w1}")
+    rc_run = run_compare(files, stage1_only)
     print(f"stage1 compare: {len(files) - len(bad)}/{len(files)} match "
           f"(rc + error codes{', args=' + ' '.join(extra_args) if extra_args else ''})")
     for b in bad:
         print(f"  MISMATCH {b}")
     for w in warn_diff:
         print(f"  warn-diff {w}")
-    return 1 if bad else 0
+    return 1 if bad or rc_run else 0
 
 
 if __name__ == "__main__":

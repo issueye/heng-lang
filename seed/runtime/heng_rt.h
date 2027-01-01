@@ -425,6 +425,10 @@ bool hg_channel_try_send(void *sender, const void *elem, int *state); /* 0 ok 1 
 /* recv moves queued value into *out; false when closed and drained */
 bool hg_channel_recv(void *receiver, void *out);
 bool hg_channel_try_recv(void *receiver, void *out, int *state); /* 0 ok 1 empty 2 closed */
+/* M2-b select (SPEC 9.2, stage1): block until any receiver yields a
+   value; returns its index, or -1 when all are closed and drained.
+   Handles are borrowed (caller keeps ownership). */
+int64_t hg_chan_select_any(void **receivers, int64_t count, void *out);
 void hg_elem_clone_sender(void *elem);
 void hg_elem_drop_sender(void *elem);
 void hg_elem_clone_receiver(void *elem);

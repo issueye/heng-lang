@@ -1,6 +1,532 @@
-// bindgen 子集（M2-b 批5，SPEC §11.3）。桩：批5 实现。
+// bindgen 子集（M2-b 批5，SPEC §11.3）。
+//
+// 路线：内置 C 头文件子集解析（不依赖 libclang，M2 定版）。
+// 覆盖：#define 数值/字符串常量、typedef struct/enum、struct/enum
+// 定义、函数声明、简单 typedef 别名（内联展开）、指针/const 类型。
+// 不覆盖：函数指针参数、位域、union、变参（...）、宏展开、
+// 嵌套匿名 struct——遇到时以注释明示跳过，不静默生成错误绑定。
+// 所有权：默认 #[borrowed] 并在文件头 lint 提醒核对（SPEC §11.3）。
+
+fn bg_trim(s: String) -> String {
+    let cs = s.chars().collect();
+    var a: i64 = 0;
+    var b = (cs.len() as i64) - 1;
+    while a <= b && (cs[a as usize] == ' ' || cs[a as usize] == '\t' ||
+                     cs[a as usize] == '\n' || cs[a as usize] == '\r') {
+        a += 1;
+    }
+    while b >= a && (cs[b as usize] == ' ' || cs[b as usize] == '\t' ||
+                     cs[b as usize] == '\n' || cs[b as usize] == '\r') {
+        b -= 1;
+    }
+    if a > b {
+        return "".copy();
+    }
+    str_slice(s, a, b + 1)
+}
+
+fn bg_words(s: String) -> List<String> {
+    var out: List<String> = [];
+    var cur = "".copy();
+    for c in s.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !cur.is_empty() {
+                out.push(cur.copy());
+                cur = "".copy();
+            }
+        } else {
+            cur.push_char(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.copy());
+    }
+    out
+}
+
+fn bg_strip_comments(src: String) -> String {
+    let cs = src.chars().collect();
+    var out = "".copy();
+    var i: i64 = 0;
+    let n = cs.len() as i64;
+    while i < n {
+        if i + 1 < n && cs[i as usize] == '/' &&
+           cs[(i + 1) as usize] == '*' {
+            i += 2;
+            while i + 1 < n && !(cs[i as usize] == '*' &&
+                                 cs[(i + 1) as usize] == '/') {
+                i += 1;
+            }
+            i += 2;
+            out.push_char(' ');
+        } else if i + 1 < n && cs[i as usize] == '/' &&
+                  cs[(i + 1) as usize] == '/' {
+            while i < n && cs[i as usize] != '\n' {
+                i += 1;
+            }
+        } else {
+            out.push_char(cs[i as usize]);
+            i += 1;
+        }
+    }
+    out
+}
+
+// C 类型 -> Heng 类型；aliases 为 "name=hengty" 列表
+fn bg_type(ty_in: String, aliases: List<String>) -> String {
+    var ty = bg_trim(ty_in);
+    var ptrs: i64 = 0;
+    // 尾部指针星号（可带 const）
+    var changed = true;
+    while changed {
+        changed = false;
+        ty = bg_trim(ty);
+        if str_ends_with(ty, "*") {
+            ptrs += 1;
+            ty = str_slice(ty, 0, (ty.len() as i64) - 1);
+            changed = true;
+        } else if str_ends_with(ty, "const") {
+            ty = str_slice(ty, 0, (ty.len() as i64) - 5);
+            changed = true;
+        }
+    }
+    var words: List<String> = [];
+    for w in bg_words(ty) {
+        if w != "const" && w != "volatile" && w != "restrict" &&
+           w != "struct" && w != "enum" && w != "union" &&
+           w != "signed" {
+            words.push(w.copy());
+        }
+    }
+    var base = "".copy();
+    var i: i64 = 0;
+    while i < (words.len() as i64) {
+        if i > 0 {
+            base.push_char(' ');
+        }
+        base.push_str(words[i as usize]);
+        i += 1;
+    }
+    var mapped = "".copy();
+    if base == "void" {
+        mapped = "()".copy();
+    } else if base == "char" {
+        mapped = "u8".copy();
+    } else if base == "int8_t" {
+        mapped = "i8".copy();
+    } else if base == "unsigned char" || base == "uint8_t" {
+        mapped = "u8".copy();
+    } else if base == "short" || base == "short int" ||
+              base == "int16_t" {
+        mapped = "i16".copy();
+    } else if base == "unsigned short" || base == "uint16_t" {
+        mapped = "u16".copy();
+    } else if base == "int" || base == "int32_t" {
+        mapped = "i32".copy();
+    } else if base == "unsigned" || base == "unsigned int" ||
+              base == "uint32_t" {
+        mapped = "u32".copy();
+    } else if base == "long" || base == "long int" ||
+              base == "long long" || base == "int64_t" {
+        mapped = "i64".copy();
+    } else if base == "unsigned long" || base == "unsigned long long" ||
+              base == "uint64_t" {
+        mapped = "u64".copy();
+    } else if base == "float" {
+        mapped = "f32".copy();
+    } else if base == "double" {
+        mapped = "f64".copy();
+    } else if base == "bool" || base == "_Bool" {
+        mapped = "bool".copy();
+    } else if base == "size_t" {
+        mapped = "usize".copy();
+    } else if base == "ssize_t" || base == "ptrdiff_t" {
+        mapped = "isize".copy();
+    } else {
+        mapped = base.copy();
+        for a in aliases {
+            let eq = str_index_of(a, "=");
+            if eq > 0 && str_slice(a, 0, eq) == base {
+                mapped = str_after(a, eq + 1);
+            }
+        }
+    }
+    var out = "".copy();
+    var p: i64 = 0;
+    while p < ptrs {
+        out.push_char('*');
+        p += 1;
+    }
+    out.push_str(mapped);
+    out
+}
+
+fn bg_ident_ok(name: String) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let cs = name.chars().collect();
+    let c0 = cs[0];
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') ||
+         c0 == '_') {
+        return false;
+    }
+    for c in cs {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9') || c == '_') {
+            return false;
+        }
+    }
+    true
+}
+
+fn bg_param_name(name: String) -> String {
+    let reserved = ["type", "match", "fn", "struct", "enum", "impl",
+                    "trait", "let", "var", "mut", "take", "pub",
+                    "const", "static", "import", "as", "if", "else",
+                    "while", "for", "in", "loop", "break", "continue",
+                    "return", "unsafe", "extern", "test", "pure",
+                    "self", "Self", "true", "false"];
+    for r in reserved {
+        if name == r {
+            return "{name}_";
+        }
+    }
+    name
+}
+
+// 顶层分段：';' 且 brace 深度 0 处切分
+fn bg_segments(src: String) -> List<String> {
+    var out: List<String> = [];
+    var cur = "".copy();
+    var depth: i64 = 0;
+    for c in src.chars() {
+        if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+        }
+        if c == ';' && depth == 0 {
+            out.push(cur.copy());
+            cur = "".copy();
+        } else {
+            cur.push_char(c);
+        }
+    }
+    if !bg_trim(cur).is_empty() {
+        out.push(cur.copy());
+    }
+    out
+}
 
 fn bindgen_main(args: List<String>) -> i64 {
-    io.eprintln("heng1 bindgen: not yet implemented");
-    2
+    var input = "".copy();
+    var output = "".copy();
+    var i: i64 = 2;
+    while i < (args.len() as i64) {
+        let a = args[i as usize];
+        if a == "-o" && i + 1 < (args.len() as i64) {
+            output = args[(i + 1) as usize].copy();
+            i += 2;
+        } else if str_starts_with(a, "-o=") {
+            output = str_after(a, 3);
+            i += 1;
+        } else if input.is_empty() {
+            input = a.copy();
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if input.is_empty() {
+        io.eprintln("usage: heng1 bindgen <header.h> [-o out.heng]");
+        return 2;
+    }
+    var src = "".copy();
+    match fs.read_to_string(input.copy()) {
+        Ok(s) => { src = s; }
+        Err(e) => {
+            io.eprintln("heng: cannot read {input}");
+            return 2;
+        }
+    }
+    var consts = "".copy();
+    var body = "".copy();
+    for line in str_split(src, "\n") {
+        let t = bg_trim(line);
+        if str_starts_with(t, "#define ") {
+            let rest = bg_trim(str_after(t, 8));
+            let words = bg_words(rest);
+            if words.len() >= 2 && bg_ident_ok(words[0]) &&
+               str_index_of(words[0], "(") < 0 {
+                let val = bg_trim(str_after(rest,
+                                            words[0].len() as i64));
+                let vcs = val.chars().collect();
+                if vcs.len() > 0 && ((vcs[0] as i64) == 34 ||
+                                     (vcs[0] >= '0' && vcs[0] <= '9') ||
+                                     vcs[0] == '-') {
+                    var v = val.copy();
+                    // 去掉整数后缀
+                    if (vcs[0] as i64) != 34 {
+                        while str_ends_with(v, "L") ||
+                              str_ends_with(v, "U") ||
+                              str_ends_with(v, "l") ||
+                              str_ends_with(v, "u") {
+                            v = str_slice(v, 0, (v.len() as i64) - 1);
+                        }
+                    }
+                    let ty = if (vcs[0] as i64) == 34 { "String" } else { "i64" };
+                    consts.push_str("const {words[0]}: {ty} = {v};\n");
+                }
+            }
+        } else if str_starts_with(t, "#") {
+            // include/pragma/ifdef 等：子集不处理
+        } else {
+            body.push_str(line);
+            body.push_str("\n");
+        }
+    }
+    body = bg_strip_comments(body);
+    var aliases: List<String> = [];
+    var decls = "".copy();
+    var fns = "".copy();
+    var notes = "".copy();
+    for seg_raw in bg_segments(body) {
+        let seg = bg_trim(seg_raw);
+        if seg.is_empty() {
+            continue;
+        }
+        let brace = str_index_of(seg, "{{");
+        if brace >= 0 && (str_contains(seg, "struct") ||
+                          str_contains(seg, "enum") ||
+                          str_contains(seg, "union")) {
+            let close = str_last_index_of(seg, "}}");
+            let head = bg_trim(str_slice(seg, 0, brace));
+            let inner = str_slice(seg, brace + 1, close);
+            var tail = bg_trim(str_after(seg, close + 1));
+            var name = tail.copy();
+            if name.is_empty() {
+                let hw = bg_words(head);
+                if hw.len() >= 2 {
+                    name = hw[(hw.len() as i64 - 1) as usize].copy();
+                }
+            }
+            if str_contains(head, "union") {
+                notes.push_str("// bindgen: union {name} 未覆盖（子集跳过）\n");
+                continue;
+            }
+            if !bg_ident_ok(name) {
+                notes.push_str("// bindgen: 匿名/复杂声明跳过: {head}\n");
+                continue;
+            }
+            if str_contains(head, "enum") {
+                var next_val: i64 = 0;
+                for item_raw in str_split(inner, ",") {
+                    let item = bg_trim(item_raw);
+                    if item.is_empty() {
+                        continue;
+                    }
+                    let eq = str_index_of(item, "=");
+                    var iname = item.copy();
+                    if eq >= 0 {
+                        iname = bg_trim(str_slice(item, 0, eq));
+                        next_val = str_to_i64(bg_trim(
+                            str_after(item, eq + 1)));
+                    }
+                    if bg_ident_ok(iname) {
+                        decls.push_str(
+                            "const {iname}: i64 = {next_val};\n");
+                        next_val += 1;
+                    }
+                }
+                aliases.push("{name}=i32");
+            } else {
+                decls.push_str("#[repr(C)]\nstruct {name} {{\n");
+                for field_raw in str_split(inner, ";") {
+                    let field = bg_trim(field_raw);
+                    if field.is_empty() {
+                        continue;
+                    }
+                    if str_contains(field, ":") {
+                        notes.push_str(
+                            "// bindgen: 位域字段跳过: {field}\n");
+                        continue;
+                    }
+                    // 数组字段 T name[N] -> *T（借用语义需核对）
+                    var f = field.copy();
+                    var is_array = false;
+                    let br = str_index_of(f, "[");
+                    if br >= 0 {
+                        f = bg_trim(str_slice(f, 0, br));
+                        is_array = true;
+                    }
+                    let words = bg_words(f);
+                    if words.len() < 2 {
+                        continue;
+                    }
+                    let fname = words[(words.len() as i64 - 1) as usize];
+                    var fty = "".copy();
+                    var wi: i64 = 0;
+                    while wi < (words.len() as i64) - 1 {
+                        if wi > 0 {
+                            fty.push_char(' ');
+                        }
+                        fty.push_str(words[wi as usize]);
+                        wi += 1;
+                    }
+                    // 星号可能黏在字段名上
+                    var fname2 = fname.copy();
+                    var stars = "".copy();
+                    while str_starts_with(fname2, "*") {
+                        stars.push_char('*');
+                        fname2 = str_after(fname2, 1);
+                    }
+                    var hty = bg_type("{fty}{stars}", aliases);
+                    if is_array {
+                        hty = "*{hty}";
+                    }
+                    decls.push_str(
+                        "    {bg_param_name(fname2)}: {hty},\n");
+                }
+                decls.push_str("}}\n");
+            }
+            continue;
+        }
+        if str_starts_with(seg, "typedef ") {
+            let rest = bg_trim(str_after(seg, 8));
+            if str_contains(rest, "(") {
+                notes.push_str("// bindgen: 函数指针 typedef 跳过: {seg}\n");
+                continue;
+            }
+            let words = bg_words(rest);
+            if words.len() >= 2 {
+                let name = words[(words.len() as i64 - 1) as usize];
+                var ty = "".copy();
+                var wi: i64 = 0;
+                while wi < (words.len() as i64) - 1 {
+                    if wi > 0 {
+                        ty.push_char(' ');
+                    }
+                    ty.push_str(words[wi as usize]);
+                    wi += 1;
+                }
+                var name2 = name.copy();
+                var stars = "".copy();
+                while str_starts_with(name2, "*") {
+                    stars.push_char('*');
+                    name2 = str_after(name2, 1);
+                }
+                if bg_ident_ok(name2) {
+                    aliases.push("{name2}={bg_type(ty + stars, aliases)}");
+                }
+            }
+            continue;
+        }
+        let paren = str_index_of(seg, "(");
+        if paren >= 0 && str_ends_with(seg, ")") &&
+           !str_contains(seg, "=") {
+            let head = bg_trim(str_slice(seg, 0, paren));
+            let params_str = str_slice(seg, paren + 1,
+                                       (seg.len() as i64) - 1);
+            let hw = bg_words(head);
+            if hw.len() < 2 {
+                continue;
+            }
+            var fname = hw[(hw.len() as i64 - 1) as usize].copy();
+            var stars = "".copy();
+            while str_starts_with(fname, "*") {
+                stars.push_char('*');
+                fname = str_after(fname, 1);
+            }
+            if !bg_ident_ok(fname) {
+                notes.push_str("// bindgen: 跳过声明: {seg}\n");
+                continue;
+            }
+            var ret_ty = "".copy();
+            var wi: i64 = 0;
+            while wi < (hw.len() as i64) - 1 {
+                if wi > 0 {
+                    ret_ty.push_char(' ');
+                }
+                ret_ty.push_str(hw[wi as usize]);
+                wi += 1;
+            }
+            if str_contains(params_str, "...") ||
+               str_contains(params_str, "(*") {
+                notes.push_str(
+                    "// bindgen: 变参/回调参数未覆盖，跳过 {fname}\n");
+                continue;
+            }
+            var params = "".copy();
+            var pfirst = true;
+            var pidx: i64 = 0;
+            if bg_trim(params_str) != "void" &&
+               !bg_trim(params_str).is_empty() {
+                for praw in str_split(params_str, ",") {
+                    let p = bg_trim(praw);
+                    if p.is_empty() {
+                        continue;
+                    }
+                    let words = bg_words(p);
+                    var pname = "arg{pidx}";
+                    var pty = p.copy();
+                    if words.len() >= 2 {
+                        let last = words[(words.len() as i64 - 1) as usize];
+                        var last2 = last.copy();
+                        while str_starts_with(last2, "*") {
+                            last2 = str_after(last2, 1);
+                        }
+                        if bg_ident_ok(last2) &&
+                           bg_type(last2, aliases) == last2 {
+                            pname = bg_param_name(last2);
+                            pty = bg_trim(str_slice(
+                                p, 0, (p.len() as i64) -
+                                (last.len() as i64)));
+                            // 星号黏名: char *s -> pty 含尾 *
+                            if str_starts_with(last, "*") {
+                                pty.push_str("*");
+                            }
+                        }
+                    }
+                    if !pfirst {
+                        params.push_str(", ");
+                    }
+                    pfirst = false;
+                    params.push_str("{pname}: {bg_type(pty, aliases)}");
+                    pidx += 1;
+                }
+            }
+            let hret = bg_type(ret_ty + stars, aliases);
+            fns.push_str("    #[borrowed]\n");
+            if hret == "()" {
+                fns.push_str("    fn {fname}({params});\n");
+            } else {
+                fns.push_str("    fn {fname}({params}) -> {hret};\n");
+            }
+            continue;
+        }
+        notes.push_str("// bindgen: 未覆盖声明跳过: {seg}\n");
+    }
+    var out = "// 由 heng1 bindgen 从 {input} 生成（子集解析）；勿手改后冒充生成物。\n";
+    out.push_str("// lint: 所有 extern 声明默认 #[borrowed]（调用期间有效）；\n");
+    out.push_str("// 若 C 侧长期持有指针/内存，须逐项核对改为 #[owned]/不透明句柄。\n");
+    out.push_str(consts);
+    out.push_str(decls);
+    if !fns.is_empty() {
+        out.push_str("extern \"C\" {{\n");
+        out.push_str(fns);
+        out.push_str("}}\n");
+    }
+    out.push_str(notes);
+    if output.is_empty() {
+        io.print(out);
+        return 0;
+    }
+    match fs.write_string(output.copy(), out) {
+        Ok(_) => 0,
+        Err(e) => {
+            io.eprintln("heng: cannot write {output}");
+            2
+        }
+    }
 }

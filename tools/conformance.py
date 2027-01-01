@@ -38,6 +38,8 @@ def main():
         meta = parse_header(path)
         case, expect = meta.get("case", ""), meta.get("expect", "")
         skip_reason = next((r for k, r in SKIP_REASONS.items() if name.startswith(k)), None)
+        if meta.get("s0", "").startswith("no"):
+            skipped += 1; skips.append(f"{name}: stage1-only case ({meta.get('s0')})"); continue
         if skip_reason:
             skipped += 1; skips.append(f"{name}: {skip_reason}"); continue
         try:

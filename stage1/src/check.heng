@@ -592,7 +592,8 @@ impl Checker {
     }
 
     fn resolve_known(self, name: String) -> bool {
-        if name == "self" || name == "Self" || name == "mem" {
+        if name == "self" || name == "Self" || name == "mem" ||
+           name == "chan" {
             return true;
         }
         if str_starts_with(name, "__rt_") { return true; }
@@ -1944,7 +1945,7 @@ impl Checker {
             let obj_decl = self.decl_lookup(obj_name);
             let is_module = self.ast.kind(obj) == ND_PATH &&
                 self.env_lookup(obj_name).is_empty() &&
-                (obj_name == "mem" ||
+                (obj_name == "mem" || obj_name == "chan" ||
                  self.imports.get(obj_name).is_some() ||
                  is_prelude_ty(obj_name) ||
                  (obj_decl >= 0 &&
@@ -2370,6 +2371,50 @@ impl Checker {
         } else {
             "?".copy()
         };
+        // M2-b select（SPEC §9.2）：chan.select([rx, ...]) ->
+        // Option<(i64,T)>，全关闭且排空为 None；不新增关键字。
+        if obj_name == "chan" {
+            if method != "select" {
+                let msg = "chan 没有成员 {method}（仅 select）";
+                self.diag_at("E0200".copy(), node, msg.copy());
+                return "?".copy();
+            }
+            if actuals.len() != 1 {
+                self.diag_at("E0200".copy(), node,
+                    "chan.select 期望 1 个参数（Receiver 列表）".copy());
+                return "?".copy();
+            }
+            let list_arg = self.ast.kid(node, 1);
+            if self.ast.kind(list_arg) != ND_LIST_LIT ||
+               self.ast.kid_count(list_arg) == 0 {
+                self.diag_at("E0200".copy(), node,
+                    "chan.select 期望非空 Receiver 列表字面量".copy());
+                return "?".copy();
+            }
+            var elem = "".copy();
+            var i: i64 = 0;
+            while i < self.ast.kid_count(list_arg) {
+                let rx = self.ast.kid(list_arg, i);
+                let rty = self.ast.ty(rx);
+                if ty_base(rty) != "Receiver" && !ty_unknown(rty) {
+                    let msg = "chan.select 元素期望 Receiver<T>，得到 {rty}";
+                    self.diag_at("E0200".copy(), rx, msg.copy());
+                }
+                let e = ty_arg(rty, 0);
+                if elem.is_empty() {
+                    elem = e.copy();
+                } else if !e.is_empty() && e != elem &&
+                          !ty_unknown(e) {
+                    let msg = "chan.select 元素类型不一致: {elem} 与 {e}";
+                    self.diag_at("E0200".copy(), rx, msg.copy());
+                }
+                i += 1;
+            }
+            if elem.is_empty() {
+                elem = "?".copy();
+            }
+            return "Option<(i64,{elem})>";
+        }
         if obj_name == "io" {
             if method == "read_line" {
                 return "Result<String,io.Error>".copy();
