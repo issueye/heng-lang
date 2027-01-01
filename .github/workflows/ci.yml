@@ -1,20 +1,90 @@
+# 三平台 CI（pre-1.0）。门禁口径与本地一致，不设 continue-on-error：
+# 任一 job 红即 CI 红。平台覆盖差异是明示的（见各 job 注释与
+# docs/WINDOWS.md / docs/FAST-BACKEND.md），不是静默跳过。
 name: CI
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Linux (full gates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Build and test (POSIX)
-        if: runner.os != 'Windows'
+      - name: Toolchain versions
         run: |
-          make test
-          make SAN=1 clean test || make clean test
-      - name: Build (Windows, MSVC via cl is future work; use gcc if present)
-        if: runner.os == 'Windows'
-        shell: bash
+          cc --version
+          python3 --version
+      - name: Unit tests + e2e
+        run: make -j4 test
+      - name: Conformance full set (SPEC §14, autofix three-piece)
+        run: make conformance
+      - name: Dual-backend run (C vs fast, c-only skips printed)
+        run: make dual-run
+      - name: Windows runtime stub syntax check
+        run: make win-check
+      # SAN last: `clean` wipes build/, so it must not precede the
+      # gates above that reuse the normal build.
+      - name: ASan/UBSan unit tests + e2e
+        run: make SAN=1 clean test
+
+  macos:
+    name: macOS (test + conformance)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain versions
         run: |
-          make test || echo "windows toolchain bring-up pending (M1 S8)"
+          cc --version
+          python3 --version
+      - name: Unit tests + e2e
+        run: make -j4 test
+      - name: Conformance full set (SPEC §14, autofix three-piece)
+        run: make conformance
+      # No dual-run here: the fast backend emits Linux ELF only
+      # (docs/FAST-BACKEND.md §8); macOS fast target is future work.
+      # No SAN job yet: ASan on macOS runners is unverified for this
+      # codebase; Linux SAN is the sanitizer gate.
+
+  windows:
+    name: Windows (MinGW runtime compile)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            make
+            python
+      - name: Toolchain versions
+        run: |
+          gcc --version
+          python3 --version
+      # The compiler host (seed/src/driver.c, codegen_c.c) is still
+      # POSIX-only (docs/WINDOWS.md): heng itself does not build or
+      # run on Windows yet, so this job does not pretend otherwise.
+      # What it does verify, against real MinGW headers (not stubs):
+      # the runtime's Win32 branch compiles as a Windows object.
+      - name: Compile runtime against real MinGW Win32 headers
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Iseed/runtime \
+            -c seed/runtime/heng_rt.c -o /tmp/heng_rt.o
+          ls -l /tmp/heng_rt.o
+      - name: Windows runtime stub syntax check (same as Linux gate)
+        run: CC=gcc python3 tools/win_syntax_check.py

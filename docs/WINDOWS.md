@@ -57,3 +57,17 @@
 - conformance `conc-*` 全集在 Windows 运行；
 - Mutex/RwLock/Atomic 跨任务计数、channel 关闭、scope panic 传播；
 - `heng run` 全链（宿主移植完成后）。
+
+## CI 口径（pre-1.0 三平台）
+
+`.github/workflows/ci.yml` 三个 job、无 `continue-on-error`：
+
+| 平台 | 门禁 | 明示未覆盖 |
+|---|---|---|
+| Linux | `make test` + conformance 全集 + dual-run + win-check + `make SAN=1 clean test` | — |
+| macOS | `make test` + conformance 全集 | dual-run（快速后端只出 Linux ELF）；SAN（macOS ASan 未验，Linux 为消毒门） |
+| Windows | MinGW gcc 以真实 Win32 头编译 `heng_rt.c` 为 Windows 对象 + win-check 桩核对 | `heng` 本体构建/运行（宿主仍 POSIX，见上「仍未移植」）；conformance 在 Windows 运行 |
+
+Windows job 只证明运行时 Win32 分支在真实 MinGW 头下可编译，
+不证明链接、运行或工具链全链；真机验收清单见上。CI 配置本身
+未经 GitHub 实跑验证（本地只校验 YAML 结构与各命令在本机等价物）。
