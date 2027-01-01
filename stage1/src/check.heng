@@ -1086,6 +1086,21 @@ impl Checker {
             return self.has_trait_rec(trait_name, ty_arg(ty, 0),
                                       depth + 1);
         }
+        let cs0 = ty.chars().collect();
+        if cs0.len() > 0 && cs0[0] == '(' && ty != "()" &&
+           (trait_name == "Send" || trait_name == "Sync" ||
+            trait_name == "Eq" || trait_name == "Debug" ||
+            trait_name == "Ord" || trait_name == "Hash" ||
+            trait_name == "Clone") {
+            // tuple: elementwise (mirror of seed check.c; Map eq calls
+            // the (K, V) tuple helper, so the tuple must satisfy Eq)
+            for elem in tuple_elems(ty) {
+                if !self.has_trait_rec(trait_name, elem, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
         if trait_name == "Send" || trait_name == "Sync" {
             let send = trait_name == "Send";
             if base == "Shared" || base == "Weak" || base == "File" ||

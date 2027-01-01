@@ -3705,9 +3705,16 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
              strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
              strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) &&
             l->ty && (is_var_ty(g, l->ty) || strncmp(l->ty, "dyn ", 4) == 0 ||
-                      hg_decl_lookup(l->ty) || strncmp(l->ty, "List<", 5) == 0 ||
-                      strncmp(l->ty, "Option<", 7) == 0 || strncmp(l->ty, "Result<", 7) == 0 ||
-                      l->ty[0] == '(')) {
+                      /* any non-scalar Eq/Ord type routes to its helper
+                         (Map/Set/Shared/tuple/struct/...); a name list
+                         here silently fell through to C == on HgList */
+                      (!is_int_ty(l->ty) && strcmp(l->ty, "f64") != 0 &&
+                       strcmp(l->ty, "f32") != 0 && strcmp(l->ty, "bool") != 0 &&
+                       strcmp(l->ty, "char") != 0 &&
+                       strcmp(l->ty, "Ordering") != 0 && l->ty[0] != '*' &&
+                       hg_type_has_trait(
+                           (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0)
+                               ? "Eq" : "Ord", l->ty)))) {
             bool is_eq_op = strcmp(op, "==") == 0 || strcmp(op, "!=");
             ArgPlan plans[2];
             plans[0] = make_plan(g, l, l->ty, 0);

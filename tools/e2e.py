@@ -1174,6 +1174,25 @@ fn main() !io !alloc {
     io.println("{m.get(1).unwrap()} {n.get(1).unwrap()} {m:?} {st.contains(3)} {st.len()} {st.remove(3)} {st.is_empty()}");
 }
 """, 'x y {1: "x"} true 1 true true\n')
+    # Regression (CI #4): Map eq calls the (K,V) tuple eq helper, which
+    # was never declared (tuple lacked Eq) -- implicit declaration is
+    # an error on gcc>=14/clang. Map == also fell through to C == on
+    # HgList. Actually invoking both forces declaration + link.
+    expect_run("map/tuple equality helpers", """
+import std.io;
+fn main() !io !alloc {
+    var m: Map<i64, String> = Map.new();
+    m.insert(1, "x");
+    var n: Map<i64, String> = Map.new();
+    n.insert(1, "x");
+    var p: Map<i64, String> = Map.new();
+    p.insert(1, "y");
+    let t = (1, "x");
+    let u = (1, "x");
+    let v = (2, "x");
+    io.println("{m == n} {m == p} {t == u} {t != v} {t:?}");
+}
+""", 'true false true true (1, "x")\n')
     expect_run("std option/result map", """
 import std.io;
 fn main() !io !alloc {

@@ -963,6 +963,35 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
         char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
         return has_trait_rec(trait, inner, depth + 1);
     }
+    if (ty[0] == '(' && strcmp(ty, "()") != 0 &&
+        (strcmp(trait, "Send") == 0 ||
+                         strcmp(trait, "Sync") == 0 ||
+                         strcmp(trait, "Eq") == 0 ||
+                         strcmp(trait, "Debug") == 0 ||
+                         strcmp(trait, "Ord") == 0 ||
+                         strcmp(trait, "Hash") == 0 ||
+                         strcmp(trait, "Clone") == 0)) {
+        /* tuple: elementwise (codegen emits eq/cmp/hash/debug helpers
+           per element; Map<K,V> eq calls the (K,V) tuple helper, so
+           the tuple itself must satisfy Eq or that call is undeclared).
+           Unit () excluded: it has no C representation or helper, so
+           Result<(),E> keeps not satisfying Eq/Debug as before. */
+        const char *q = ty + 1; int d = 0; const char *start = q;
+        for (;; q++) {
+            if (*q == '[' || *q == '(' || *q == '<') d++;
+            else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
+                if (d == 0) {
+                    char e[256]; snprintf(e, sizeof e, "%.*s", (int)(q - start), start);
+                    return !e[0] || has_trait_rec(trait, e, depth + 1);
+                }
+                d--;
+            } else if (*q == ',' && d == 0) {
+                char e[256]; snprintf(e, sizeof e, "%.*s", (int)(q - start), start);
+                if (e[0] && !has_trait_rec(trait, e, depth + 1)) return false;
+                start = q + 1;
+            }
+        }
+    }
     if (strcmp(trait, "Send") == 0 || strcmp(trait, "Sync") == 0) {
         bool send = strcmp(trait, "Send") == 0;
         if (strcmp(base, "Shared") == 0 || strcmp(base, "Weak") == 0 ||

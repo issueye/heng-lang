@@ -4870,11 +4870,14 @@ impl Gen {
         if (op == "==" || op == "!=" || op == "<" || op == "<=" ||
             op == ">" || op == ">=") &&
            (self.is_var_ty(lty) || str_starts_with(lty, "dyn ") ||
-            self.ck.decl_lookup(lty) >= 0 ||
-            str_starts_with(lty, "List<") ||
-            str_starts_with(lty, "Option<") ||
-            str_starts_with(lty, "Result<") ||
-            str_starts_with(lty, "(")) {
+            // any non-scalar Eq/Ord type routes to its helper
+            // (Map/Set/Shared/tuple/struct/...), mirror of seed
+            (!gen_is_int_ty(lty) && lty != "f64" && lty != "f32" &&
+             lty != "bool" && lty != "char" && lty != "Ordering" &&
+             !str_starts_with(lty, "*") &&
+             self.ck.has_trait(lty,
+                 if op == "==" || op == "!=" { "Eq".copy() }
+                 else { "Ord".copy() }))) {
             let is_eq_op = op == "==" || op == "!=";
             var plans: List<GenArgPlan> = [];
             plans.push(self.make_plan(l, lty, 0));
