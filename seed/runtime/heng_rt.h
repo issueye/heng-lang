@@ -101,9 +101,18 @@ HgString hg_string_debug(HgString s);                /* quoted+escaped; borrows 
 size_t hg_string_len(HgString s);
 bool hg_string_is_empty(HgString s);
 bool hg_string_eq(HgString a, HgString b);
+bool hg_string_eq_cstr(HgString a, const char *b);
 bool hg_string_contains(HgString s, HgString needle);
 bool hg_parse_f64(HgString s, double *out);
 int32_t hg_utf8_decode(const char *data, size_t len, size_t *advance); /* -1 at end/invalid */
+/* char methods (SPEC §12.3 core): is_digit is ASCII 0-9 (lexer digit);
+   is_alphabetic covers Unicode letter ranges (table in heng_rt.c);
+   to_digit panics on a non-digit (return type is i64, not Option). */
+bool hg_char_is_digit(int32_t cp);
+bool hg_char_is_alphabetic(int32_t cp);
+int64_t hg_char_to_digit_at(int32_t cp, const char *file, int line, int col);
+/* Chars.collect() -> List[char] (S8): borrows the Chars string header. */
+HgList hg_chars_collect(HgString chars);
 
 /* ---- List (COW) ---- */
 HgList hg_list_new(void);

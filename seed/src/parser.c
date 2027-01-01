@@ -181,6 +181,16 @@ static HgNode *parse_fn(Parser *p, int flags) {
         }
     }
     expect_punct(p, ")");
+    /* SPEC §3: `mut fn m(self)` is mut-self receiver sugar; normalize
+       onto the self param so checker/own/codegen share one convention. */
+    if (fn->flags & HG_FLAG_MUT) {
+        for (size_t i = 0; i < fn->kids.len; i++) {
+            HgNode *prm = hg_node_kid(fn, i);
+            if (prm->kind == ND_PARAM && prm->name &&
+                strcmp(prm->name, "self") == 0 && !(prm->flags & HG_FLAG_TAKE))
+                prm->flags |= HG_FLAG_MUT;
+        }
+    }
     if (eat_punct(p, "->")) {
         HgNode *ret = parse_type(p);
         ret->aux = dup(p, "return");

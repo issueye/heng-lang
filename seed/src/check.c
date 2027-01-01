@@ -992,6 +992,7 @@ static void bind_pattern_ty(Check *c, HgNode *pat, const char *ty) {
     if (!pat || pat->kind != ND_PATTERN) return;
     const char *aux = pat->aux ? pat->aux : "";
     char base[128]; hg_type_base(ty ? ty : "?", base, sizeof base);
+    if (strcmp(aux, "literal") == 0) { pat->ty = hg_arena_strdup(g_arena, ty ? ty : "?"); return; }
     if (strcmp(aux, "binding") == 0) { pat->ty = hg_arena_strdup(g_arena, ty ? ty : "?"); env_add(c, pat->name, ty ? ty : "?"); return; }
     if (strcmp(aux, "field") == 0) {
         const char *ft = field_ty_subst(ty ? ty : "?", pat->name);
@@ -1166,7 +1167,10 @@ static const char *check_call(Check *c, HgNode *n) {
            Channel.bounded, task.scope, BufWriter.new ... */
         HgNode *obj = hg_node_kid(callee, 0);
         bool is_module = obj->kind == ND_PATH && !env_get(c, obj->name) &&
-                         (hg_hash_get(g_imports, obj->name) || hg_is_prelude_type(obj->name));
+                         (hg_hash_get(g_imports, obj->name) || hg_is_prelude_type(obj->name) ||
+                          (hg_decl_lookup(obj->name) &&
+                           (hg_decl_lookup(obj->name)->kind == ND_STRUCT ||
+                            hg_decl_lookup(obj->name)->kind == ND_ENUM)));
         /* S6 special forms needing expected closure types before arg check */
         if (is_module && strcmp(obj->name, "task") == 0 &&
             (strcmp(method, "spawn") == 0 || strcmp(method, "scope") == 0) &&
@@ -1276,6 +1280,11 @@ static const char *check_call(Check *c, HgNode *n) {
             if (strcmp(obj->name, "List") == 0 && strcmp(method, "new") == 0)
                 return nargs ? arg_tys[0] : "List[?]";
             if (strcmp(obj->name, "task") == 0) return "()";
+            {
+                /* associated function Type.method(...) from user impl */
+                HgNode *m = hg_method_lookup(obj->name, method);
+                if (m) return fn_return_ty(m);
+            }
             return "?";
         }
         /* nested module type path: fs.File.create(...) (obj is path "fs.File") */
@@ -1389,9 +1398,19 @@ static const char *check_call(Check *c, HgNode *n) {
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) return hg_arena_strdup(g_arena, inner);
             return "?";
         }
-        if (strcmp(method, "is_some") == 0 || strcmp(method, "is_digit") == 0 ||
-            strcmp(method, "is_alphabetic") == 0 || strcmp(method, "contains") == 0) return "bool";
-        if (strcmp(method, "to_digit") == 0) return "i64";
+        if (strcmp(method, "is_digit") == 0 || strcmp(method, "is_alphabetic") == 0) {
+            if (strcmp(recv_ty, "char") != 0 && !ty_unknown(recv_ty))
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "%s 只适用于 char，得到 %s", method, recv_ty);
+            return "bool";
+        }
+        if (strcmp(method, "is_some") == 0 || strcmp(method, "contains") == 0) return "bool";
+        if (strcmp(method, "to_digit") == 0) {
+            if (strcmp(recv_ty, "char") != 0 && !ty_unknown(recv_ty))
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "to_digit 只适用于 char，得到 %s", recv_ty);
+            return "i64";
+        }
         if (strcmp(method, "cmp") == 0) {
             check_has_trait(c, n, "Ord", recv_ty);
             return "Ordering";
@@ -1459,7 +1478,13 @@ static const char *check_call(Check *c, HgNode *n) {
             }
             return "Span[?]";
         }
-        if (strcmp(method, "chars") == 0) return "Chars";
+        if (strcmp(method, "chars") == 0) {
+            if (strcmp(base, "String") != 0 && strcmp(base, "Bytes") != 0 &&
+                !ty_unknown(recv_ty))
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "chars() 只适用于 String，得到 %s", recv_ty);
+            return "Chars";
+        }
         if (strcmp(method, "as_bytes") == 0) return "Bytes";
         if (strcmp(method, "as_string") == 0) return "String";
         if (strcmp(method, "slice") == 0) return recv_ty;
@@ -1473,7 +1498,12 @@ static const char *check_call(Check *c, HgNode *n) {
         if (strcmp(method, "read_to_string") == 0) return "Result[String,io.Error]";
         if (strcmp(method, "write") == 0) return "Result[usize,io.Error]";
         if (strcmp(method, "write_line") == 0) return "Result[(),io.Error]";
-        if (strcmp(method, "collect") == 0) return "List[char]";
+        if (strcmp(method, "collect") == 0) {
+            if (strcmp(base, "Chars") != 0 && !ty_unknown(recv_ty))
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "collect() 当前只支持 Chars -> List[char]，得到 %s", recv_ty);
+            return "List[char]";
+        }
         if (strcmp(method, "copy") == 0) return recv_ty;
         if (strcmp(method, "clone") == 0) return recv_ty;
         if (strcmp(method, "recv") == 0) return "Option[?]";

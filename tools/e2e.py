@@ -81,6 +81,7 @@ def main():
         ("04-ownership.heng", "衡！\nmsg 还在：衡\nxs 长度 3\nb.next = 1\n"),
         ("05-autofix.heng", "衡语言 的字节长度是 9\n你好\nxs 最终长度 4\n快照长度 3，ys 长度 4\n"),
         ("07-file-io.heng", "读回 19 字节\n衡\nHeng\nM0 冻结\n"),
+        ("08-lexer-fragment.heng", "ident(heng)\nplus\nnumber(42)\neof\n"),
     ]
     for fname, want in examples:
         with tempfile.TemporaryDirectory() as cwd:
@@ -101,6 +102,51 @@ def main():
             check(f"example {fname} generated ASan",
                   p.returncode == 0 and p.stdout == want and "Sanitizer" not in p.stderr,
                   f"rc={p.returncode} err={p.stderr[:400]!r}")
+
+    # S8 batch1: std method surface for examples/08 + match/mut-fn fixes
+    expect_run("s8 chars collect + char methods", """
+import std.io;
+fn main() !io !alloc {
+    let xs = "a1衡".chars().collect();
+    io.println("{xs.len()}");
+    io.println("{xs[0].is_alphabetic()} {xs[1].is_digit()} {xs[1].to_digit()}");
+    io.println("{xs[2].is_alphabetic()}");
+    var s = String.from_char('x');
+    s.push_char('y');
+    io.println(s);
+    io.println("{xs.get(9).is_some()}");
+}
+""", "3\ntrue true 1\ntrue\nxy\nfalse\n")
+    expect_run("s8 nested literal pattern + guard fallthrough", """
+import std.io;
+fn classify(c: Option[char]) -> String {
+    match c {
+        None => "none",
+        Some('+') => "plus",
+        Some(x) if x.is_digit() => "digit",
+        Some(x) => "other {x}",
+    }
+}
+fn main() !io {
+    io.println(classify(Some('h')));
+    io.println(classify(Some('+')));
+    io.println(classify(Some('4')));
+    io.println(classify(None));
+}
+""", "other h\nplus\ndigit\nnone\n")
+    expect_run("s8 mut fn receiver", """
+import std.io;
+struct Counter { n: i64 }
+impl Counter {
+    mut fn inc(self) { self.n += 1; }
+    fn get(self) -> i64 { self.n }
+}
+fn main() !io {
+    var c = Counter { n: 41 };
+    c.inc();
+    io.println("{c.get()}");
+}
+""", "42\n")
 
     expect_run("cow string alias", '''
 import std.io;
