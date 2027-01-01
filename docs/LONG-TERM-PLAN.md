@@ -1,0 +1,47 @@
+# 衡 / Heng 长期开发计划
+
+> 依据：SPEC v0.1（M0 冻结）、S0-SUBSET、M1-PLAN、DESIGN §8/§10。
+> 起点：S7 完成（`aa3c562`，conformance 35/35）。本计划只排顺序与验收门，
+> 不改规范；与 SPEC 冲突时以 SPEC 为准，规范变更走 DECISIONS + edition。
+> 工作流：本地分批提交、全量 test + SAN + conformance 为每阶段合并门；
+> 不推送、不建公开仓、不对外发送，除非用户另令。
+
+## 总路线（对齐 DESIGN §10 里程碑）
+
+| 阶段 | 内容 | 验收门 |
+|---|---|---|
+| M1-S8 | FFI/unsafe/extern/emit-header；`test` 子命令；诊断 JSON 补齐；examples/08 运行 | conformance S0 全过；08 输出符预期；FFI 双向 e2e |
+| M1-S9 | 速度校准：check 吞吐基准（合成语料生成器入仓+examples 放大）、hello 体积 | 达 SPEC §13 量级或如实报告差距与原因 |
+| M1 收口 | S7 残留：RwLock/AtomicI64/U64/Bool、Mutex.lock 守卫；Windows 运行时垫片（Win32 线程/同步双实现，交叉编译验证为限）；std 冻结面补齐核对（§12.3 逐签名）；fmt 定版 | §12.3 签名表逐项有实现或明示缺口；fmt 往返幂等 |
+| M2-a stage1 骨架 | 用 S0 以 Heng 重写编译器前端（lexer/parser/check），stage0 编译产出；严格模式开 | stage1 能 check examples 全集，诊断码与 stage0 一致 |
+| M2-b stage1 全量 | own/autofix/codegen-C 移植；接口文件（§10.3）+ 增量缓存（模块哈希）；bindgen 子集；`select` | stage0 编译 stage1 成功；stage1 编译 examples+conformance 全过；增量目标实测报告 |
+| M3-a fixpoint | stage1 自编译 hengc2/hengc3 字节一致（发布后端、确定性构建） | fixpoint CI 式脚本绿；conformance 全过 |
+| M3-b 快速后端 | QBE 式 SSA 直出机器码 x86-64/aarch64 + 增量链接；双后端 conformance 双跑 | 双跑一致；开发冷编译达 §13 量级或如实报告 |
+| M3-c 工具链 | `heng` 全子命令（fmt/lint/doc/pkg）、LSP、包管理（§10.2）、bindgen 完整 | 子命令 e2e；LSP 基础请求（诊断/跳转） |
+| 1.0 前 | conformance 全集扩充（§14：全集+自动化解三件套+双后端双跑）、跨平台三平台 CI、文档（语言手册/API）、发布打包与版本策略 | §14 一致性条款全满足 |
+
+## 每阶段纪律
+
+- 合并门：该阶段验收 + 既有 conformance 不回退 + `make test` + `make SAN=1 test` 全绿。
+- 编译器源码只用 S0；新特性滞后一版才许编译器自身使用（DESIGN §8）。
+- 确定性：哈希种子固定、无时间戳入产物（fixpoint 前提，M1 起保持）。
+- 运行时 ABI（`heng_rt.h`）变更同步记录，stage1 与种子共用同一契约。
+- 未验证边界每阶段明示（如 Windows 真机、长跑压力），不以交叉编译冒充真机。
+
+## 风险与回退
+
+| 风险 | 回退 |
+|---|---|
+| 自动化解语义边界打磨超期 | 场景表冻结（§7.2）+ 三件套封顶；延期如实报告不降验收 |
+| 自举链断裂 | S0 纪律+滞后一版；每阶段跑自举链脚本（M2 起） |
+| 编译速度落空 | S9/M3 逐里程碑实测校准；目标公开标注、未达如实报告，不调口径 |
+| Windows 运行时差异 | OS 垫片隔离双实现；无真机时明示未验证 |
+| 种子规模膨胀 | S0 清单硬边界；新需求先问 stage1 是否必需 |
+
+## 未决取舍（需用户拍板才停，其余按规范推进）
+
+- 许可证：仓库无许可证文件，发布/公开前必须由用户选定（不自行添加）。
+- tcc 随工具链分发 vs 探测系统 cc（M1-PLAN §6）。
+- Map 哈希选型、环收集器配置名、fmt 细则定版（M1 内定版并记录 DECISIONS）。
+- bindgen 路线：libclang 可选 vs 内置头文件子集解析（M2 定）。
+- 目标 libc 头文件子集策略（M2 定，范围封顶）。
