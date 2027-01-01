@@ -1436,8 +1436,11 @@ static ArgPlan make_plan(Gen *g, HgNode *node, const char *ty, int conv) {
         p.drop_after = false; /* ownership transfers to callee */
     } else {
         /* S5 snapshot clone inserted by ownership pass: borrow arg that
-           conflicts with a mut borrow of the same root gets cloned. */
-        p.use_temp = converted || (!is_place(g, node) && is_droppable(g, p.ty)) ||
+           conflicts with a mut borrow of the same root gets cloned.
+           Any rvalue borrow arg is materialized into a temp so call
+           arguments evaluate strictly left-to-right (SPEC §4.1);
+           inline C argument evaluation order is unspecified. */
+        p.use_temp = converted || !is_place(g, node) ||
                      (node->flags & HG_FLAG_AUTOFIX_CLONE) != 0;
         p.drop_after = p.use_temp;
     }
@@ -4417,12 +4420,15 @@ static void gen_stmt(Gen *g, HgNode *n) {
             return;
         }
         if ((n->flags & HG_FLAG_CELL_CAPTURE) && init) {
-            Binding *b = register_cell_binding(g, pat->name, ty);
+            /* Evaluate init before registering the binding so a
+               shadowing initializer still reads the outer binding
+               (SPEC §4.3: let x = x + 1). */
             Temp t = new_temp(g, ty, true);
             emit(g, "%s = ", t.name);
             gen_convert_owned(g, init, ty);
             emit(g, ";\n");
             temp_activate(g, t);
+            Binding *b = register_cell_binding(g, pat->name, ty);
             char *df = drop_elem_fn(g, ty);
             char *tf = trace_elem_fn(g, ty);
             emit(g, "%s = hg_cell_new_typed(&%s, sizeof %s, %s, %s, %s);\n",
@@ -4433,16 +4439,27 @@ static void gen_stmt(Gen *g, HgNode *n) {
             if (b->guard) emit(g, "%s = 1;\n", b->guard);
             break;
         }
-        Binding *b = register_binding(g, pat->name, ty, false, true, true);
-        if (init && (init->kind == ND_MATCH || init->kind == ND_IF ||
-                     init->kind == ND_BLOCK || init->kind == ND_UNSAFE)) {
-            gen_assign_expr(g, b->cname, ty, init, ty);
-        } else if (init) {
-            emit(g, "%s = ", b->cname);
+        if (!init) {
+            Binding *b = register_binding(g, pat->name, ty, false, true, true);
+            if (b->guard) emit(g, "%s = 1;\n", b->guard);
+            break;
+        }
+        /* Evaluate init into a temp before registering the binding:
+           a shadowing initializer (let x = x + 1, SPEC §4.3) must
+           read the outer x, not the zero-initialized new binding. */
+        Temp t = new_temp(g, ty, true);
+        if (init->kind == ND_MATCH || init->kind == ND_IF ||
+            init->kind == ND_BLOCK || init->kind == ND_UNSAFE) {
+            gen_assign_expr(g, t.name, ty, init, ty);
+        } else {
+            emit(g, "%s = ", t.name);
             gen_convert_owned(g, init, ty);
             emit(g, ";\n");
-            if (init->kind == ND_QUESTION) { /* payload transferred */ }
         }
+        temp_activate(g, t);
+        Binding *b = register_binding(g, pat->name, ty, false, true, true);
+        emit(g, "%s = %s;\n", b->cname, t.name);
+        if (t.guard) emit(g, "%s = 0;\n", t.guard);
         if (b->guard) emit(g, "%s = 1;\n", b->guard);
         break;
     }

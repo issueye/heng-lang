@@ -1,0 +1,6 @@
+// case: run
+// spec: §4.3
+// expect: stdout: 2
+// s0: yes
+import std.io;
+fn main() !io { let x = 1; let x = x + 1; io.println("{x}"); }

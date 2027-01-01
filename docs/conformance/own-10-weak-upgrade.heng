@@ -1,0 +1,6 @@
+// case: run
+// spec: §6.6
+// expect: stdout: 5
+// s0: yes
+import std.io;
+fn main() !io !alloc { let s = Shared.new(5); let w = s.downgrade(); io.println("{w.upgrade().unwrap().get()}"); }

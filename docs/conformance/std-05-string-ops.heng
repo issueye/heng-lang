@@ -1,0 +1,6 @@
+// case: run
+// spec: §12.3
+// expect: stdout: 衡语 6 false
+// s0: yes
+import std.io;
+fn main() !io !alloc { var s = "衡"; s.push_str("语"); io.println("{s} {s.len()} {s.is_empty()}"); }

@@ -1,0 +1,7 @@
+// case: check-error
+// spec: §4.4
+// expect: diagnostic: E0200
+// s0: yes
+import std.io;
+fn f(x: i64) -> i64 { if x > 0 { return 1; } }
+fn main() !io { io.println("{f(1)}"); }

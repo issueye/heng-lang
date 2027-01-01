@@ -1,0 +1,8 @@
+// case: run
+// spec: §4.1
+// expect: stdout: 1 / 2 / 3
+// s0: yes
+import std.io;
+fn trace(v: i64) -> i64 !io { io.println("{v}"); v }
+fn add(a: i64, b: i64) -> i64 { a + b }
+fn main() !io { io.println("{add(trace(1), trace(2))}"); }

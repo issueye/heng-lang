@@ -1,0 +1,10 @@
+// case: run
+// spec: §5.6
+// expect: stdout: miao
+// s0: yes
+// dual: c-only 快速后端未覆盖 dyn Trait（E0902 明示拒绝，docs/FAST-BACKEND.md §8）
+import std.io;
+trait Speak { fn say(self) -> String; }
+struct Cat { name: String }
+impl Speak for Cat { fn say(self) -> String { self.name } }
+fn main() !io !alloc { let s: dyn Speak = Cat { name: "miao" }; io.println(s.say()); }

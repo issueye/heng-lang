@@ -25,7 +25,7 @@ def parse_header(path):
     meta = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
-            m = re.match(r"//\s*(case|spec|expect|s0):\s*(.*)", line)
+            m = re.match(r"//\s*(case|spec|expect|s0|dual):\s*(.*)", line)
             if m:
                 meta[m.group(1)] = m.group(2).strip()
             elif line.strip() and not line.startswith("//"):
@@ -75,11 +75,18 @@ def main():
     for path in sorted(glob.glob(os.path.join(ROOT, "docs/conformance/*.heng"))):
         meta = parse_header(path)
         cases.append((path, meta.get("case", "run")))
-    passed = failed = 0
+    passed = failed = skipped = 0
     failures = []
     for path, case in cases:
         name = os.path.relpath(path, ROOT)
         if filt and filt not in name:
+            continue
+        dual = parse_header(path).get("dual", "")
+        if dual.startswith("c-only"):
+            # Explicit fast-backend gap (E0902): counted and printed,
+            # never silently treated as dual-run pass (SPEC §14).
+            skipped += 1
+            print(f"SKIP {name} {case}: {dual}")
             continue
         if case == "check-error":
             rc_c, code_c = check_error_one(path, "c")
@@ -89,7 +96,14 @@ def main():
         else:
             rc_c, out_c, err_c = run_one(path, case, "c")
             rc_f, out_f, err_f = run_one(path, case, "fast")
-            want_rc = 101 if case == "run-panic" else 0
+            if case == "run-panic":
+                want_rc = 101
+            elif case == "run-exit":
+                meta = parse_header(path)
+                want_rc = int(re.search(r"exit:\s*(\d+)",
+                                        meta.get("expect", "")).group(1))
+            else:
+                want_rc = 0
             ok = rc_c == rc_f == want_rc and out_c == out_f
             detail = (f"C rc={rc_c} out={out_c.strip()!r}, "
                       f"fast rc={rc_f} out={out_f.strip()!r}")
@@ -107,7 +121,7 @@ def main():
             failures.append(f"{name} {case}: {detail}")
             print(f"DIFF {name} {case}: {detail}")
     print(f"dual-run: {passed} passed, {failed} failed, "
-          f"{passed + failed} total")
+          f"{skipped} skipped (c-only), {passed + failed + skipped} total")
     return 1 if failed else 0
 
 

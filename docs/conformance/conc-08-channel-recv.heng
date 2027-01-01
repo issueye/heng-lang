@@ -1,0 +1,6 @@
+// case: run
+// spec: §9.2
+// expect: stdout: 9
+// s0: yes
+import std.io;
+fn main() !io !alloc { let pair = Channel.bounded<i64>(2); let tx = pair.0; let rx = pair.1; tx.send(9); io.println("{rx.recv().unwrap()}"); }

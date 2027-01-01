@@ -1,0 +1,7 @@
+// case: run
+// spec: §5.6
+// expect: stdout: 42 衡
+// s0: yes
+import std.io;
+fn id<T>(take v: T) -> T { v }
+fn main() !io !alloc { io.println("{id(42)} {id("衡")}"); }

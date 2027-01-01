@@ -1,0 +1,7 @@
+// case: run
+// spec: §9.1
+// expect: stdout: in / out
+// s0: yes
+import std.io;
+import std.task;
+fn main() !io !alloc { task.scope(|s| { s.spawn(|| io.println("in")); }); io.println("out"); }

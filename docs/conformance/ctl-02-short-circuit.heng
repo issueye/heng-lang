@@ -1,0 +1,7 @@
+// case: run
+// spec: §4.1
+// expect: stdout: false true
+// s0: yes
+import std.io;
+fn boom() -> bool { panic("boom"); }
+fn main() !io { io.println("{false && boom()} {true || boom()}"); }

@@ -1,0 +1,6 @@
+// case: run
+// spec: §5.1/§4.5
+// expect: stdout: 1 a 10
+// s0: yes
+import std.io;
+fn main() !io !alloc { let t = (1, "a"); var s = 0; for i in 1..=4 { s += i; } io.println("{t.0} {t.1} {s}"); }

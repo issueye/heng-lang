@@ -1,0 +1,6 @@
+// case: run
+// spec: §2.3
+// expect: stdout: 42
+// s0: yes
+import std.io;
+fn main() !io { let 衡值 = 42; io.println("{衡值}"); }

@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A8",
+  "kind": "shared",
+  "tier": 2,
+  "message": "跨任务捕获 Shared v，已原地升级 SyncShared（原子计数+锁）",
+  "file": "fix-06-cross-task-shared.heng",
+  "line": 7,
+  "col": 66
+ }
+]

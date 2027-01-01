@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A4",
+  "kind": "clone",
+  "tier": 2,
+  "message": "返回借用别名 alias，已提升为拥有的值（深克隆）",
+  "file": "fix-15-return-local-deep.heng",
+  "line": 7,
+  "col": 61
+ }
+]

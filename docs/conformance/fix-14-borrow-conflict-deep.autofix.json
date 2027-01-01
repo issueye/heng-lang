@@ -1,0 +1,20 @@
+[
+ {
+  "rule": "A4",
+  "kind": "clone",
+  "tier": 1,
+  "message": "返回借用别名 r，已提升为拥有的值（COW 克隆）",
+  "file": "fix-14-borrow-conflict-deep.heng",
+  "line": 7,
+  "col": 60
+ },
+ {
+  "rule": "A2",
+  "kind": "snapshot",
+  "tier": 2,
+  "message": "只读借用与 mut 借用同根 w 重叠，只读侧已快照克隆",
+  "file": "fix-14-borrow-conflict-deep.heng",
+  "line": 8,
+  "col": 61
+ }
+]

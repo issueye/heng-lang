@@ -1,0 +1,8 @@
+// case: autofix
+// spec: §7.2-A1
+// expect: autofix: clone tier2; stdout: 衡 3
+// s0: yes
+import std.io;
+struct Wrap { s: String }
+fn consume(take w: Wrap) -> usize { w.s.len() }
+fn main() !io !alloc { let w = Wrap { s: "衡" }; let n = consume(w); io.println("{w.s} {n}"); }

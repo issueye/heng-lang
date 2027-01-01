@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A1",
+  "kind": "clone",
+  "tier": 1,
+  "message": "s 交出后又被使用，已在交出点插入 COW 克隆",
+  "file": "fix-07-strict-mode-error.heng",
+  "line": 9,
+  "col": 65
+ }
+]

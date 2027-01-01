@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A1",
+  "kind": "clone",
+  "tier": 2,
+  "message": "w 交出后又被使用，已在交出点插入深克隆",
+  "file": "fix-13-use-after-take-deep.heng",
+  "line": 8,
+  "col": 83
+ }
+]

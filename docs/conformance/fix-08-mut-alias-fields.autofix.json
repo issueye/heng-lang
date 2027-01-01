@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A3",
+  "kind": "borrow-shrink",
+  "tier": 1,
+  "message": "同根不相交字段 p.a 与 p.b 并行 mut 借用，已字段拆分",
+  "file": "fix-08-mut-alias-fields.heng",
+  "line": 8,
+  "col": 48
+ }
+]

@@ -1,0 +1,6 @@
+// case: autofix
+// spec: §7.2-A8
+// expect: autofix: lock-wrap tier2; stdout: 2
+// s0: yes
+import std.io;
+fn main() !io !alloc { let m = Mutex.new(1); m.with_lock(|mut g| { g += 1; }); io.println("{m.with_lock(|g| g)}"); }

@@ -1,0 +1,6 @@
+// case: run
+// spec: §4.4
+// expect: stdout: 先 / 后
+// s0: yes
+import std.io;
+fn main() !io { defer io.println("后"); io.println("先"); }

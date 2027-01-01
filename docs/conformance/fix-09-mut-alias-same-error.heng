@@ -1,0 +1,7 @@
+// case: check-error
+// spec: §7.2-A3
+// expect: diagnostic: E0503
+// s0: yes
+import std.io;
+fn bump(mut x: i64, mut y: i64) { x += 1; y += 2; }
+fn main() !io { var v = 1; bump(v, v); io.println("{v}"); }

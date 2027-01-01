@@ -1,0 +1,6 @@
+// case: run-panic
+// spec: §12.2
+// expect: panic: division by zero
+// s0: yes
+import std.io;
+fn main() !io { var z = 0; io.println("{1 / z}"); }

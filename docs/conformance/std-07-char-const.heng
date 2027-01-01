@@ -1,0 +1,7 @@
+// case: run
+// spec: §12.3/§5.8
+// expect: stdout: true 7 42
+// s0: yes
+import std.io;
+const N: i64 = 40 + 2;
+fn main() !io { let c = '7'; io.println("{c.is_digit()} {c.to_digit()} {N}"); }

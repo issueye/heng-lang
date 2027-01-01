@@ -1,0 +1,8 @@
+// case: autofix
+// spec: §7.2-A2
+// expect: autofix: snapshot tier2; stdout: 衡
+// s0: yes
+import std.io;
+struct Wrap { s: String }
+fn f(mut w: Wrap, r: Wrap) -> String { w.s.push_str("!"); r.s }
+fn main() !io !alloc { var w = Wrap { s: "衡" }; io.println(f(w, w)); }

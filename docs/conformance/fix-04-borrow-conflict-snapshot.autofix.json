@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A2",
+  "kind": "snapshot",
+  "tier": 1,
+  "message": "只读视图 view 与 ys 的修改重叠，只读侧已快照（COW）",
+  "file": "fix-04-borrow-conflict-snapshot.heng",
+  "line": 6,
+  "col": 69
+ }
+]

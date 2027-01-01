@@ -1,0 +1,6 @@
+// case: run
+// spec: §4.5
+// expect: stdout: false true
+// s0: yes
+import std.io;
+fn main() !io { var z = 0.0; let n = z / z; io.println("{n == n} {n != n}"); }

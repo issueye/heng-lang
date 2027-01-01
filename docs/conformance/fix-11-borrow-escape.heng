@@ -1,0 +1,7 @@
+// case: autofix
+// spec: §7.2-A9
+// expect: autofix: clone tier1; stdout: 衡 衡
+// s0: yes
+import std.io;
+struct Bag { item: String }
+fn main() !io !alloc { let s = "衡"; let alias = s; let bag = Bag { item: alias }; io.println("{bag.item} {s}"); }

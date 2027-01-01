@@ -178,14 +178,19 @@ heng build --emit-ssa file.heng            # 打印 SSA 文本
 
 ## 8. 覆盖与未覆盖（随批次更新）
 
-已覆盖：examples 8 例 + conformance 全部 53 例在双后端下一致
+已覆盖：examples 8 例 + conformance 92 例中 89 例在双后端下一致
 （`make dual-run`，含原 stage1-only 的 conc-06 select——seed 前端
-已补 `chan.select` 识别，C 后端同步支持）。hello fast 二进制
+已补 `chan.select` 识别，C 后端同步支持）；3 例标 `dual: c-only`
+明示跳过（dyn Trait、if-let、用户 Iterator collect，
+见下未覆盖）。hello fast 二进制
 85,856 B（动态链接 libc/libm，未 strip；§13.1 静态 strip <200KB
 口径为发布后端，fast 产物不冒充）。
 
 未覆盖（E0902 明示或明示差异，待后续阶段）：stage1 移植；
-aarch64 运行验证（无 qemu，见 §6）；`dyn Trait` 方法分发完整面；
+aarch64 运行验证（无 qemu，见 §6）；`dyn Trait` 方法分发完整面
+（此前段错误，现 lowering 前置扫描以 E0902 明示拒绝）；
+`if-let`/`while-let`、
+用户 `Iterator` 的 `collect`/`for` 迭代（E0902）；
 直接递归类型深链 drop 栈深度（word 模型递归释放，C 后端有
 recbox 队列）；`repr(C)` 结构体按值 FFI；`--lib` 静态库；
 Windows/macOS 目标（ELF/Linux only）；panic 路径 defer/drop；

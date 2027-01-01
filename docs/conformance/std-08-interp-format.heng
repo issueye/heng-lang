@@ -1,0 +1,6 @@
+// case: run
+// spec: §4.6
+// expect: stdout: ff 3.14 0007
+// s0: yes
+import std.io;
+fn main() !io !alloc { io.println("{255:x} {3.14159:.2} {7:04}"); }

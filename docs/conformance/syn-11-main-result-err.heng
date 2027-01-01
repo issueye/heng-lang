@@ -1,0 +1,6 @@
+// case: run-exit
+// spec: §12.1
+// expect: exit: 1; stderr: boom
+// s0: yes
+import std.io;
+fn main() -> Result<(), String> !io !alloc { Err("boom") }

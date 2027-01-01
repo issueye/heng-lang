@@ -1,0 +1,8 @@
+// case: autofix
+// spec: §7.2-A4
+// expect: autofix: clone tier2; stdout: 衡
+// s0: yes
+import std.io;
+struct Wrap { s: String }
+fn make() -> Wrap { let w = Wrap { s: "衡" }; let alias = w; alias }
+fn main() !io !alloc { io.println(make().s); }

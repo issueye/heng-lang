@@ -1,0 +1,6 @@
+// case: run-panic
+// spec: §12.2
+// expect: panic: assertion failed
+// s0: yes
+import std.io;
+fn main() !io { assert(1 == 2); io.println("x"); }

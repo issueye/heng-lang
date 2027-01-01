@@ -1603,8 +1603,10 @@ impl Gen {
             p.use_temp = true;
             p.drop_after = false;
         } else {
-            p.use_temp = converted ||
-                (!self.is_place(node) && self.is_droppable(p.ty)) ||
+            // Materialize any rvalue borrow arg: call arguments
+            // evaluate strictly left-to-right (SPEC §4.1); inline
+            // C argument evaluation order is unspecified.
+            p.use_temp = converted || !self.is_place(node) ||
                 (self.flags(node) & FLAG_AUTOFIX_CLONE) != 0;
             p.drop_after = p.use_temp;
         }
@@ -5841,12 +5843,14 @@ impl Gen {
             return;
         }
         if (self.flags(node) & FLAG_CELL_CAPTURE) != 0 && init >= 0 {
-            let b = self.register_cell_binding(self.name(pat), ty);
+            // Init first, binding second: shadowing initializer
+            // reads the outer binding (SPEC §4.3).
             let t = self.new_temp(ty, true);
             self.emit("{t.name} = ");
             self.gen_convert_owned(init, ty);
             self.emit(";\n");
             self.temp_activate(t);
+            let b = self.register_cell_binding(self.name(pat), ty);
             var df = self.drop_elem_fn(ty);
             var tf = self.trace_elem_fn(ty);
             if df.is_empty() {
@@ -5870,18 +5874,32 @@ impl Gen {
             }
             return;
         }
+        if init < 0 {
+            let b0 = self.register_binding(self.name(pat), ty, false,
+                                           true, true);
+            if !b0.guard.is_empty() {
+                self.emit("{b0.guard} = 1;\n");
+            }
+            return;
+        }
+        // Evaluate init into a temp before registering the binding:
+        // let x = x + 1 must read the outer x (SPEC §4.3).
+        let t = self.new_temp(ty, true);
+        let ik = self.kind(init);
+        if ik == ND_MATCH || ik == ND_IF || ik == ND_BLOCK ||
+           ik == ND_UNSAFE {
+            self.gen_assign_expr(t.name, ty, init, ty);
+        } else {
+            self.emit("{t.name} = ");
+            self.gen_convert_owned(init, ty);
+            self.emit(";\n");
+        }
+        self.temp_activate(t);
         let b = self.register_binding(self.name(pat), ty, false, true,
                                       true);
-        if init >= 0 {
-            let ik = self.kind(init);
-            if ik == ND_MATCH || ik == ND_IF || ik == ND_BLOCK ||
-               ik == ND_UNSAFE {
-                self.gen_assign_expr(b.cname, ty, init, ty);
-            } else {
-                self.emit("{b.cname} = ");
-                self.gen_convert_owned(init, ty);
-                self.emit(";\n");
-            }
+        self.emit("{b.cname} = {t.name};\n");
+        if !t.guard.is_empty() {
+            self.emit("{t.guard} = 0;\n");
         }
         if !b.guard.is_empty() {
             self.emit("{b.guard} = 1;\n");

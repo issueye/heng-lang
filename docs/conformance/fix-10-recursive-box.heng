@@ -1,0 +1,8 @@
+// case: autofix
+// spec: §7.2-A6
+// expect: autofix: box tier1; stdout: 8
+// s0: yes
+import std.io;
+enum Tree { Leaf(i64), Node(Option<Tree>) }
+fn depth(t: Tree) -> i64 { match t { Tree.Leaf(v) => v, Tree.Node(o) => match o { Some(u) => depth(u) + 1, None => 0 } } }
+fn main() !io !alloc { let t = Tree.Node(Some(Tree.Leaf(7))); io.println("{depth(t)}"); }

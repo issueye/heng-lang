@@ -1,0 +1,6 @@
+// case: run
+// spec: §5.5
+// expect: stdout: big
+// s0: yes
+import std.io;
+fn main() !io !alloc { let v = match 5 { x if x > 3 => "big", _ => "small" }; io.println(v); }

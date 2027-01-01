@@ -1,0 +1,8 @@
+// case: run
+// spec: §6.7
+// expect: stdout: body / drop 2 / drop 1
+// s0: yes
+import std.io;
+struct R { v: i64 }
+impl R { fn deinit(self) !io { io.println("drop {self.v}"); } }
+fn main() !io { let a = R { v: 1 }; let b = R { v: 2 }; io.println("body"); }

@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A1",
+  "kind": "clone",
+  "tier": 1,
+  "message": "s 交出后又被使用，已在交出点插入 COW 克隆",
+  "file": "fix-01-use-after-take-cow.heng",
+  "line": 7,
+  "col": 70
+ }
+]

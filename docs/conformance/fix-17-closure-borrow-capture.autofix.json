@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A5",
+  "kind": "borrow-shrink",
+  "tier": 1,
+  "message": "不逃逸闭包借捕获 n",
+  "file": "fix-17-closure-borrow-capture.heng",
+  "line": 6,
+  "col": 45
+ }
+]

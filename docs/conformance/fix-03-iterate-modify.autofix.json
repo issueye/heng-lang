@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A7",
+  "kind": "snapshot",
+  "tier": 1,
+  "message": "迭代时修改容器，已快照迭代（COW 缓冲区共享，写入时复制）",
+  "file": "fix-03-iterate-modify.heng",
+  "line": 6,
+  "col": 70
+ }
+]

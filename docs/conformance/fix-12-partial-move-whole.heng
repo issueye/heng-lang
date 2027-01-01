@@ -1,0 +1,8 @@
+// case: autofix
+// spec: §7.2-A10
+// expect: autofix: clone tier2; stdout: 衡 3
+// s0: yes
+import std.io;
+struct Pair { a: String, b: String }
+fn consume(take s: String) -> usize { s.len() }
+fn main() !io !alloc { let p = Pair { a: "衡", b: "x" }; let n = consume(p.a); let q = p; io.println("{q.a} {n}"); }

@@ -1,0 +1,6 @@
+// case: run-panic
+// spec: §12.2
+// expect: panic: shift out of bounds
+// s0: yes
+import std.io;
+fn main() !io { var n = 64; io.println("{1 << n}"); }

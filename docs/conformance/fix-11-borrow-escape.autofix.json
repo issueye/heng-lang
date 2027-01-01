@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A9",
+  "kind": "clone",
+  "tier": 1,
+  "message": "借用别名 alias 逃逸存入容器/字段，已提升克隆",
+  "file": "fix-11-borrow-escape.heng",
+  "line": 7,
+  "col": 74
+ }
+]

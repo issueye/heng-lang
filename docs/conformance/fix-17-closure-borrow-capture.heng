@@ -1,0 +1,6 @@
+// case: autofix
+// spec: §7.2-A5
+// expect: autofix: borrow-shrink tier1; stdout: 1 2 2
+// s0: yes
+import std.io;
+fn main() !io !alloc { var n = 0; let inc = || { n += 1; n }; io.println("{inc()} {inc()} {n}"); }

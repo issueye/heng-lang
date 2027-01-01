@@ -1,0 +1,6 @@
+// case: run-panic
+// spec: §12.2
+// expect: panic: unwrap on None
+// s0: yes
+import std.io;
+fn main() !io { let o: Option<i64> = None; io.println("{o.unwrap()}"); }

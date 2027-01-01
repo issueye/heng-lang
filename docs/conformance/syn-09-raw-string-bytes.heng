@@ -1,0 +1,6 @@
+// case: run
+// spec: §2.4
+// expect: stdout: a\nb / 2
+// s0: yes
+import std.io;
+fn main() !io !alloc { let b = b"hi"; io.println(r"a\nb"); io.println("{b.len()}"); }

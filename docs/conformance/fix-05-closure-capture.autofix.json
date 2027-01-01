@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A5",
+  "kind": "clone",
+  "tier": 2,
+  "message": "逃逸闭包克隆捕获 s",
+  "file": "fix-05-closure-capture.heng",
+  "line": 8,
+  "col": 5
+ }
+]

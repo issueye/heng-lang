@@ -1,0 +1,11 @@
+[
+ {
+  "rule": "A6",
+  "kind": "box",
+  "tier": 1,
+  "message": "递归类型 Tree 的字段 Option<Tree> 已自动堆装箱",
+  "file": "fix-10-recursive-box.heng",
+  "line": 6,
+  "col": 29
+ }
+]

@@ -1,0 +1,20 @@
+[
+ {
+  "rule": "A8",
+  "kind": "lock-wrap",
+  "tier": 2,
+  "message": "Mutex.with_lock 已锁包装（锁点为闭包调用）",
+  "file": "fix-16-lock-wrap.heng",
+  "line": 6,
+  "col": 57
+ },
+ {
+  "rule": "A8",
+  "kind": "lock-wrap",
+  "tier": 2,
+  "message": "Mutex.with_lock 已锁包装（锁点为闭包调用）",
+  "file": "fix-16-lock-wrap.heng",
+  "line": 6,
+  "col": 104
+ }
+]

@@ -1983,7 +1983,12 @@ static void exec_cleanups(FnCtx *c, int min_depth, bool pop) {
             }
             c->bindings = chain;
             c->depth = e->depth;
-            Val v = lower_block(c, e->defer_block, "()");
+            /* defer operand is an expression; only a block operand
+               lowers as a block (defer { ... }), other forms
+               (defer f(x)) lower as a discarded expression. */
+            Val v = e->defer_block->kind == ND_BLOCK
+                ? lower_block(c, e->defer_block, "()")
+                : lower_expr(c, e->defer_block, NULL);
             if (v.owned && needs_drop(v.ty)) drop_value(c, v.ty, v.reg);
             c->bindings = saved;
             c->depth = saved_depth;
@@ -3743,6 +3748,18 @@ static ArgPlan plan_arg(FnCtx *c, HgNode *node, const char *ty, int conv) {
     /* borrow */
     Val v = lower_expr(c, node, ty);
     p.reg = v.reg;
+    if ((node->flags & HG_FLAG_AUTOFIX_CLONE) && needs_drop(ty)) {
+        /* A2 snapshot: read side must not observe the mut borrow's
+           writes, so clone before the call and drop after (the C
+           backend materializes the same clone via make_plan). */
+        int cloned = clone_value(c, ty, v.reg);
+        if (v.owned) drop_value(c, v.ty, v.reg);
+        int slot = alloc_slot(c);
+        store_slot(c, slot, cloned);
+        p.drop_slot = slot; p.drop_ty = ty;
+        p.reg = load_slot(c, slot);
+        return p;
+    }
     if (v.owned && needs_drop(v.ty)) {
         int slot = alloc_slot(c);
         store_slot(c, slot, v.reg);
@@ -6173,6 +6190,20 @@ static void gen_fnwrap(Lower *lo, const char *fn_name) {
 
 /* ---------------- module assembly ---------------- */
 
+/* Constructs the fast backend does not cover yet must fail with
+   E0902, never silently miscompile: dyn Trait dispatch currently
+   segfaults on this backend (docs/FAST-BACKEND.md §8). Reject up
+   front until implemented. */
+static void scan_unsupported(Lower *lo, HgNode *n, bool *dyn_done) {
+    if (!n) return;
+    if (!*dyn_done && n->ty && strstr(n->ty, "dyn ")) {
+        unsupported(lo, n, "dyn Trait（快速后端）");
+        *dyn_done = true;
+    }
+    for (size_t i = 0; i < n->kids.len; i++)
+        scan_unsupported(lo, hg_node_kid(n, i), dyn_done);
+}
+
 SsaModule *hg_ssa_lower(HgArena *arena, HgNode *mod, HgDiags *diags,
                         const SsaLowerOpts *opts) {
     Lower *lo = hg_arena_alloc(arena, sizeof *lo);
@@ -6185,6 +6216,10 @@ SsaModule *hg_ssa_lower(HgArena *arena, HgNode *mod, HgDiags *diags,
     lo->dict_done = hg_hash_new();
     lo->fn_syms = hg_hash_new();
 
+    {
+        bool dyn_done = false;
+        scan_unsupported(lo, mod, &dyn_done);
+    }
     /* variadic extern / extern variables: C backend only (M3-c) */
     for (size_t i = 0; i < mod->kids.len; i++) {
         HgNode *item = hg_node_kid(mod, i);

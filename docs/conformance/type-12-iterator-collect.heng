@@ -1,0 +1,9 @@
+// case: run
+// spec: §12.3
+// expect: stdout: 3
+// s0: yes
+// dual: c-only 快速后端未覆盖用户 Iterator collect（E0902，docs/FAST-BACKEND.md §8）
+import std.io;
+struct Counter { n: i64 }
+impl Iterator for Counter { type Item = i64; fn next(mut self) -> Option<i64> { if self.n >= 3 { return None; } self.n += 1; Some(self.n) } }
+fn main() !io !alloc { var c = Counter { n: 0 }; io.println("{c.collect().len()}"); }

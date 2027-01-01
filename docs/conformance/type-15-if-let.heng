@@ -1,0 +1,7 @@
+// case: run
+// spec: §5.5
+// expect: stdout: 3
+// s0: yes
+// dual: c-only 快速后端未覆盖 if-let（E0902，docs/FAST-BACKEND.md §8）
+import std.io;
+fn main() !io { let o = Some(3); if let Some(n) = o { io.println("{n}"); } }

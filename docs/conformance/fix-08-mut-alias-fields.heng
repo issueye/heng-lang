@@ -1,0 +1,8 @@
+// case: autofix
+// spec: §7.2-A3
+// expect: autofix: borrow-shrink tier1; stdout: 2 12
+// s0: yes
+import std.io;
+struct P { a: i64, b: i64 }
+fn bump(mut x: i64, mut y: i64) { x += 1; y += 2; }
+fn main() !io { var p = P { a: 1, b: 10 }; bump(p.a, p.b); io.println("{p.a} {p.b}"); }
