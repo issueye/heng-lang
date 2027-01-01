@@ -1,0 +1,7 @@
+// case: test
+// spec: §13
+// expect: stdout: 2 tests: 2 passed, 0 failed
+// s0: yes
+fn add(a: i64, b: i64) -> i64 pure { a + b }
+test "adds" { assert(add(2, 3) == 5); }
+test "zero" { assert(add(0, 0) == 0); }

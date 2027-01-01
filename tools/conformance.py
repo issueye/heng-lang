@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Conformance runner: reads case headers in docs/conformance/*.heng.
 
-Categories: run | run-panic | check-error | autofix (see docs/conformance/README.md).
+Categories: run | run-panic | check-error | autofix | test (see docs/conformance/README.md).
 Cases beyond the current compiler stage are reported as SKIP with a reason,
 never silently counted as pass.
 """
@@ -57,6 +57,13 @@ def main():
                     passed += 1
                 else:
                     failed += 1; failures.append(f"{name}: want stdout {want!r}, got rc={rc} out={out.strip()!r} err={err.strip()[:200]!r}")
+            elif case == "test":
+                want = expect.split("stdout:", 1)[1].strip()
+                rc, out, err = run_cmd([HENG, "test", path])
+                if rc == 0 and want in out:
+                    passed += 1
+                else:
+                    failed += 1; failures.append(f"{name}: want test stdout {want!r}, got rc={rc} out={out.strip()!r} err={err.strip()[:200]!r}")
             elif case == "run-panic":
                 want = expect.split("panic:", 1)[1].strip()
                 rc, out, err = run_cmd([HENG, "run", path])

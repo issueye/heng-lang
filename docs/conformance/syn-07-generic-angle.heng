@@ -1,0 +1,12 @@
+// case: run
+// spec: §3/§5.6
+// expect: stdout: 1
+// s0: yes
+import std.io;
+fn sort2<T: Ord>(mut xs: List<T>) { xs.sort(); }
+fn main() !io !alloc {
+    var xs: List<i64> = [3, 1, 2];
+    sort2<i64>(xs);
+    let q: Option<Shared<i64>> = Some(Shared.new(xs[0]));
+    io.println("{q.unwrap().get()}");
+}

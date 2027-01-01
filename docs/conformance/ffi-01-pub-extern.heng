@@ -1,0 +1,9 @@
+// case: run
+// spec: §11
+// expect: stdout: 42
+// s0: yes
+import std.io;
+#[repr(C)]
+pub struct Point { x: i32, y: i32 }
+pub extern "C" fn point_sum(p: Point) -> i32 pure { p.x + p.y }
+fn main() !io { io.println("{point_sum(Point { x: 20, y: 22 })}"); }

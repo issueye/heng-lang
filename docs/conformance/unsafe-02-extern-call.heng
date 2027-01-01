@@ -1,0 +1,7 @@
+// case: run
+// spec: §11
+// expect: stdout: 3
+// s0: yes
+import std.io;
+extern "C" { fn abs(x: i32) -> i32; }
+fn main() !io { unsafe { io.println("{abs(-3)}"); } }

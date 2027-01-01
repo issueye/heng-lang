@@ -1,0 +1,6 @@
+// case: check-error
+// spec: §11
+// expect: diagnostic: E0701
+// s0: yes
+extern "C" { fn abs(x: i32) -> i32; }
+fn main() { let v = abs(-3); }

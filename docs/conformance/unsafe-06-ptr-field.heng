@@ -1,0 +1,6 @@
+// case: check-error
+// spec: §11
+// expect: diagnostic: E0703
+// s0: yes
+struct S { p: *u8 }
+fn main() {}

@@ -1,0 +1,6 @@
+// case: check-error
+// spec: §3
+// expect: diagnostic: E0300
+// s0: yes
+fn f[T](x: List[T]) -> usize { x.len() }
+fn main() {}

@@ -1,0 +1,16 @@
+// case: run
+// spec: §11
+// expect: stdout: 42
+// s0: yes
+import std.io;
+#[repr(C)]
+struct Point { x: i32, y: i32 }
+fn main() !io !alloc {
+    unsafe {
+        let p: *Point = mem.alloc<Point>(1);
+        p.x = 20;
+        (*p).y = 22;
+        io.println("{p.x + (*p).y}");
+        mem.free(p);
+    }
+}

@@ -11,7 +11,7 @@
 
 | 阶段 | 内容 | 验收门 |
 |---|---|---|
-| M1-S8 | FFI/unsafe/extern/emit-header；`test` 子命令；诊断 JSON 补齐；examples/08 运行 | conformance S0 全过；08 输出符预期；FFI 双向 e2e |
+| M1-S8 | FFI/unsafe/extern/emit-header；`test` 子命令；诊断 JSON 补齐；examples/08 运行（已完成，含泛型 `<>` 整仓替换；未做项见 FFI.md） | conformance 45/45；08 输出符预期；FFI 双向 e2e |
 | M1-S9 | 速度校准：check 吞吐基准（合成语料生成器入仓+examples 放大）、hello 体积 | 达 SPEC §13 量级或如实报告差距与原因 |
 | M1 收口 | S7 残留：RwLock/AtomicI64/U64/Bool、Mutex.lock 守卫；Windows 运行时垫片（Win32 线程/同步双实现，交叉编译验证为限）；std 冻结面补齐核对（§12.3 逐签名）；fmt 定版 | §12.3 签名表逐项有实现或明示缺口；fmt 往返幂等 |
 | M2-a stage1 骨架 | 用 S0 以 Heng 重写编译器前端（lexer/parser/check），stage0 编译产出；严格模式开 | stage1 能 check examples 全集，诊断码与 stage0 一致 |
