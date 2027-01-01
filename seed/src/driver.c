@@ -2,6 +2,7 @@
 #include "check.h"
 #include "own.h"
 #include "codegen.h"
+#include "fmt.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -25,10 +26,11 @@ typedef struct {
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: heng <check|build|run|test> [--diagnostics=json] [--report-autofix] "
+        "usage: heng <check|build|run|test|fmt> [--diagnostics=json] [--report-autofix] "
         "[--strict-ownership] [--autofix-budget=N] "
         "[--dump-ast] [--emit-c] [--lib] [--emit-header=path] "
         "[--filter=substr] [-o out] <file.heng>\n"
+        "       heng fmt [--check] [-w|--write] <file.heng>...\n"
         "       heng --version\n");
 }
 
@@ -111,7 +113,72 @@ static size_t print_diags(Opts *o, HgDiags *d, size_t from) {
     return d->diags.len;
 }
 
+/* heng fmt: token-stream formatting (fmt.h). Parse first: lex/parse
+   errors (incl. old [] generics E0300) refuse output, exit 1. */
+static int fmt_main(int argc, char **argv) {
+    bool check = false, write = false;
+    const char *files[256]; int nfiles = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--check") == 0) check = true;
+        else if (strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--write") == 0) write = true;
+        else if (argv[i][0] == '-') {
+            fprintf(stderr, "heng fmt: unknown flag %s\n", argv[i]);
+            return 2;
+        } else if (nfiles < 256) files[nfiles++] = argv[i];
+    }
+    if (nfiles == 0) { usage(); return 2; }
+    if (!check && !write && nfiles > 1) {
+        fprintf(stderr, "heng fmt: stdout mode takes one file (use -w for many)\n");
+        return 2;
+    }
+    int rc = 0;
+    for (int fi = 0; fi < nfiles; fi++) {
+        size_t len;
+        char *src = hg_read_file(files[fi], &len);
+        if (!src) {
+            fprintf(stderr, "heng: cannot read %s\n", files[fi]);
+            return 2;
+        }
+        HgArena *arena = hg_arena_new();
+        HgDiags diags;
+        hg_diags_init(&diags, arena, src);
+        diags.main_file = files[fi];
+        hg_parse(arena, files[fi], src, len, &diags);
+        if (hg_diags_has_errors(&diags)) {
+            hg_diags_print_range(&diags, 0, false, false, stderr);
+            rc = 1;
+        } else {
+            char *out = hg_fmt_source(src, len);
+            if (check) {
+                if (strcmp(out, src) != 0) {
+                    fprintf(stderr, "%s: not formatted\n", files[fi]);
+                    rc = 1;
+                }
+            } else if (write) {
+                if (strcmp(out, src) != 0) {
+                    FILE *f = fopen(files[fi], "wb");
+                    if (!f) {
+                        fprintf(stderr, "heng: cannot write %s\n", files[fi]);
+                        rc = 2;
+                    } else {
+                        fputs(out, f);
+                        fclose(f);
+                    }
+                }
+            } else {
+                fputs(out, stdout);
+            }
+            free(out);
+        }
+        hg_vec_free(&diags.diags);
+        hg_arena_free(arena);
+        free(src);
+    }
+    return rc;
+}
+
 int hg_driver_main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "fmt") == 0) return fmt_main(argc, argv);
     if (argc < 3) { usage(); return 2; }
     Opts o = {0};
     o.autofix_budget = -1;

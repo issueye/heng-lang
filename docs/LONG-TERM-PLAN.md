@@ -13,7 +13,7 @@
 |---|---|---|
 | M1-S8 | FFI/unsafe/extern/emit-header；`test` 子命令；诊断 JSON 补齐；examples/08 运行（已完成，含泛型 `<>` 整仓替换；未做项见 FFI.md） | conformance 45/45；08 输出符预期；FFI 双向 e2e |
 | M1-S9 | 速度校准：check 吞吐基准（合成语料生成器入仓+examples 放大）、hello 体积（已完成，报告见 docs/BENCH.md：mixed/examples check 与动态 hello 达量级；泛型极端密度、转译 C 冷编译、glibc 静态 hello 未达并记录原因） | 达 SPEC §13 量级或如实报告差距与原因 |
-| M1 收口 | S7 残留：RwLock/AtomicI64/U64/Bool、Mutex.lock 守卫；Windows 运行时垫片（Win32 线程/同步双实现，交叉编译验证为限）；std 冻结面补齐核对（§12.3 逐签名）；fmt 定版 | §12.3 签名表逐项有实现或明示缺口；fmt 往返幂等 |
+| M1 收口 | 已完成（2027-01-01，四批本地提交）：S7 残留 RwLock/Atomic/守卫；Windows 运行时垫片（hg_os.h 双实现，win-check 语法核对为限、真机未验，见 WINDOWS.md）；std 冻结面 §12.3 逐签名补齐（STD-AUDIT）；fmt 定版（DECISIONS §13） | conformance 52/52；fmt 全语料往返幂等 |
 | M2-a stage1 骨架 | 用 S0 以 Heng 重写编译器前端（lexer/parser/check），stage0 编译产出；严格模式开 | stage1 能 check examples 全集，诊断码与 stage0 一致 |
 | M2-b stage1 全量 | own/autofix/codegen-C 移植；接口文件（§10.3）+ 增量缓存（模块哈希）；bindgen 子集；`select` | stage0 编译 stage1 成功；stage1 编译 examples+conformance 全过；增量目标实测报告 |
 | M3-a fixpoint | stage1 自编译 hengc2/hengc3 字节一致（发布后端、确定性构建） | fixpoint CI 式脚本绿；conformance 全过 |
@@ -43,6 +43,6 @@
 
 - 许可证：仓库无许可证文件，发布/公开前必须由用户选定（不自行添加）。
 - tcc 随工具链分发 vs 探测系统 cc（M1-PLAN §6）。
-- Map 哈希选型、环收集器配置名、fmt 细则定版（M1 内定版并记录 DECISIONS）。
+- Map 哈希选型、环收集器配置名（fmt 细则已 M1 收口定版，DECISIONS §13）。
 - bindgen 路线：libclang 可选 vs 内置头文件子集解析（M2 定）。
 - 目标 libc 头文件子集策略（M2 定，范围封顶）。

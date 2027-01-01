@@ -1246,6 +1246,54 @@ fn main() !io !alloc { io.println("before"); process.exit(3); }
         check("std process.exit code", rc == 3 and out == "before\n",
               f"rc={rc} out={out!r} err={err[:200]!r}")
 
+
+    # M1收口批4: heng fmt 定版（往返幂等/保注释/<>紧贴/错误拒绝）
+    with tempfile.TemporaryDirectory() as td:
+        messy = os.path.join(td, "messy.heng")
+        with open(messy, "wb") as f:
+            f.write(b'import std.io;\r\n// keep me\r\nfn main( ) !io !alloc{\r\n'
+                    b'var xs:List<List<i64>>=List.new( );\r\n'
+                    b'let a=1+2;\r\n\r\n\r\n\r\n'
+                    b'io.println("{a} {xs.len()}"); /* block /* nested */ keep */\r\n'
+                    b'let c=Channel.bounded<i64>(16);\r\n'
+                    b'if a<10&&a>0 { io.println("lt"); }\r\n}\r\n')
+        p1 = run_heng(["fmt", messy])
+        once = os.path.join(td, "once.heng")
+        with open(once, "w") as f: f.write(p1.stdout)
+        p2 = run_heng(["fmt", once])
+        check("fmt idempotent + comments + generics",
+              p1.returncode == 0 and p2.stdout == p1.stdout and
+              "// keep me" in p1.stdout and "/* block /* nested */ keep */" in p1.stdout and
+              "List<List<i64>>" in p1.stdout and "Channel.bounded<i64>(16)" in p1.stdout and
+              "a < 10 && a > 0" in p1.stdout and "\r" not in p1.stdout and
+              "\n\n\n" not in p1.stdout,
+              f"rc={p1.returncode} out={p1.stdout!r} err={p1.stderr[:200]!r}")
+        p3 = run_heng(["fmt", "--check", once])
+        p4 = run_heng(["fmt", "--check", messy])
+        check("fmt --check", p3.returncode == 0 and p4.returncode == 1,
+              f"once={p3.returncode} messy={p4.returncode}")
+        old = os.path.join(td, "old.heng")
+        with open(old, "w") as f:
+            f.write("import std.io;\nfn main() !io !alloc { var xs: List[i64] = [1]; }\n")
+        p5 = run_heng(["fmt", old])
+        check("fmt rejects old [] generics",
+              p5.returncode == 1 and p5.stdout == "" and "E0300" in p5.stderr,
+              f"rc={p5.returncode} out={p5.stdout!r} err={p5.stderr[:200]!r}")
+        # whole corpus idempotent (parse-error conformance cases refused)
+        import glob as _glob
+        corpus = sorted(_glob.glob(os.path.join(ROOT, "docs/examples/*.heng")) +
+                        _glob.glob(os.path.join(ROOT, "docs/conformance/*.heng")) +
+                        _glob.glob(os.path.join(ROOT, "lib/std/*.heng")))
+        bad = []
+        for f in corpus:
+            q1 = run_heng(["fmt", f])
+            if q1.returncode != 0: continue
+            tmp = os.path.join(td, "round.heng")
+            with open(tmp, "w") as fh: fh.write(q1.stdout)
+            q2 = run_heng(["fmt", tmp])
+            if q2.returncode != 0 or q2.stdout != q1.stdout: bad.append(f)
+        check("fmt corpus idempotent", not bad, f"bad={bad}")
+
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")
         return 1

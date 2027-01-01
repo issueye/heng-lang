@@ -143,3 +143,20 @@ M0 冻结时发现并已按定版决策修正的不一致（SPEC 为准）：
   溢出检查明示未做（STD-AUDIT）。
 - 用户 Display/Error/Iterator 全接线（插值分发、source、next/
   collect/for）；泛型/dyn Iterator 的 `Self.Item` 投影明示缺口。
+
+## 13. fmt 定版（2027-01-01，M1 收口批 4）
+
+- 形态：`heng fmt [--check] [-w|--write] <file>...`，默认 stdout
+  （单文件），`-w` 写回，`--check` 未格式化退出 1。
+- 实现路线：保注释 token 流规范化，不走 AST 打印（AST 丢普通
+  注释）。行注释/嵌套块注释/doc 注释/字符串与插值原文保留；
+  插值表达式内部不递归格式化（明示）。
+- 保留原有换行位置：换行有语句终止/续行语义，增删行风险高；
+  fmt 不拆行不并行。规范化：4 空格缩进（括号深度）、运算符/
+  标点间距、连续空行最多 1、行尾空白、CRLF->LF、末尾单换行。
+- 泛型 `<>` 紧贴（`List<List<i64>>`、`Channel.bounded<i64>(16)`），
+  比较运算保持空格；启发式判定见 seed/src/fmt.c `generic_lt`。
+- 旧 `[]` 泛型不自动转换：先 parse，E0300 等 lex/parse 错误
+  拒绝输出并退出 1，保证输出只有 `<>` 形式、诊断码不被掩盖。
+- 验收：examples+conformance+lib 全语料往返幂等 e2e
+  （parse 错误用例被拒绝属预期）。
