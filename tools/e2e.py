@@ -1500,6 +1500,81 @@ fn main() !io !alloc { io.println("before"); process.exit(3); }
               p.returncode != 0 and "no registry" in p.stderr,
               f"rc={p.returncode} err={p.stderr[:200]!r}")
 
+    # M3-c batch4: bindgen complete + variadic/extern static
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "dep.h"), "w") as fh:
+            fh.write("#ifndef DEP_H\n#define DEP_H\n#define DEP_MAGIC 0x2A\n"
+                     "typedef struct { int x; int y; } DepPoint;\n#endif\n")
+        hdr = os.path.join(td, "test.h")
+        with open(hdr, "w") as fh:
+            fh.write('#include "dep.h"\n#include <stdio.h>\n'
+                     "#define MAX_ITEMS (1 << 4)\n"
+                     '#define NAME_STR "hello"\n'
+                     "#ifdef __linux__\n#define PLATFORM 1\n#else\n#define PLATFORM 0\n#endif\n"
+                     "typedef int (*CmpFn)(const void *a, const void *b);\n"
+                     "typedef void (*LogFn)(const char *fmt, ...);\n"
+                     "enum Color { RED = 1, GREEN = 1 << 1, BLUE = RED | GREEN };\n"
+                     "struct Flags { unsigned int ready : 1; unsigned int mode : 3; int value; };\n"
+                     "union Value { int i; double d; char bytes[16]; };\n"
+                     "struct Node { struct { int x; int y; } pos; int data[4];"
+                     " struct Node *next; CmpFn cmp; };\n"
+                     "struct Opaque;\n"
+                     "extern int global_counter;\n"
+                     "int printf_like(const char *fmt, ...);\n"
+                     "struct Node *make_node(int v);\n"
+                     "static inline int helper(int x) { return x + 1; }\n"
+                     "long double weird(long double x);\n")
+        out_heng = os.path.join(td, "bindings.heng")
+        p = run_heng(["bindgen", hdr, "--link=test", "-o", out_heng])
+        text = open(out_heng).read() if os.path.exists(out_heng) else ""
+        check("bindgen complete coverage",
+              p.returncode == 0 and all(x in text for x in [
+                  "const DEP_MAGIC: i64 = 42;", "const MAX_ITEMS: i64 = 16;",
+                  "const PLATFORM: i64 = 1;", "const BLUE: i64 = 3;",
+                  "type CmpFn = fn(*(), *()) -> i32;",
+                  "type LogFn = fn(*u8, ...);",
+                  "Flags_get_mode", "struct Value { bytes: [u8; 16] }",
+                  "next: *Node", "static global_counter: i32;",
+                  "fn printf_like(fmt: *u8, ...) -> i32;",
+                  "fn make_node(v: i32) -> *Node;",
+                  "struct Opaque { _opaque: [u8; 1] }",
+                  "#[borrowed]"]) and "helper" not in text.split("extern")[1],
+              f"rc={p.returncode} text={text[:400]!r}")
+        p = subprocess.run([HENG, "check", out_heng], capture_output=True,
+                           text=True, cwd=td, env=ENV, timeout=60)
+        check("bindgen output passes check", p.returncode == 0,
+              f"rc={p.returncode} err={p.stderr[:300]!r}")
+        # compile a C lib and run against the bindings
+        with open(os.path.join(td, "lib.c"), "w") as fh:
+            fh.write('#include "test.h"\nint global_counter = 7;\n'
+                     "int printf_like(const char *fmt, ...) { (void)fmt; return 3; }\n"
+                     "struct Node *make_node(int v) { static struct Node n;"
+                     " n.data[0] = v; return &n; }\n")
+        subprocess.run(["cc", "-c", os.path.join(td, "lib.c"), "-o",
+                        os.path.join(td, "lib.o")], check=True, timeout=60)
+        subprocess.run(["ar", "rcs", os.path.join(td, "libtest.a"),
+                        os.path.join(td, "lib.o")], check=True, timeout=60)
+        with open(out_heng, "a") as fh:
+            fh.write('import std.io;\nfn main() !io !alloc { unsafe {\n'
+                     "    let c = global_counter as i64;\n"
+                     "    let cs = CString.from_string(\"x\").unwrap();\n"
+                     "    let pr = printf_like(cs.as_ptr(), 1, 2) as i64;\n"
+                     '    io.println("counter={c} pr={pr}"); } }\n')
+        env = dict(ENV, HENG_CFLAGS="-L" + td)
+        p = subprocess.run([HENG, "run", out_heng], capture_output=True,
+                           text=True, cwd=td, env=env, timeout=120)
+        check("bindgen bindings run against C lib",
+              p.returncode == 0 and p.stdout == "counter=7 pr=3\n",
+              f"rc={p.returncode} out={p.stdout!r} err={p.stderr[-300:]!r}")
+        # variadic/extern static rejected on fast backend
+        p = subprocess.run([HENG, "build", "--backend=fast", "-o",
+                            os.path.join(td, "fastbin"), out_heng],
+                           capture_output=True, text=True, cwd=td, env=ENV,
+                           timeout=60)
+        check("fast backend rejects variadic E0902",
+              p.returncode != 0 and "E0902" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:200]!r}")
+
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")
         return 1

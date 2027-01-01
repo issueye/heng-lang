@@ -406,7 +406,8 @@ static char *ffi_decl(Gen *g, const char *ty, const char *name) {
         if (np == 0) strcat(buf, "void");
         for (int i = 0; i < np; i++) {
             if (i) strcat(buf, ", ");
-            strcat(buf, ffi_decl(g, params[i], ""));
+            if (strcmp(params[i], "...") == 0) strcat(buf, "...");
+            else strcat(buf, ffi_decl(g, params[i], ""));
         }
         strcat(buf, ")");
         return hg_arena_strdup(g->arena, buf);
@@ -3440,6 +3441,9 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
                 /* const: inline initializer at use site (SPEC §5.9) */
                 if (!gen_const_expr(g, hg_node_kid(decl, 1), n->ty))
                     unsupported(g, n, "const 初始化非常量表达式（SPEC §5.8）");
+            } else if (decl && decl->kind == ND_STATIC &&
+                       (decl->flags & HG_FLAG_EXTERN)) {
+                emit(g, "%s", n->name); /* C variable */
             } else if (decl && decl->kind == ND_STATIC) {
                 if (is_static_sync_ty(n->ty))
                     emit(g, "hg_static_get(&hg_static_%s, hg_static_init_%s)",
@@ -6367,6 +6371,10 @@ static void emit_ffi_signature(Gen *g, HgNode *fn, const char *c_name, bool prot
         if (k->kind != ND_PARAM) continue;
         if (!first) emit(g, ", ");
         first = false;
+        if (k->name && strcmp(k->name, "...") == 0) {
+            emit(g, "...");
+            continue;
+        }
         const char *pty = k->kids.len
             ? hg_type_string(g->arena, hg_node_kid(k, 0)) : "?";
         emit(g, "%s", ffi_decl(g, pty, arena_printf(g, "v_%s", k->name)));
@@ -6887,6 +6895,11 @@ char *hg_codegen_c_opts(HgArena *arena, HgNode *mod, HgDiags *diags,
             for (size_t j = 0; j < item->kids.len; j++) {
                 HgNode *k = hg_node_kid(item, j);
                 if (k->kind == ND_FN) emit_ffi_signature(&g, k, k->name, true);
+                else if (k->kind == ND_STATIC) {
+                    const char *sty = k->kids.len
+                        ? hg_type_string(arena, hg_node_kid(k, 0)) : "?";
+                    emit(&g, "extern %s;\n", ffi_decl(&g, sty, k->name));
+                }
             }
         }
         /* prototypes */

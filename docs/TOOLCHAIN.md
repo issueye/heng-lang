@@ -14,7 +14,7 @@
 | `doc [--format=md|html|json] [--private] [-o out|--out-dir=dir] files...` | 见下 |
 | `new <name> [--lib] [--path=dir]` | 脚手架 heng.toml + src/main.heng（或 lib.heng）+ .gitignore；重名拒绝 |
 | `pkg <init/add/remove/list/tree/verify/fetch/vendor/update/build/run/test/check/lint/doc/fmt>` | 见下 |
-| `bindgen` | 批4（完整版，seed） |
+| `bindgen <header.h> [-o out] [-I dir] [-DNAME[=v]] [--allowlist=n] [--blocklist=n] [--link=lib] [--follow-system]` | 见下 |
 | `lsp` | 批5 |
 | `explain [CODE]` | 诊断码/A1–A10 自动化解场景说明；无参列全部 |
 
@@ -81,10 +81,39 @@ vendor 源重锁，此后构建优先 vendor（离线一等：`--offline`
 `target/<name>.a`），`run/test/check` 同单文件语义，
 `lint/doc/fmt` 作用于根包全部模块（fmt 为 --check 语义）。
 
-## 未验证边界（批1–3）
+## bindgen（完整版）
+
+内置 C 头文件解析（不依赖 libclang，M2 定版路线）。覆盖：
+对象式宏（常量表达式求值：移位/位运算/cast/sizeof/引用先前
+常量、字符串常量）、`#ifdef/#ifndef/#if/#elif/#else`（含
+`defined()`、`-D` 预定义，默认预定义 `__linux__/__x86_64__/
+__STDC__`）、本地 `#include "..."` 跟随（`-I` 搜索；系统
+`<...>` 默认不跟随并注释，`--follow-system` 跟随
+/usr/include）、typedef 链/函数指针 typedef、struct/union/enum
+（嵌套匿名合成名、位域 backing 存储+`X_get_field` 访问器
+（小端假设注明）、union 字节存储、自引用、柔性数组成员指针化
+并注明）、不透明前置声明占位 struct（后定义取代）、函数声明
+（变参 `...`、函数指针参数/返回、数组参数衰减）、extern 变量
+（`static name: T;`）、`__attribute__`/调用约定剥离、
+allowlist/blocklist、`--link`。不支持明示注释跳过：函数式宏、
+static inline 定义、long double/__int128。默认 `#[borrowed]`
++ 文件头 lint 提醒（§11.3）。
+
+语言面扩展（seed）：extern 变参声明与调用（额外实参不查类型）、
+fn 类型变参、extern 块 `static` 变量（读任意、写须 unsafe
+E0701）、`!unsafe` 效应标注、FFI 安全判定展开 type alias 与
+指向 repr(C) struct 的指针。快速后端对变参/extern 变量明示
+E0902（改用 C 后端）。stage1 bindgen 仍为 M2-b 子集、且不识
+变参/extern static 语法（滞后一版）。
+
+## 未验证边界（批1–4）
 
 - lint 未用判定为名字引用扫描：同名遮蔽/方法名巧合可误判；
   效应审计只看声明标注，不做调用图推断。
+- bindgen：位域/union 布局为 LP64+小端近似，未与真实 ABI
+  逐项对拍；系统头文件全量跟随未验（glibc 头含大量 GNU 扩展，
+  allowlist 模式验过 math.h 子集）；K&R 旧式定义、复杂宏展开
+  不支持。
 - pkg：`pub use` 重导出按普通 import 处理（不生成别名模块）；
   诊断中改名后的声明名带命名空间前缀；同名 extern C 符号跨包
   冲突不检测；git 依赖只验本地仓库与 file 路径，远程 https

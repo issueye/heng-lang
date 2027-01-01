@@ -143,6 +143,13 @@ static HgNode *parse_type(Parser *p) {
             /* params may be `mut T` in fn types (SPEC §12.3 with_lock) */
             for (;;) {
                 HgNode *prm = node(p, ND_PARAM, cur(p)->span);
+                if (is_punct(p, "...")) {
+                    advance(p);
+                    prm->name = dup(p, "...");
+                    hg_node_add(n, prm);
+                    if (!eat_punct(p, ",")) break;
+                    continue;
+                }
                 if (eat_kw(p, "mut")) prm->flags |= HG_FLAG_MUT;
                 if (eat_kw(p, "take")) prm->flags |= HG_FLAG_TAKE;
                 hg_node_add(prm, parse_type(p));
@@ -207,6 +214,11 @@ static void parse_generics(Parser *p, HgNode *parent) {
 
 static HgNode *parse_param(Parser *p) {
     HgNode *prm = node(p, ND_PARAM, cur(p)->span);
+    if (is_punct(p, "...")) { /* variadic extern (M3-c bindgen) */
+        advance(p);
+        prm->name = dup(p, "...");
+        return prm;
+    }
     if (eat_kw(p, "mut")) prm->flags |= HG_FLAG_MUT;
     else if (eat_kw(p, "take")) prm->flags |= HG_FLAG_TAKE;
     HgToken *t = advance(p);
@@ -259,7 +271,10 @@ static HgNode *parse_fn(Parser *p, int flags) {
         hg_node_add(fn, ret);
     }
     /* effects: !ident ... or pure */
-    while (is_punct(p, "!") && peekn(p, 1)->kind == TK_IDENT) {
+    while (is_punct(p, "!") &&
+           (peekn(p, 1)->kind == TK_IDENT ||
+            (peekn(p, 1)->kind == TK_KEYWORD &&
+             strcmp(peekn(p, 1)->text, "unsafe") == 0))) {
         advance(p);
         HgNode *e = node(p, ND_EFFECT, cur(p)->span);
         e->name = dup(p, advance(p)->text);
@@ -541,7 +556,19 @@ static HgNode *parse_item(Parser *p) {
             if (!mdoc) mdoc = collect_doc(p);
             int mf = 0;
             if (eat_kw(p, "pub")) mf |= HG_FLAG_PUB;
-            HgNode *m = parse_fn(p, mf);
+            HgNode *m;
+            if (is_kw(p, "static")) {
+                /* extern variable: static name: T; (M3-c bindgen) */
+                advance(p);
+                m = node(p, ND_STATIC, cur(p)->span);
+                m->flags = mf | HG_FLAG_EXTERN;
+                m->name = dup(p, advance(p)->text);
+                expect_punct(p, ":");
+                hg_node_add(m, parse_type(p));
+                eat_punct(p, ";");
+            } else {
+                m = parse_fn(p, mf);
+            }
             m->doc = mdoc;
             for (size_t i = 0; i < mattrs.len; i++) hg_node_add(m, mattrs.items[i]);
             hg_vec_free(&mattrs);
@@ -668,6 +695,13 @@ static HgNode *parse_closure(Parser *p) {
         if (!is_punct(p, "|")) {
             for (;;) {
                 HgNode *prm = node(p, ND_PARAM, cur(p)->span);
+                if (is_punct(p, "...")) {
+                    advance(p);
+                    prm->name = dup(p, "...");
+                    hg_node_add(n, prm);
+                    if (!eat_punct(p, ",")) break;
+                    continue;
+                }
                 if (eat_kw(p, "mut")) prm->flags |= HG_FLAG_MUT;
                 if (eat_kw(p, "take")) prm->flags |= HG_FLAG_TAKE;
                 prm->name = dup(p, advance(p)->text);

@@ -371,7 +371,8 @@ HgTokens hg_lex(HgArena *arena, const char *file, const char *src, size_t len, H
             case '#': op = "#"; break;
             case '?': op = "?"; break;
             case '.':
-                if (c2 == '.' && c3 == '=') { op = "..="; oplen = 3; }
+                if (c2 == '.' && c3 == '.') { op = "..."; oplen = 3; }
+                else if (c2 == '.' && c3 == '=') { op = "..="; oplen = 3; }
                 else if (c2 == '.') { op = ".."; oplen = 2; }
                 else op = ".";
                 break;

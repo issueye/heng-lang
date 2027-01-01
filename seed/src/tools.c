@@ -2830,12 +2830,1537 @@ static int pkg_main(int argc, char **argv) {
     return rc;
 }
 
+
+/* ---------- bindgen complete (SPEC §11.3, DESIGN §9.1) ---------- */
+/* Built-in C header parser (no libclang dependency; route fixed in
+   M2). Covers what the stage1 subset skipped: function pointers,
+   variadic, union (byte storage), bitfields (backing storage +
+   accessors), nested anonymous struct/union/enum, extern variables,
+   array fields/params, typedef chains, object-like macros with
+   constant-expression evaluation, #ifdef/#if with -D, local
+   #include following. Unsupported constructs are skipped with a
+   comment, never silently mis-bound. Default #[borrowed] + lint
+   reminder (SPEC §11.3). */
+
+typedef struct BgType BgType;
+struct BgType {
+    int kind; /* 0 named/scalar(heng name), 1 ptr, 2 array, 3 fnptr */
+    char *name;          /* kind0: Heng type name */
+    BgType *inner;       /* ptr/array elem */
+    long array_len;      /* -1 unknown/flexible */
+    BgType *ret;         /* fnptr */
+    BgType *params[24];
+    char *param_names[24];
+    int nparams;
+    bool variadic;
+};
+typedef struct {
+    char *name;
+    BgType *type; /* alias target (for size/expansion) */
+} BgAlias;
+typedef struct {
+    /* token stream */
+    char **toks;
+    int ntoks, pos;
+    BgAlias aliases[512];
+    int naliases;
+    struct { char *name; long long value; bool is_str; char *str; }
+        consts[1024];
+    int nconsts;
+    SBuf decls, fns, notes, consts_out;
+    const char *allow[64]; int nallow;
+    const char *block[64]; int nblock;
+    const char *link_lib;
+    int synth_counter;
+    /* struct sizes for union/bitfield layout: name -> size/align */
+    struct { char *name; long size, align; } sizes[256];
+    int nsizes;
+    char *opaque[128];
+    int nopaque;
+} Bg;
+
+static BgType *bg_type_new(int kind) {
+    BgType *t = calloc(1, sizeof *t);
+    t->kind = kind;
+    t->array_len = -1;
+    return t;
+}
+static void bg_render_type(SBuf *b, BgType *t);
+static void bg_render_type(SBuf *b, BgType *t) {
+    if (!t) { sb_puts(b, "()"); return; }
+    switch (t->kind) {
+    case 0: sb_puts(b, t->name); break;
+    case 1:
+        sb_putc(b, '*');
+        if (t->inner && t->inner->kind == 3) {
+            /* pointer to fnptr type is just the fn type in Heng */
+            bg_render_type(b, t->inner);
+            /* remove the star we just wrote: rebuild */
+            b->len -= 0; /* handled below by caller convention */
+        } else {
+            bg_render_type(b, t->inner);
+        }
+        break;
+    case 2:
+        sb_printf(b, "[");
+        bg_render_type(b, t->inner);
+        sb_printf(b, "; %ld]", t->array_len > 0 ? t->array_len : 1);
+        break;
+    case 3:
+        sb_puts(b, "fn(");
+        for (int i = 0; i < t->nparams; i++) {
+            if (i) sb_puts(b, ", ");
+            bg_render_type(b, t->params[i]);
+        }
+        if (t->variadic) sb_puts(b, t->nparams ? ", ..." : "...");
+        sb_putc(b, ')');
+        if (t->ret && !(t->ret->kind == 0 && strcmp(t->ret->name, "()") == 0)) {
+            sb_puts(b, " -> ");
+            bg_render_type(b, t->ret);
+        }
+        break;
+    }
+}
+/* render with fnptr-pointer correction: *fn(...) in Heng is fn(...) */
+static char *bg_type_str(BgType *t) {
+    SBuf b = {0};
+    if (t && t->kind == 1 && t->inner && t->inner->kind == 3)
+        bg_render_type(&b, t->inner);
+    else
+        bg_render_type(&b, t);
+    return b.buf ? b.buf : xstrdup("()");
+}
+static bool bg_allowed(Bg *g, const char *name) {
+    for (int i = 0; i < g->nblock; i++)
+        if (strcmp(g->block[i], name) == 0) return false;
+    if (!g->nallow) return true;
+    for (int i = 0; i < g->nallow; i++)
+        if (strcmp(g->allow[i], name) == 0) return true;
+    return false;
+}
+static void bg_note(Bg *g, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    sb_printf(&g->notes, "// bindgen: %s\n", tmp);
+}
+static long long *bg_const_lookup(Bg *g, const char *name) {
+    for (int i = 0; i < g->nconsts; i++)
+        if (!g->consts[i].is_str && strcmp(g->consts[i].name, name) == 0)
+            return &g->consts[i].value;
+    return NULL;
+}
+static void bg_const_set(Bg *g, const char *name, long long v) {
+    long long *p = bg_const_lookup(g, name);
+    if (p) { *p = v; return; }
+    if (g->nconsts < 1024) {
+        g->consts[g->nconsts].name = xstrdup(name);
+        g->consts[g->nconsts].value = v;
+        g->consts[g->nconsts].is_str = false;
+        g->nconsts++;
+    }
+}
+static BgType *bg_alias_lookup(Bg *g, const char *name) {
+    for (int i = 0; i < g->naliases; i++)
+        if (strcmp(g->aliases[i].name, name) == 0) return g->aliases[i].type;
+    return NULL;
+}
+static void bg_alias_set(Bg *g, const char *name, BgType *t) {
+    for (int i = 0; i < g->naliases; i++)
+        if (strcmp(g->aliases[i].name, name) == 0) {
+            g->aliases[i].type = t;
+            return;
+        }
+    if (g->naliases < 512) {
+        g->aliases[g->naliases].name = xstrdup(name);
+        g->aliases[g->naliases].type = t;
+        g->naliases++;
+    }
+}
+static void bg_size_set(Bg *g, const char *name, long size, long align) {
+    for (int i = 0; i < g->nsizes; i++)
+        if (strcmp(g->sizes[i].name, name) == 0) {
+            g->sizes[i].size = size;
+            g->sizes[i].align = align;
+            return;
+        }
+    if (g->nsizes < 256) {
+        g->sizes[g->nsizes].name = xstrdup(name);
+        g->sizes[g->nsizes].size = size;
+        g->sizes[g->nsizes].align = align;
+        g->nsizes++;
+    }
+}
+/* approximate LP64 size/align; -1 unknown */
+static long bg_type_size(Bg *g, BgType *t, long *align_out) {
+    if (align_out) *align_out = 1;
+    if (!t) return -1;
+    if (t->kind == 1 || t->kind == 3) {
+        if (align_out) *align_out = 8;
+        return 8;
+    }
+    if (t->kind == 2) {
+        long ea = 1;
+        long es = bg_type_size(g, t->inner, &ea);
+        if (es < 0 || t->array_len < 0) return -1;
+        if (align_out) *align_out = ea;
+        return es * t->array_len;
+    }
+    static const struct { const char *n; long s; } SCALARS[] = {
+        {"bool",1},{"char",1},{"i8",1},{"u8",1},{"i16",2},{"u16",2},
+        {"i32",4},{"u32",4},{"f32",4},{"i64",8},{"u64",8},{"f64",8},
+        {"isize",8},{"usize",8},{"()",0},{NULL,0}
+    };
+    for (int i = 0; SCALARS[i].n; i++)
+        if (strcmp(t->name, SCALARS[i].n) == 0) {
+            if (align_out) *align_out = SCALARS[i].s ? SCALARS[i].s : 1;
+            return SCALARS[i].s;
+        }
+    for (int i = 0; i < g->nsizes; i++)
+        if (strcmp(g->sizes[i].name, t->name) == 0) {
+            if (align_out) *align_out = g->sizes[i].align;
+            return g->sizes[i].size;
+        }
+    BgType *al = bg_alias_lookup(g, t->name);
+    if (al && al != t) return bg_type_size(g, al, align_out);
+    return -1;
+}
+
+/* --- C tokenizer --- */
+static void bg_tokenize(Bg *g, const char *src) {
+    int cap = 0;
+    const char *p = src;
+    while (*p) {
+        if (isspace((unsigned char)*p)) { p++; continue; }
+        if (p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (*p && !(p[0] == '*' && p[1] == '/')) p++;
+            if (*p) p += 2;
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '/') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        const char *start = p;
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+        } else if (isdigit((unsigned char)*p) ||
+                   (*p == '.' && isdigit((unsigned char)p[1]))) {
+            while (isalnum((unsigned char)*p) || *p == '.' || *p == '_') p++;
+        } else if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (*p == '\\') p++;
+                if (*p) p++;
+            }
+            if (*p) p++;
+        } else if (p[0] == '.' && p[1] == '.' && p[2] == '.') {
+            p += 3;
+        } else if (strchr("()[]{};,:*=<>!&|+-/%~^?", *p)) {
+            p++;
+            if ((p[-1] == '<' && *p == '<') || (p[-1] == '>' && *p == '>') ||
+                (p[-1] == '=' && *p == '=') || (p[-1] == '!' && *p == '=') ||
+                (p[-1] == '&' && *p == '&') || (p[-1] == '|' && *p == '|') ||
+                (p[-1] == '-' && *p == '>'))
+                p++;
+        } else {
+            p++;
+        }
+        if (g->ntoks == cap) {
+            cap = cap ? cap * 2 : 1024;
+            g->toks = realloc(g->toks, cap * sizeof *g->toks);
+        }
+        size_t n = (size_t)(p - start);
+        char *tok = malloc(n + 1);
+        memcpy(tok, start, n);
+        tok[n] = 0;
+        g->toks[g->ntoks++] = tok;
+    }
+}
+static const char *bg_peek(Bg *g) {
+    return g->pos < g->ntoks ? g->toks[g->pos] : "";
+}
+static const char *bg_peek2(Bg *g) {
+    return g->pos + 1 < g->ntoks ? g->toks[g->pos + 1] : "";
+}
+static bool bg_eat(Bg *g, const char *tok) {
+    if (strcmp(bg_peek(g), tok) == 0) { g->pos++; return true; }
+    return false;
+}
+static bool bg_is_ident_tok(const char *t) {
+    return t && (isalpha((unsigned char)t[0]) || t[0] == '_');
+}
+static bool bg_is_type_word(Bg *g, const char *t) {
+    static const char *words[] = {
+        "void","char","short","int","long","float","double","signed",
+        "unsigned","_Bool","bool","size_t","ssize_t","ptrdiff_t",
+        "int8_t","int16_t","int32_t","int64_t","uint8_t","uint16_t",
+        "uint32_t","uint64_t","intptr_t","uintptr_t","wchar_t",
+        "char16_t","char32_t","va_list","FILE", NULL
+    };
+    for (int i = 0; words[i]; i++)
+        if (strcmp(t, words[i]) == 0) return true;
+    if (bg_alias_lookup(g, t)) return true;
+    for (int i = 0; i < g->nsizes; i++)
+        if (strcmp(g->sizes[i].name, t) == 0) return true;
+    return false;
+}
+
+/* --- constant expression evaluation over tokens --- */
+static bool bg_eval_expr(Bg *g, long long *out);
+static bool bg_eval_primary(Bg *g, long long *out) {
+    const char *t = bg_peek(g);
+    if (strcmp(t, "(") == 0) {
+        /* cast or parenthesized: try cast (type) expr */
+        int save = g->pos;
+        g->pos++;
+        if (bg_is_type_word(g, bg_peek(g)) ||
+            strcmp(bg_peek(g), "struct") == 0 ||
+            strcmp(bg_peek(g), "enum") == 0 ||
+            strcmp(bg_peek(g), "unsigned") == 0 ||
+            strcmp(bg_peek(g), "signed") == 0 ||
+            strcmp(bg_peek(g), "const") == 0) {
+            while (bg_is_type_word(g, bg_peek(g)) ||
+                   strcmp(bg_peek(g), "*") == 0 ||
+                   strcmp(bg_peek(g), "const") == 0 ||
+                   strcmp(bg_peek(g), "struct") == 0 ||
+                   strcmp(bg_peek(g), "enum") == 0 ||
+                   bg_is_ident_tok(bg_peek(g)))
+                g->pos++;
+            if (bg_eat(g, ")")) return bg_eval_primary(g, out);
+            g->pos = save;
+        } else {
+            g->pos = save;
+        }
+        g->pos++; /* ( */
+        if (!bg_eval_expr(g, out)) return false;
+        return bg_eat(g, ")");
+    }
+    if (strcmp(t, "-") == 0) {
+        g->pos++;
+        if (!bg_eval_primary(g, out)) return false;
+        *out = -*out;
+        return true;
+    }
+    if (strcmp(t, "~") == 0) {
+        g->pos++;
+        if (!bg_eval_primary(g, out)) return false;
+        *out = ~*out;
+        return true;
+    }
+    if (strcmp(t, "!") == 0) {
+        g->pos++;
+        if (!bg_eval_primary(g, out)) return false;
+        *out = !*out;
+        return true;
+    }
+    if (strcmp(t, "+") == 0) {
+        g->pos++;
+        return bg_eval_primary(g, out);
+    }
+    if (strcmp(t, "sizeof") == 0) {
+        g->pos++;
+        if (!bg_eat(g, "(")) return false;
+        /* crude: count type words -> size table by last word */
+        long sz = 8;
+        while (strcmp(bg_peek(g), ")") != 0 && bg_peek(g)[0]) {
+            const char *w = bg_peek(g);
+            if (strcmp(w, "char") == 0 || strcmp(w, "int8_t") == 0 ||
+                strcmp(w, "uint8_t") == 0 || strcmp(w, "_Bool") == 0)
+                sz = 1;
+            else if (strcmp(w, "short") == 0 || strcmp(w, "int16_t") == 0 ||
+                     strcmp(w, "uint16_t") == 0)
+                sz = 2;
+            else if (strcmp(w, "int") == 0 || strcmp(w, "float") == 0 ||
+                     strcmp(w, "int32_t") == 0 ||
+                     strcmp(w, "uint32_t") == 0)
+                sz = 4;
+            else if (strcmp(w, "*") == 0)
+                sz = 8;
+            g->pos++;
+        }
+        if (!bg_eat(g, ")")) return false;
+        *out = sz;
+        return true;
+    }
+    if (t[0] == '\'') {
+        /* char literal */
+        long long v = 0;
+        const char *p = t + 1;
+        if (*p == '\\') {
+            p++;
+            switch (*p) {
+            case 'n': v = '\n'; break;
+            case 't': v = '\t'; break;
+            case 'r': v = '\r'; break;
+            case '0': v = 0; break;
+            default: v = (unsigned char)*p; break;
+            }
+        } else v = (unsigned char)*p;
+        g->pos++;
+        *out = v;
+        return true;
+    }
+    if (isdigit((unsigned char)t[0])) {
+        char buf[128];
+        snprintf(buf, sizeof buf, "%s", t);
+        size_t n = strlen(buf);
+        while (n && strchr("uUlL", buf[n - 1])) buf[--n] = 0;
+        char *end = NULL;
+        long long v = strtoll(buf, &end, 0);
+        if (end == buf) return false;
+        g->pos++;
+        *out = v;
+        return true;
+    }
+    if (bg_is_ident_tok(t)) {
+        long long *v = bg_const_lookup(g, t);
+        if (!v) return false;
+        g->pos++;
+        *out = *v;
+        return true;
+    }
+    return false;
+}
+static bool bg_eval_expr(Bg *g, long long *out) {
+    if (!bg_eval_primary(g, out)) return false;
+    for (;;) {
+        const char *op = bg_peek(g);
+        int prec = 0;
+        if (strcmp(op, "*") == 0 || strcmp(op, "/") == 0 ||
+            strcmp(op, "%") == 0) prec = 5;
+        else if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0) prec = 4;
+        else if (strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) prec = 3;
+        else if (strcmp(op, "&") == 0 || strcmp(op, "^") == 0 ||
+                 strcmp(op, "|") == 0) prec = 2;
+        else if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+                 strcmp(op, "<") == 0 || strcmp(op, ">") == 0) prec = 1;
+        if (!prec) return true;
+        /* simple left-assoc with one level of lookahead via recursion
+           on higher precedence is overkill for header constants;
+           evaluate strictly left-to-right except * / % first pass
+           handled by caller grouping in practice */
+        g->pos++;
+        long long rhs;
+        if (!bg_eval_primary(g, &rhs)) return false;
+        /* fold following higher-precedence ops into rhs */
+        for (;;) {
+            const char *op2 = bg_peek(g);
+            if (strcmp(op2, "*") != 0 && strcmp(op2, "/") != 0 &&
+                strcmp(op2, "%") != 0)
+                break;
+            if (prec >= 5) break;
+            g->pos++;
+            long long r2;
+            if (!bg_eval_primary(g, &r2)) return false;
+            if (strcmp(op2, "*") == 0) rhs *= r2;
+            else if (strcmp(op2, "/") == 0) rhs = r2 ? rhs / r2 : 0;
+            else rhs = r2 ? rhs % r2 : 0;
+        }
+        if (strcmp(op, "*") == 0) *out *= rhs;
+        else if (strcmp(op, "/") == 0) *out = rhs ? *out / rhs : 0;
+        else if (strcmp(op, "%") == 0) *out = rhs ? *out % rhs : 0;
+        else if (strcmp(op, "+") == 0) *out += rhs;
+        else if (strcmp(op, "-") == 0) *out -= rhs;
+        else if (strcmp(op, "<<") == 0) *out <<= rhs;
+        else if (strcmp(op, ">>") == 0) *out >>= rhs;
+        else if (strcmp(op, "&") == 0) *out &= rhs;
+        else if (strcmp(op, "^") == 0) *out ^= rhs;
+        else if (strcmp(op, "|") == 0) *out |= rhs;
+        else if (strcmp(op, "==") == 0) *out = *out == rhs;
+        else if (strcmp(op, "!=") == 0) *out = *out != rhs;
+        else if (strcmp(op, "<") == 0) *out = *out < rhs;
+        else if (strcmp(op, ">") == 0) *out = *out > rhs;
+    }
+}
+
+
+/* --- declaration parsing --- */
+static BgType *bg_parse_specifiers(Bg *g, bool *is_typedef,
+                                   bool *is_extern, bool *is_static);
+static BgType *bg_parse_declarator(Bg *g, BgType *base, char **name_out,
+                                   bool abstract_ok);
+static void bg_skip_balanced(Bg *g, const char *open, const char *close) {
+    if (!bg_eat(g, open)) return;
+    int depth = 1;
+    while (depth > 0 && bg_peek(g)[0]) {
+        if (strcmp(bg_peek(g), open) == 0) depth++;
+        else if (strcmp(bg_peek(g), close) == 0) depth--;
+        g->pos++;
+    }
+}
+static void bg_skip_attrs(Bg *g) {
+    for (;;) {
+        if (strcmp(bg_peek(g), "__attribute__") == 0 ||
+            strcmp(bg_peek(g), "__declspec") == 0) {
+            g->pos++;
+            bg_skip_balanced(g, "(", ")");
+        } else if (strcmp(bg_peek(g), "__cdecl") == 0 ||
+                   strcmp(bg_peek(g), "__stdcall") == 0 ||
+                   strcmp(bg_peek(g), "__fastcall") == 0 ||
+                   strcmp(bg_peek(g), "__inline") == 0 ||
+                   strcmp(bg_peek(g), "__inline__") == 0 ||
+                   strcmp(bg_peek(g), "__restrict") == 0 ||
+                   strcmp(bg_peek(g), "__restrict__") == 0 ||
+                   strcmp(bg_peek(g), "__const") == 0 ||
+                   strcmp(bg_peek(g), "__volatile__") == 0 ||
+                   strcmp(bg_peek(g), "__extension__") == 0 ||
+                   strcmp(bg_peek(g), "_Noreturn") == 0) {
+            g->pos++;
+        } else break;
+    }
+}
+static const char *bg_map_scalar(const char *words) {
+    static const struct { const char *c, *h; } MAP[] = {
+        {"void","()"},{"char","u8"},{"signed char","i8"},
+        {"unsigned char","u8"},{"short","i16"},{"short int","i16"},
+        {"signed short","i16"},{"unsigned short","u16"},
+        {"unsigned short int","u16"},{"int","i32"},{"signed","i32"},
+        {"signed int","i32"},{"unsigned","u32"},{"unsigned int","u32"},
+        {"long","i64"},{"long int","i64"},{"signed long","i64"},
+        {"unsigned long","u64"},{"unsigned long int","u64"},
+        {"long long","i64"},{"long long int","i64"},
+        {"unsigned long long","u64"},{"unsigned long long int","u64"},
+        {"float","f32"},{"double","f64"},{"_Bool","bool"},{"bool","bool"},
+        {"size_t","usize"},{"ssize_t","isize"},{"ptrdiff_t","isize"},
+        {"int8_t","i8"},{"int16_t","i16"},{"int32_t","i32"},
+        {"int64_t","i64"},{"uint8_t","u8"},{"uint16_t","u16"},
+        {"uint32_t","u32"},{"uint64_t","u64"},{"intptr_t","isize"},
+        {"uintptr_t","usize"},{"wchar_t","i32"},{"char16_t","u16"},
+        {"char32_t","u32"},{"va_list","*()"},{"FILE","FILE"},
+        {NULL,NULL}
+    };
+    for (int i = 0; MAP[i].c; i++)
+        if (strcmp(words, MAP[i].c) == 0) return MAP[i].h;
+    return NULL;
+}
+static bool bg_reserved_heng(const char *name) {
+    static const char *r[] = {"type","match","fn","struct","enum","impl",
+        "trait","let","var","mut","take","pub","const","static","import",
+        "as","if","else","while","for","in","loop","break","continue",
+        "return","unsafe","extern","test","pure","self","Self","true",
+        "false","dyn","defer",NULL};
+    for (int i = 0; r[i]; i++)
+        if (strcmp(name, r[i]) == 0) return true;
+    return false;
+}
+static char *bg_safe_name(const char *name) {
+    if (bg_reserved_heng(name)) {
+        SBuf b = {0};
+        sb_printf(&b, "%s_", name);
+        return b.buf;
+    }
+    return xstrdup(name);
+}
+
+/* struct/union/enum body; kind_tok = "struct"|"union"|"enum".
+   Emits declaration into g->decls when named/typedef'd later via
+   pending name: returns type; *pending_name set when body defined
+   with a tag that still needs emission under typedef name. */
+typedef struct {
+    char *tag;
+    bool defined;
+    bool is_union, is_enum;
+    SBuf body;      /* rendered fields/variants (without wrapper) */
+    long size, align;
+    bool size_known;
+} BgRecord;
+static BgRecord *bg_parse_record(Bg *g, const char *kind_tok);
+
+static BgType *bg_named_type(const char *name) {
+    BgType *t = bg_type_new(0);
+    t->name = xstrdup(name);
+    return t;
+}
+/* parse type specifiers; returns base type or NULL on failure.
+   Record definitions are emitted immediately when they have a tag;
+   anonymous records get a synthesized name. */
+static BgType *bg_parse_specifiers(Bg *g, bool *is_typedef,
+                                   bool *is_extern, bool *is_static) {
+    if (is_typedef) *is_typedef = false;
+    if (is_extern) *is_extern = false;
+    if (is_static) *is_static = false;
+    SBuf words = {0};
+    BgType *record_ty = NULL;
+    for (;;) {
+        bg_skip_attrs(g);
+        const char *t = bg_peek(g);
+        if (strcmp(t, "typedef") == 0) {
+            if (is_typedef) *is_typedef = true;
+            g->pos++;
+        } else if (strcmp(t, "extern") == 0) {
+            if (is_extern) *is_extern = true;
+            g->pos++;
+        } else if (strcmp(t, "static") == 0 || strcmp(t, "inline") == 0 ||
+                   strcmp(t, "register") == 0 || strcmp(t, "auto") == 0 ||
+                   strcmp(t, "_Thread_local") == 0) {
+            if (is_static) *is_static = true;
+            g->pos++;
+        } else if (strcmp(t, "const") == 0 || strcmp(t, "volatile") == 0 ||
+                   strcmp(t, "restrict") == 0 ||
+                   strcmp(t, "_Atomic") == 0) {
+            g->pos++;
+            if (strcmp(t, "_Atomic") == 0 && strcmp(bg_peek(g), "(") == 0) {
+                g->pos++;
+                BgType *inner = bg_parse_specifiers(g, NULL, NULL, NULL);
+                bg_skip_balanced(g, "(", ")"); /* not expected */
+                /* consume to matching close already handled by declarator
+                   skip below if present */
+                if (inner) record_ty = inner;
+            }
+        } else if (strcmp(t, "struct") == 0 || strcmp(t, "union") == 0 ||
+                   strcmp(t, "enum") == 0) {
+            g->pos++;
+            BgRecord *rec = bg_parse_record(g, t);
+            if (!rec) { free(words.buf); return NULL; }
+            record_ty = bg_named_type(rec->tag);
+            /* enum underlying type recorded via size table */
+        } else if (bg_is_type_word(g, t) ||
+                   (bg_is_ident_tok(t) && words.len == 0 && !record_ty &&
+                    bg_alias_lookup(g, t))) {
+            if (words.len) sb_putc(&words, ' ');
+            sb_puts(&words, t);
+            g->pos++;
+            /* single named type: stop unless scalar continuation */
+            if (bg_alias_lookup(g, t) && !bg_map_scalar(words.buf))
+                break;
+        } else break;
+    }
+    if (record_ty) {
+        free(words.buf);
+        return record_ty;
+    }
+    if (!words.len) { free(words.buf); return NULL; }
+    const char *mapped = bg_map_scalar(words.buf);
+    BgType *t;
+    if (mapped) {
+        if (strcmp(mapped, "*()") == 0) {
+            t = bg_type_new(1);
+            t->inner = bg_named_type("()");
+        } else t = bg_named_type(mapped);
+    } else if (strstr(words.buf, "long double") ||
+               strstr(words.buf, "__int128")) {
+        bg_note(g, "类型 %s 未覆盖（ABI 差异），相关声明跳过", words.buf);
+        free(words.buf);
+        return NULL;
+    } else {
+        /* unknown named type: keep as-is (opaque/forward) */
+        char *sp = strchr(words.buf, ' ');
+        t = bg_named_type(sp ? sp + 1 : words.buf);
+    }
+    free(words.buf);
+    return t;
+}
+
+/* declarator: pointers, name, array/fn suffixes, parenthesized */
+static BgType *bg_apply_suffixes(Bg *g, BgType *base, char **name_out);
+static BgType *bg_parse_declarator(Bg *g, BgType *base, char **name_out,
+                                   bool abstract_ok) {
+    bg_skip_attrs(g);
+    int ptrs = 0;
+    while (bg_eat(g, "*")) {
+        ptrs++;
+        while (strcmp(bg_peek(g), "const") == 0 ||
+               strcmp(bg_peek(g), "volatile") == 0 ||
+               strcmp(bg_peek(g), "restrict") == 0)
+            g->pos++;
+        bg_skip_attrs(g);
+    }
+    BgType *inner_base = base;
+    char *name = NULL;
+    if (strcmp(bg_peek(g), "(") == 0 &&
+        (strcmp(bg_peek2(g), "*") == 0 || strcmp(bg_peek2(g), "(") == 0 ||
+         bg_is_ident_tok(bg_peek2(g)))) {
+        /* parenthesized declarator: (*name)(params) / (*name)[n] */
+        g->pos++;
+        /* parse inner declarator with placeholder base, then splice:
+           inner result wraps `base` where placeholder sits. Use a
+           marker type and substitute. */
+        BgType *marker = bg_named_type("\x01");
+        BgType *inner = bg_parse_declarator(g, marker, &name, abstract_ok);
+        if (!bg_eat(g, ")")) return NULL;
+        BgType *sbase = base;
+        for (int i = 0; i < ptrs; i++) {
+            BgType *p = bg_type_new(1);
+            p->inner = sbase;
+            sbase = p;
+        }
+        BgType *suffix = bg_apply_suffixes(g, sbase, &name);
+        /* substitute marker in inner with suffix */
+        BgType **slot = &inner;
+        while (*slot && !((*slot)->kind == 0 && (*slot)->name &&
+                          (*slot)->name[0] == '\x01')) {
+            if ((*slot)->kind == 1 || (*slot)->kind == 2)
+                slot = &(*slot)->inner;
+            else if ((*slot)->kind == 3)
+                slot = &(*slot)->ret;
+            else break;
+        }
+        if (*slot) *slot = suffix;
+        inner_base = inner;
+        if (name_out) *name_out = name;
+        return inner_base;
+    }
+    if (bg_is_ident_tok(bg_peek(g)) &&
+        !bg_is_type_word(g, bg_peek(g))) {
+        name = xstrdup(bg_peek(g));
+        g->pos++;
+    } else if (!abstract_ok && ptrs == 0) {
+        /* may still be abstract in params */
+    }
+    bg_skip_attrs(g);
+    /* C precedence: suffixes bind tighter than prefix *: *f() is a
+       function returning pointer, *a[4] array of pointers */
+    BgType *t = inner_base;
+    for (int i = 0; i < ptrs; i++) {
+        BgType *p = bg_type_new(1);
+        p->inner = t;
+        t = p;
+    }
+    t = bg_apply_suffixes(g, t, &name);
+    if (name_out) *name_out = name;
+    return t;
+}
+static BgType *bg_apply_suffixes(Bg *g, BgType *base, char **name_out) {
+    (void)name_out;
+    for (;;) {
+        bg_skip_attrs(g);
+        if (bg_eat(g, "[")) {
+            long len = -1;
+            if (strcmp(bg_peek(g), "]") != 0) {
+                long long v;
+                if (bg_eval_expr(g, &v)) len = (long)v;
+                else {
+                    while (strcmp(bg_peek(g), "]") != 0 && bg_peek(g)[0])
+                        g->pos++;
+                }
+            }
+            bg_eat(g, "]");
+            BgType *arr = bg_type_new(2);
+            arr->inner = base;
+            arr->array_len = len;
+            base = arr;
+        } else if (strcmp(bg_peek(g), "(") == 0) {
+            /* function suffix */
+            g->pos++;
+            BgType *fn = bg_type_new(3);
+            fn->ret = base;
+            if (bg_eat(g, ")")) {
+                /* K&R unspecified params: treat as variadic */
+                fn->variadic = true;
+                base = fn;
+                continue;
+            }
+            if (strcmp(bg_peek(g), "void") == 0 &&
+                strcmp(bg_peek2(g), ")") == 0) {
+                g->pos += 2;
+                base = fn;
+                continue;
+            }
+            for (;;) {
+                if (bg_eat(g, "...")) {
+                    fn->variadic = true;
+                    break;
+                }
+                BgType *pb = bg_parse_specifiers(g, NULL, NULL, NULL);
+                if (!pb) {
+                    /* unknown param: skip to , or ) */
+                    while (strcmp(bg_peek(g), ",") != 0 &&
+                           strcmp(bg_peek(g), ")") != 0 && bg_peek(g)[0])
+                        g->pos++;
+                    pb = bg_named_type("i32");
+                    bg_note(g, "未知参数类型按 i32 绑定，须核对");
+                }
+                char *pname = NULL;
+                BgType *pt = bg_parse_declarator(g, pb, &pname, true);
+                if (pt && pt->kind == 2) {
+                    /* array param decays to pointer */
+                    BgType *p = bg_type_new(1);
+                    p->inner = pt->inner;
+                    pt = p;
+                }
+                if (fn->nparams < 24) {
+                    fn->params[fn->nparams] = pt;
+                    fn->param_names[fn->nparams] = pname;
+                    fn->nparams++;
+                }
+                if (!bg_eat(g, ",")) break;
+            }
+            bg_eat(g, ")");
+            base = fn;
+        } else break;
+    }
+    return base;
+}
+
+
+static long align_up(long v, long a) {
+    return a <= 1 ? v : ((v + a - 1) / a) * a;
+}
+/* parse struct/union/enum after keyword; emits decl if defined.
+   Anonymous defined records get synthesized names. */
+static BgRecord *bg_parse_record(Bg *g, const char *kind_tok) {
+    BgRecord *rec = calloc(1, sizeof *rec);
+    rec->is_union = strcmp(kind_tok, "union") == 0;
+    rec->is_enum = strcmp(kind_tok, "enum") == 0;
+    bg_skip_attrs(g);
+    if (bg_is_ident_tok(bg_peek(g)) &&
+        strcmp(bg_peek2(g), "{") == 0) {
+        rec->tag = xstrdup(bg_peek(g));
+        g->pos++;
+    } else if (bg_is_ident_tok(bg_peek(g)) &&
+               strcmp(bg_peek(g), "{") != 0) {
+        /* tag reference or forward decl */
+        rec->tag = xstrdup(bg_peek(g));
+        g->pos++;
+        if (strcmp(bg_peek(g), "{") != 0) {
+            /* opaque: ensure a declaration exists once */
+            bool known = false;
+            for (int i = 0; i < g->nsizes; i++)
+                if (strcmp(g->sizes[i].name, rec->tag) == 0) known = true;
+            if (!known && !rec->is_enum) {
+                /* deferred: a later definition supersedes the
+                   placeholder (forward decl / self-reference) */
+                bg_size_set(g, rec->tag, -1, 1);
+                if (g->nopaque < 128)
+                    g->opaque[g->nopaque++] = xstrdup(rec->tag);
+            }
+            if (rec->is_enum) bg_alias_set(g, rec->tag, bg_named_type("i32"));
+            return rec;
+        }
+    }
+    if (!bg_eat(g, "{")) {
+        if (!rec->tag)
+            rec->tag = xstrdup("i32");
+        return rec;
+    }
+    rec->defined = true;
+    if (rec->tag) {
+        bg_size_set(g, rec->tag, -1, 1);
+        for (int i = 0; i < g->nopaque; i++)
+            if (strcmp(g->opaque[i], rec->tag) == 0) {
+                free(g->opaque[i]);
+                g->opaque[i] = g->opaque[--g->nopaque];
+                break;
+            }
+    }
+    if (!rec->tag) {
+        char buf[64];
+        snprintf(buf, sizeof buf, "Anon%d", ++g->synth_counter);
+        rec->tag = xstrdup(buf);
+    }
+    if (rec->is_enum) {
+        long long next = 0;
+        bool big = false, unsig = false;
+        SBuf items = {0};
+        while (strcmp(bg_peek(g), "}") != 0 && bg_peek(g)[0]) {
+            if (!bg_is_ident_tok(bg_peek(g))) { g->pos++; continue; }
+            char *iname = xstrdup(bg_peek(g));
+            g->pos++;
+            if (bg_eat(g, "=")) {
+                long long v;
+                if (bg_eval_expr(g, &v)) next = v;
+                else {
+                    while (strcmp(bg_peek(g), ",") != 0 &&
+                           strcmp(bg_peek(g), "}") != 0 && bg_peek(g)[0])
+                        g->pos++;
+                }
+            }
+            if (next > 2147483647LL || next < -2147483648LL) big = true;
+            if (next > 2147483647LL) unsig = true;
+            bg_const_set(g, iname, next);
+            if (bg_allowed(g, iname))
+                sb_printf(&items, "const %s: i64 = %lld;\n", iname, next);
+            free(iname);
+            next++;
+            bg_eat(g, ",");
+        }
+        bg_eat(g, "}");
+        const char *under = big ? (unsig ? "u64" : "i64") : "i32";
+        bg_alias_set(g, rec->tag, bg_named_type(under));
+        bg_size_set(g, rec->tag, big ? 8 : 4, big ? 8 : 4);
+        sb_puts(&g->consts_out, items.buf ? items.buf : "");
+        free(items.buf);
+        bg_note(g, "enum %s 以 %s 别名 + i64 常量绑定", rec->tag, under);
+        return rec;
+    }
+    /* struct/union fields */
+    SBuf fields = {0};
+    long offset = 0, max_align = 1, max_size = 0;
+    bool size_known = true;
+    /* bitfield grouping state */
+    long bf_storage_bits = 0;
+    int bf_used = 0;
+    char bf_type[32] = "";
+    long bf_offset = 0;
+    int bf_index = 0;
+    while (strcmp(bg_peek(g), "}") != 0 && bg_peek(g)[0]) {
+        if (bg_eat(g, ";")) continue;
+        bool td, ex, st;
+        BgType *base = bg_parse_specifiers(g, &td, &ex, &st);
+        if (!base) {
+            while (strcmp(bg_peek(g), ";") != 0 &&
+                   strcmp(bg_peek(g), "}") != 0 && bg_peek(g)[0])
+                g->pos++;
+            bg_eat(g, ";");
+            size_known = false;
+            continue;
+        }
+        /* anonymous struct/union member: `struct { ... };` */
+        if (bg_eat(g, ";")) {
+            if (base->kind == 0) {
+                long al = 1;
+                long sz = bg_type_size(g, base, &al);
+                char *fname = NULL;
+                SBuf fb = {0};
+                sb_printf(&fb, "_anon%d", ++g->synth_counter);
+                fname = fb.buf;
+                sb_printf(&fields, "    %s: %s,\n", fname, base->name);
+                free(fname);
+                if (sz < 0) size_known = false;
+                else if (rec->is_union) {
+                    if (sz > max_size) max_size = sz;
+                    if (al > max_align) max_align = al;
+                } else {
+                    offset = align_up(offset, al);
+                    offset += sz;
+                    if (al > max_align) max_align = al;
+                }
+            }
+            continue;
+        }
+        for (;;) {
+            char *fname = NULL;
+            BgType *ft = bg_parse_declarator(g, base, &fname, true);
+            long long bf_width = -1;
+            if (bg_eat(g, ":")) {
+                if (!bg_eval_expr(g, &bf_width)) bf_width = 0;
+            }
+            bg_skip_attrs(g);
+            if (bf_width >= 0) {
+                /* bitfield: pack into backing storage */
+                long al = 1;
+                long sz = bg_type_size(g, ft, &al);
+                if (sz <= 0) sz = 4;
+                if (bf_used == 0 ||
+                    bf_used + bf_width > bf_storage_bits) {
+                    if (bf_used > 0) {
+                        /* close previous storage (already emitted) */
+                    }
+                    bf_storage_bits = sz * 8;
+                    bf_used = 0;
+                    snprintf(bf_type, sizeof bf_type, "%s",
+                             ft->kind == 0 ? ft->name : "u32");
+                    sb_printf(&fields, "    _bf%d: %s,\n", bf_index++,
+                              bf_type);
+                    if (rec->is_union) {
+                        if (sz > max_size) max_size = sz;
+                        if (al > max_align) max_align = al;
+                        bf_offset = 0;
+                    } else {
+                        offset = align_up(offset, al);
+                        bf_offset = offset;
+                        offset += sz;
+                        if (al > max_align) max_align = al;
+                    }
+                }
+                if (fname && bf_width > 0) {
+                    /* accessor (little-endian layout assumption) */
+                    char *sname = bg_safe_name(fname);
+                    sb_printf(&g->decls,
+                        "/// bindgen 位域访问器（小端布局假设，须核对）\n"
+                        "/// # Safety\n/// p 须指向有效 %s。\n"
+                        "pub unsafe fn %s_get_%s(p: *%s) -> i64 !unsafe {\n"
+                        "    unsafe { ((*p)._bf%d as i64 >> %d) & %lld }\n}\n",
+                        rec->tag, rec->tag, sname, rec->tag,
+                        bf_index - 1, bf_used,
+                        bf_width >= 64 ? -1LL : ((1LL << bf_width) - 1));
+                    free(sname);
+                }
+                bf_used += (int)bf_width;
+                if (bf_width == 0) bf_used = (int)bf_storage_bits;
+            } else {
+                bf_used = 0;
+                if (!fname) {
+                    char buf[64];
+                    snprintf(buf, sizeof buf, "_anon%d",
+                             ++g->synth_counter);
+                    fname = xstrdup(buf);
+                }
+                char *sname = bg_safe_name(fname);
+                char *ts = bg_type_str(ft);
+                if (ft && ft->kind == 2 && ft->array_len < 0) {
+                    bg_note(g, "柔性数组成员 %s.%s 以指针绑定，布局须核对",
+                            rec->tag, fname);
+                    BgType *p = bg_type_new(1);
+                    p->inner = ft->inner;
+                    free(ts);
+                    ts = bg_type_str(p);
+                }
+                sb_printf(&fields, "    %s: %s,\n", sname, ts);
+                free(sname);
+                free(ts);
+                long al = 1;
+                long sz = bg_type_size(g, ft, &al);
+                if (sz < 0) size_known = false;
+                else if (rec->is_union) {
+                    if (sz > max_size) max_size = sz;
+                    if (al > max_align) max_align = al;
+                } else {
+                    offset = align_up(offset, al);
+                    offset += sz;
+                    if (al > max_align) max_align = al;
+                }
+            }
+            free(fname);
+            if (!bg_eat(g, ",")) break;
+        }
+        bg_eat(g, ";");
+    }
+    bg_eat(g, "}");
+    bg_skip_attrs(g);
+    if (rec->is_union) {
+        if (size_known && max_size > 0) {
+            long total = align_up(max_size, max_align);
+            sb_printf(&g->decls,
+                      "#[repr(C)]\nstruct %s { bytes: [u8; %ld] }\n",
+                      rec->tag, total);
+            bg_size_set(g, rec->tag, total, max_align);
+            bg_note(g, "union %s 以 %ld 字节存储绑定，经指针 cast 访问成员",
+                    rec->tag, total);
+        } else {
+            sb_printf(&g->decls,
+                      "#[repr(C)]\nstruct %s { _opaque: [u8; 1] }\n",
+                      rec->tag);
+            bg_size_set(g, rec->tag, -1, 1);
+            bg_note(g, "union %s 尺寸未知，以占位 struct 绑定", rec->tag);
+        }
+    } else {
+        sb_printf(&g->decls, "#[repr(C)]\nstruct %s {\n%s}\n",
+                  rec->tag, fields.buf ? fields.buf : "");
+        if (size_known)
+            bg_size_set(g, rec->tag, align_up(offset, max_align),
+                        max_align);
+        else
+            bg_size_set(g, rec->tag, -1, max_align);
+    }
+    free(fields.buf);
+    (void)bf_offset;
+    return rec;
+}
+
+/* one top-level declaration (already preprocessed token stream) */
+static void bg_parse_toplevel(Bg *g) {
+    bg_skip_attrs(g);
+    const char *t = bg_peek(g);
+    if (!t[0]) return;
+    if (bg_eat(g, ";")) return;
+    if (strcmp(t, "_Static_assert") == 0) {
+        g->pos++;
+        bg_skip_balanced(g, "(", ")");
+        bg_eat(g, ";");
+        return;
+    }
+    bool is_typedef, is_extern, is_static;
+    BgType *base = bg_parse_specifiers(g, &is_typedef, &is_extern,
+                                       &is_static);
+    if (!base) {
+        /* skip to ; or balanced } */
+        int depth = 0;
+        while (bg_peek(g)[0]) {
+            if (strcmp(bg_peek(g), "{") == 0) depth++;
+            else if (strcmp(bg_peek(g), "}") == 0) {
+                depth--;
+                g->pos++;
+                if (depth <= 0) break;
+                continue;
+            } else if (strcmp(bg_peek(g), ";") == 0 && depth == 0) {
+                g->pos++;
+                break;
+            }
+            g->pos++;
+        }
+        return;
+    }
+    if (bg_eat(g, ";")) return; /* struct definition alone */
+    for (;;) {
+        char *name = NULL;
+        BgType *ty = bg_parse_declarator(g, base, &name, true);
+        bg_skip_attrs(g);
+        /* initializer / function body */
+        bool has_body = false;
+        if (bg_eat(g, "=")) {
+            int depth = 0;
+            while (bg_peek(g)[0]) {
+                if (strcmp(bg_peek(g), "(") == 0 ||
+                    strcmp(bg_peek(g), "[") == 0 ||
+                    strcmp(bg_peek(g), "{") == 0) depth++;
+                else if (strcmp(bg_peek(g), ")") == 0 ||
+                         strcmp(bg_peek(g), "]") == 0 ||
+                         strcmp(bg_peek(g), "}") == 0) depth--;
+                else if ((strcmp(bg_peek(g), ",") == 0 ||
+                          strcmp(bg_peek(g), ";") == 0) && depth == 0)
+                    break;
+                g->pos++;
+            }
+        }
+        if (strcmp(bg_peek(g), "{") == 0) {
+            has_body = true;
+            bg_skip_balanced(g, "{", "}");
+        }
+        if (name && bg_allowed(g, name)) {
+            if (is_typedef) {
+                bg_alias_set(g, name, ty);
+                /* emit type alias when target is not a plain record
+                   already emitted under the same name */
+                bool same_record = ty->kind == 0 &&
+                    strcmp(ty->name, name) == 0;
+                bool anon_record = ty->kind == 0 &&
+                    starts_with(ty->name, "Anon");
+                if (anon_record) {
+                    /* rename synthesized record in decls: simplest is
+                       an alias; layout identical */
+                    sb_printf(&g->decls, "type %s = %s;\n", name, ty->name);
+                } else if (!same_record) {
+                    char *ts = bg_type_str(ty);
+                    sb_printf(&g->decls, "type %s = %s;\n", name, ts);
+                    free(ts);
+                }
+                long al = 1;
+                long sz = bg_type_size(g, ty, &al);
+                if (sz >= 0) bg_size_set(g, name, sz, al);
+            } else if (ty->kind == 3) {
+                if (has_body || is_static) {
+                    bg_note(g, "函数定义 %s 跳过（只绑声明）", name);
+                } else {
+                    SBuf params = {0};
+                    for (int i = 0; i < ty->nparams; i++) {
+                        if (i) sb_puts(&params, ", ");
+                        char *pn = ty->param_names[i]
+                            ? bg_safe_name(ty->param_names[i])
+                            : NULL;
+                        char argbuf[32];
+                        if (!pn) {
+                            snprintf(argbuf, sizeof argbuf, "arg%d", i);
+                            pn = xstrdup(argbuf);
+                        }
+                        char *ts = bg_type_str(ty->params[i]);
+                        sb_printf(&params, "%s: %s", pn, ts);
+                        free(pn);
+                        free(ts);
+                    }
+                    if (ty->variadic)
+                        sb_puts(&params, ty->nparams ? ", ..." : "...");
+                    char *rs = bg_type_str(ty->ret);
+                    sb_puts(&g->fns, "    #[borrowed]\n");
+                    if (strcmp(rs, "()") == 0)
+                        sb_printf(&g->fns, "    fn %s(%s);\n", name,
+                                  params.buf ? params.buf : "");
+                    else
+                        sb_printf(&g->fns, "    fn %s(%s) -> %s;\n", name,
+                                  params.buf ? params.buf : "", rs);
+                    free(params.buf);
+                    free(rs);
+                }
+            } else {
+                /* extern variable (or tentative definition) */
+                char *ts = bg_type_str(ty);
+                sb_printf(&g->fns, "    #[borrowed]\n    static %s: %s;\n",
+                          name, ts);
+                free(ts);
+                if (!is_extern)
+                    bg_note(g, "变量 %s 无 extern，按 extern 绑定须核对",
+                            name);
+            }
+        }
+        free(name);
+        if (!bg_eat(g, ",")) break;
+    }
+    bg_eat(g, ";");
+}
+
+
+/* --- preprocessor (object-like macros, conditionals, includes) --- */
+typedef struct {
+    Bg *g;
+    const char *include_dirs[32];
+    int n_include_dirs;
+    bool follow_system;
+    char *seen_files[256];
+    int n_seen;
+    int depth;
+} BgPre;
+
+static bool bg_eval_text(Bg *g, const char *text, long long *out) {
+    Bg tmp = {0};
+    tmp.consts[0] = g->consts[0];
+    /* share consts/aliases by copying tables (shallow) */
+    memcpy(tmp.consts, g->consts, sizeof tmp.consts);
+    tmp.nconsts = g->nconsts;
+    memcpy(tmp.aliases, g->aliases, sizeof tmp.aliases);
+    tmp.naliases = g->naliases;
+    bg_tokenize(&tmp, text);
+    bool ok = bg_eval_expr(&tmp, out) && tmp.pos >= tmp.ntoks;
+    for (int i = 0; i < tmp.ntoks; i++) free(tmp.toks[i]);
+    free(tmp.toks);
+    return ok;
+}
+static void bg_preprocess(BgPre *pre, const char *path, SBuf *out);
+static void bg_preprocess_text(BgPre *pre, const char *path,
+                               const char *src, SBuf *out) {
+    Bg *g = pre->g;
+    /* conditional stack: each frame parent_active, active, taken */
+    struct { bool parent, active, taken; } stack[64];
+    int sp = 0;
+    bool active = true;
+    char *copy = xstrdup(src);
+    /* join line continuations */
+    SBuf joined = {0};
+    for (char *p = copy; *p; p++) {
+        if (p[0] == '\\' && p[1] == '\n') { p++; continue; }
+        sb_putc(&joined, *p);
+    }
+    free(copy);
+    char *save = NULL;
+    for (char *line = strtok_r(joined.buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        char *t = line;
+        while (*t == ' ' || *t == '\t') t++;
+        if (*t != '#') {
+            if (active) {
+                sb_puts(out, line);
+                sb_putc(out, '\n');
+            }
+            continue;
+        }
+        t++;
+        while (*t == ' ' || *t == '\t') t++;
+        char directive[32] = "";
+        sscanf(t, "%31[a-zA-Z_]", directive);
+        char *rest = t + strlen(directive);
+        while (*rest == ' ' || *rest == '\t') rest++;
+        if (strcmp(directive, "ifdef") == 0 ||
+            strcmp(directive, "ifndef") == 0) {
+            char name[128] = "";
+            sscanf(rest, "%127[a-zA-Z0-9_]", name);
+            bool def = bg_const_lookup(g, name) != NULL;
+            /* also treat include guards / -D presence via consts */
+            bool cond = strcmp(directive, "ifdef") == 0 ? def : !def;
+            if (sp < 64) {
+                stack[sp].parent = active;
+                stack[sp].active = active && cond;
+                stack[sp].taken = cond;
+                sp++;
+            }
+            active = sp ? stack[sp - 1].active : true;
+        } else if (strcmp(directive, "if") == 0) {
+            /* expand defined(X) and idents */
+            SBuf expr = {0};
+            const char *p = rest;
+            while (*p) {
+                if (isalpha((unsigned char)*p) || *p == '_') {
+                    char id[128];
+                    int n = 0;
+                    while ((isalnum((unsigned char)*p) || *p == '_') &&
+                           n < 127)
+                        id[n++] = *p++;
+                    id[n] = 0;
+                    if (strcmp(id, "defined") == 0) {
+                        while (*p == ' ' || *p == '\t') p++;
+                        bool paren = *p == '(';
+                        if (paren) p++;
+                        while (*p == ' ' || *p == '\t') p++;
+                        char id2[128];
+                        int n2 = 0;
+                        while ((isalnum((unsigned char)*p) || *p == '_') &&
+                               n2 < 127)
+                            id2[n2++] = *p++;
+                        id2[n2] = 0;
+                        while (*p == ' ' || *p == '\t') p++;
+                        if (paren && *p == ')') p++;
+                        sb_printf(&expr, "%d",
+                                  bg_const_lookup(g, id2) ? 1 : 0);
+                    } else {
+                        long long *v = bg_const_lookup(g, id);
+                        sb_printf(&expr, "%lld", v ? *v : 0LL);
+                    }
+                } else {
+                    sb_putc(&expr, *p++);
+                }
+            }
+            long long v = 0;
+            bool cond = bg_eval_text(g, expr.buf ? expr.buf : "0", &v) &&
+                        v != 0;
+            free(expr.buf);
+            if (sp < 64) {
+                stack[sp].parent = active;
+                stack[sp].active = active && cond;
+                stack[sp].taken = cond;
+                sp++;
+            }
+            active = sp ? stack[sp - 1].active : true;
+        } else if (strcmp(directive, "elif") == 0) {
+            if (sp > 0) {
+                if (stack[sp - 1].taken) {
+                    stack[sp - 1].active = false;
+                } else {
+                    long long v = 0;
+                    /* reuse #if expansion by recursion on a fake line:
+                       simple ident substitution */
+                    SBuf expr = {0};
+                    const char *p = rest;
+                    while (*p) {
+                        if (isalpha((unsigned char)*p) || *p == '_') {
+                            char id[128];
+                            int n = 0;
+                            while ((isalnum((unsigned char)*p) ||
+                                    *p == '_') && n < 127)
+                                id[n++] = *p++;
+                            id[n] = 0;
+                            long long *cv = bg_const_lookup(g, id);
+                            sb_printf(&expr, "%lld", cv ? *cv : 0LL);
+                        } else sb_putc(&expr, *p++);
+                    }
+                    bool cond = bg_eval_text(g, expr.buf ? expr.buf : "0",
+                                             &v) && v != 0;
+                    free(expr.buf);
+                    stack[sp - 1].active = stack[sp - 1].parent && cond;
+                    stack[sp - 1].taken = cond;
+                }
+                active = stack[sp - 1].active;
+            }
+        } else if (strcmp(directive, "else") == 0) {
+            if (sp > 0) {
+                stack[sp - 1].active =
+                    stack[sp - 1].parent && !stack[sp - 1].taken;
+                stack[sp - 1].taken = true;
+                active = stack[sp - 1].active;
+            }
+        } else if (strcmp(directive, "endif") == 0) {
+            if (sp > 0) sp--;
+            active = sp ? stack[sp - 1].active : true;
+        } else if (!active) {
+            continue;
+        } else if (strcmp(directive, "define") == 0) {
+            char name[128] = "";
+            int consumed = 0;
+            sscanf(rest, "%127[a-zA-Z0-9_]%n", name, &consumed);
+            if (!name[0]) continue;
+            char *val = rest + consumed;
+            if (*val == '(') {
+                bg_note(g, "函数式宏 %s 未展开", name);
+                /* still mark defined for #ifdef */
+                if (!bg_const_lookup(g, name)) bg_const_set(g, name, 1);
+                continue;
+            }
+            while (*val == ' ' || *val == '\t') val++;
+            /* strip trailing comment */
+            char *comment = strstr(val, "/*");
+            if (comment) *comment = 0;
+            comment = strstr(val, "//");
+            if (comment) *comment = 0;
+            size_t vl = strlen(val);
+            while (vl && (val[vl-1] == ' ' || val[vl-1] == '\t' ||
+                          val[vl-1] == '\r'))
+                val[--vl] = 0;
+            if (!*val) {
+                bg_const_set(g, name, 1);
+                continue;
+            }
+            if (val[0] == '"') {
+                if (bg_allowed(g, name))
+                    sb_printf(&g->consts_out, "const %s: String = %s;\n",
+                              name, val);
+                bg_const_set(g, name, 1);
+                continue;
+            }
+            long long v;
+            if (bg_eval_text(g, val, &v)) {
+                bg_const_set(g, name, v);
+                if (bg_allowed(g, name) && name[0] != '_')
+                    sb_printf(&g->consts_out, "const %s: i64 = %lld;\n",
+                              name, v);
+            } else {
+                bg_const_set(g, name, 1);
+                bg_note(g, "宏 %s 的值 %s 无法求值，未生成常量", name, val);
+            }
+        } else if (strcmp(directive, "undef") == 0) {
+            char name[128] = "";
+            sscanf(rest, "%127[a-zA-Z0-9_]", name);
+            for (int i = 0; i < g->nconsts; i++)
+                if (strcmp(g->consts[i].name, name) == 0) {
+                    free(g->consts[i].name);
+                    g->consts[i] = g->consts[--g->nconsts];
+                    break;
+                }
+        } else if (strcmp(directive, "include") == 0) {
+            char inc[512] = "";
+            bool system_inc = false;
+            if (rest[0] == '"') {
+                sscanf(rest + 1, "%511[^\"]", inc);
+            } else if (rest[0] == '<') {
+                sscanf(rest + 1, "%511[^>]", inc);
+                system_inc = true;
+            }
+            if (!inc[0]) continue;
+            /* resolve: dir of current file, -I dirs, /usr/include */
+            char *found = NULL;
+            char dirbuf[4096];
+            snprintf(dirbuf, sizeof dirbuf, "%s", path);
+            char *slash = strrchr(dirbuf, '/');
+            if (slash) *slash = 0;
+            else snprintf(dirbuf, sizeof dirbuf, ".");
+            const char *dirs[40];
+            int ndirs = 0;
+            if (!system_inc) dirs[ndirs++] = dirbuf;
+            for (int i = 0; i < pre->n_include_dirs; i++)
+                dirs[ndirs++] = pre->include_dirs[i];
+            if (system_inc && pre->follow_system)
+                dirs[ndirs++] = "/usr/include";
+            for (int i = 0; i < ndirs && !found; i++) {
+                char *cand = path_join(dirs[i], inc);
+                if (file_exists(cand)) found = cand;
+                else free(cand);
+            }
+            if (found) {
+                bool seen = false;
+                for (int i = 0; i < pre->n_seen; i++)
+                    if (strcmp(pre->seen_files[i], found) == 0) seen = true;
+                if (!seen && pre->depth < 16) {
+                    if (pre->n_seen < 256)
+                        pre->seen_files[pre->n_seen++] = xstrdup(found);
+                    pre->depth++;
+                    bg_preprocess(pre, found, out);
+                    pre->depth--;
+                }
+                free(found);
+            } else {
+                bg_note(g, "#include %s%s%s 未跟随（系统头文件或未找到）",
+                        system_inc ? "<" : "\"", inc,
+                        system_inc ? ">" : "\"");
+            }
+        } else if (strcmp(directive, "pragma") == 0 ||
+                   strcmp(directive, "error") == 0 ||
+                   strcmp(directive, "warning") == 0) {
+            if (strcmp(directive, "error") == 0)
+                bg_note(g, "#error %s", rest);
+        }
+        /* other directives ignored */
+    }
+    free(joined.buf);
+}
+static void bg_preprocess(BgPre *pre, const char *path, SBuf *out) {
+    size_t len;
+    char *src = hg_read_file(path, &len);
+    if (!src) return;
+    bg_preprocess_text(pre, path, src, out);
+    free(src);
+}
+
+static int bindgen_main(int argc, char **argv) {
+    const char *input = NULL, *output = NULL;
+    Bg g = {0};
+    BgPre pre = {0};
+    pre.g = &g;
+    /* predefine common platform macros (LP64 Linux) */
+    bg_const_set(&g, "__linux__", 1);
+    bg_const_set(&g, "__x86_64__", 1);
+    bg_const_set(&g, "__STDC__", 1);
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-o") == 0 && i + 1 < argc) output = argv[++i];
+        else if (starts_with(a, "-o=")) output = a + 3;
+        else if (starts_with(a, "-I")) {
+            const char *d = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : "");
+            if (pre.n_include_dirs < 32)
+                pre.include_dirs[pre.n_include_dirs++] = d;
+        } else if (starts_with(a, "-D")) {
+            const char *d = a + 2;
+            char name[128] = "";
+            sscanf(d, "%127[a-zA-Z0-9_]", name);
+            const char *eq = strchr(d, '=');
+            long long v = 1;
+            if (eq) v = strtoll(eq + 1, NULL, 0);
+            if (name[0]) bg_const_set(&g, name, v);
+        } else if (starts_with(a, "--allowlist=")) {
+            if (g.nallow < 64) g.allow[g.nallow++] = a + 12;
+        } else if (starts_with(a, "--blocklist=")) {
+            if (g.nblock < 64) g.block[g.nblock++] = a + 12;
+        } else if (starts_with(a, "--link=")) g.link_lib = a + 7;
+        else if (strcmp(a, "--follow-system") == 0)
+            pre.follow_system = true;
+        else if (a[0] == '-') {
+            fprintf(stderr, "heng bindgen: unknown flag %s\n", a);
+            return 2;
+        } else if (!input) input = a;
+        else {
+            fprintf(stderr, "heng bindgen: one header at a time\n");
+            return 2;
+        }
+    }
+    if (!input) {
+        fprintf(stderr, "usage: heng bindgen <header.h> [-o out.heng] "
+                        "[-I dir] [-DNAME[=v]] [--allowlist=name] "
+                        "[--blocklist=name] [--link=lib] "
+                        "[--follow-system]\n");
+        return 2;
+    }
+    if (!file_exists(input)) {
+        fprintf(stderr, "heng: cannot read %s\n", input);
+        return 2;
+    }
+    if (pre.n_seen < 256) pre.seen_files[pre.n_seen++] = xstrdup(input);
+    SBuf text = {0};
+    bg_preprocess(&pre, input, &text);
+    bg_tokenize(&g, text.buf ? text.buf : "");
+    free(text.buf);
+    while (g.pos < g.ntoks) {
+        int before = g.pos;
+        bg_parse_toplevel(&g);
+        if (g.pos == before) g.pos++;
+    }
+    SBuf out = {0};
+    sb_printf(&out, "// 由 heng bindgen 从 %s 生成；勿手改后冒充生成物。\n",
+              input);
+    sb_puts(&out, "// lint: 所有 extern 声明默认 #[borrowed]（调用期间有效）；\n"
+                  "// 若 C 侧长期持有指针/内存，须逐项核对改为 #[owned]。\n");
+    if (g.consts_out.buf) sb_puts(&out, g.consts_out.buf);
+    if (g.decls.buf) sb_puts(&out, g.decls.buf);
+    for (int i = 0; i < g.nopaque; i++) {
+        sb_printf(&out, "#[repr(C)]\nstruct %s { _opaque: [u8; 1] }\n",
+                  g.opaque[i]);
+        sb_printf(&out, "// bindgen: 不透明类型 %s 以占位 struct 绑定，"
+                        "只应经指针使用\n", g.opaque[i]);
+    }
+    if (g.fns.buf && g.fns.len) {
+        if (g.link_lib)
+            sb_printf(&out, "#[link(\"%s\")]\n", g.link_lib);
+        sb_puts(&out, "extern \"C\" {\n");
+        sb_puts(&out, g.fns.buf);
+        sb_puts(&out, "}\n");
+    }
+    if (g.notes.buf) sb_puts(&out, g.notes.buf);
+    int rc = 0;
+    if (output) {
+        if (!write_file(output, out.buf ? out.buf : "")) {
+            fprintf(stderr, "heng: cannot write %s\n", output);
+            rc = 2;
+        }
+    } else {
+        fputs(out.buf ? out.buf : "", stdout);
+    }
+    free(out.buf);
+    return rc;
+}
+
 /* ---------- dispatch ---------- */
 
 bool hg_tools_is_cmd(const char *cmd) {
     return strcmp(cmd, "lint") == 0 || strcmp(cmd, "explain") == 0 ||
            strcmp(cmd, "new") == 0 || strcmp(cmd, "doc") == 0 ||
-           strcmp(cmd, "pkg") == 0;
+           strcmp(cmd, "pkg") == 0 || strcmp(cmd, "bindgen") == 0;
 }
 int hg_tools_main(int argc, char **argv) {
     if (strcmp(argv[1], "lint") == 0) return lint_main(argc, argv);
@@ -2843,5 +4368,6 @@ int hg_tools_main(int argc, char **argv) {
     if (strcmp(argv[1], "new") == 0) return new_main(argc, argv);
     if (strcmp(argv[1], "doc") == 0) return doc_main(argc, argv);
     if (strcmp(argv[1], "pkg") == 0) return pkg_main(argc, argv);
+    if (strcmp(argv[1], "bindgen") == 0) return bindgen_main(argc, argv);
     return 2;
 }

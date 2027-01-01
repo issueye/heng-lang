@@ -92,8 +92,9 @@ autofix 记录需另加 `--report-autofix` 才输出。
 
 ## 未做 / 未验证
 
-- 不透明句柄与 `heng_release` 未做（C 长期持有 Heng 值无 API）；
-  bindgen 未做（M2）。
+- 不透明句柄与 `heng_release` 未做（C 长期持有 Heng 值无 API）。
+- bindgen 完整版已落地（M3-c 批4，seed；见 TOOLCHAIN.md）：
+  变参/extern 变量/函数指针/union/位域/嵌套匿名/宏求值/条件编译。
 - repr(C) 布局全覆盖未做：enum/union/bitfield/long double/i128、
   复杂对齐与嵌套组合未逐项验证；droppable 指向类型的解引用与
   `CBox.get()` 所有权边界未全覆盖。

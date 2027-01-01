@@ -6185,6 +6185,23 @@ SsaModule *hg_ssa_lower(HgArena *arena, HgNode *mod, HgDiags *diags,
     lo->dict_done = hg_hash_new();
     lo->fn_syms = hg_hash_new();
 
+    /* variadic extern / extern variables: C backend only (M3-c) */
+    for (size_t i = 0; i < mod->kids.len; i++) {
+        HgNode *item = hg_node_kid(mod, i);
+        if (item->kind != ND_EXTERN_BLOCK) continue;
+        for (size_t j = 0; j < item->kids.len; j++) {
+            HgNode *k = hg_node_kid(item, j);
+            if (k->kind == ND_STATIC)
+                unsupported(lo, k, "extern 变量（快速后端）");
+            if (k->kind == ND_FN)
+                for (size_t q = 0; q < k->kids.len; q++) {
+                    HgNode *p = hg_node_kid(k, q);
+                    if (p->kind == ND_PARAM && p->name &&
+                        strcmp(p->name, "...") == 0)
+                        unsupported(lo, k, "变参 extern（快速后端）");
+                }
+        }
+    }
     /* collect user fns, statics, tests */
     HgVec tests = {0};
     for (size_t i = 0; i < mod->kids.len; i++) {

@@ -166,6 +166,11 @@ char *hg_type_string(HgArena *arena, HgNode *t) {
             HgNode *k = hg_node_kid(t, i);
             if (k->kind == ND_PARAM) {
                 if (!first) strcat(buf, ",");
+                if (k->name && strcmp(k->name, "...") == 0) {
+                    strcat(buf, "...");
+                    first = false;
+                    continue;
+                }
                 if (k->flags & HG_FLAG_MUT) strcat(buf, "mut ");
                 if (k->flags & HG_FLAG_TAKE) strcat(buf, "take ");
                 strcat(buf, hg_type_string(arena, hg_node_kid(k, 0)));
@@ -424,7 +429,8 @@ void hg_resolve(HgArena *arena, HgNode *mod, HgDiags *diags) {
         } else if (item->kind == ND_EXTERN_BLOCK) {
             for (size_t j = 0; j < item->kids.len; j++) {
                 HgNode *k = hg_node_kid(item, j);
-                if (k->kind != ND_FN || !k->name) continue;
+                if ((k->kind != ND_FN && k->kind != ND_STATIC) || !k->name)
+                    continue;
                 k->flags |= HG_FLAG_EXTERN;
                 if (!k->aux) k->aux = item->aux;
                 if (hg_hash_get(g_decls, k->name))
@@ -733,12 +739,28 @@ static bool ffi_safe_rec(const char *ty, bool is_return, int depth) {
     if (ty[0] == '*') {
         const char *inner = ty + 1;
         if (strcmp(inner, "()") == 0) return true;
+        /* pointer to repr(C) struct: layout by name, do not expand
+           fields (self-referential structs stay FFI-safe) */
+        HgNode *d = hg_decl_lookup(inner);
+        if (d && d->kind == ND_STRUCT && hg_is_repr_c(d, NULL))
+            return true;
+        if (d && d->kind == ND_TYPE_ALIAS && d->kids.len) {
+            const char *target =
+                hg_type_string(g_arena, hg_node_kid(d, 0));
+            HgNode *td = hg_decl_lookup(target);
+            if (td && td->kind == ND_STRUCT && hg_is_repr_c(td, NULL))
+                return true;
+        }
         return ffi_safe_rec(inner, false, depth + 1);
     }
     if (strncmp(ty, "fn(", 3) == 0) {
         char params[8][256], ret[256]; int convs[8], np = 0;
         if (!parse_fn_ty(ty, params, convs, &np, ret, sizeof ret)) return false;
         for (int i = 0; i < np; i++) {
+            if (strcmp(params[i], "...") == 0) {
+                if (i != np - 1) return false;
+                continue;
+            }
             if (convs[i] != 0) return false;
             if (!ffi_safe_rec(params[i], false, depth + 1)) return false;
         }
@@ -750,6 +772,12 @@ static bool ffi_safe_rec(const char *ty, bool is_return, int depth) {
     char base[128]; hg_type_base(ty, base, sizeof base);
     if (strcmp(base, ty) != 0) return false; /* generic instantiation */
     HgNode *decl = hg_decl_lookup(base);
+    if (decl && decl->kind == ND_TYPE_ALIAS && decl->kids.len) {
+        /* alias to scalar/fn-ptr/repr(C) struct (bindgen typedefs) */
+        const char *target = hg_type_string(g_arena, hg_node_kid(decl, 0));
+        if (strcmp(target, ty) != 0)
+            return ffi_safe_rec(target, is_return, depth + 1);
+    }
     if (decl && decl->kind == ND_STRUCT && hg_is_repr_c(decl, NULL)) {
         for (size_t i = 0; i < decl->kids.len; i++) {
             HgNode *f = hg_node_kid(decl, i);
@@ -795,6 +823,14 @@ static void check_ffi_signature(HgDiags *diags, HgNode *fn) {
             hg_diag_add(diags, "E0704", k->span,
                         "extern 函数 '%s' 不能有泛型参数", fn->name);
         if (k->kind == ND_PARAM) {
+            if (k->name && strcmp(k->name, "...") == 0) {
+                /* variadic: must be the last parameter */
+                for (size_t j = i + 1; j < fn->kids.len; j++)
+                    if (hg_node_kid(fn, j)->kind == ND_PARAM)
+                        hg_diag_add(diags, "E0704", k->span,
+                                    "... 必须是最后一个参数");
+                continue;
+            }
             if (k->name && strcmp(k->name, "self") == 0) {
                 hg_diag_add(diags, "E0704", k->span,
                             "extern 函数 '%s' 不能有 self 接收者", fn->name);
@@ -2129,9 +2165,14 @@ static const char *check_call(Check *c, HgNode *n, const char *expected) {
                 }
             }
             int ai = 0;
+            bool variadic = false;
             for (size_t i = 0; i < fn->kids.len; i++) {
                 HgNode *k = hg_node_kid(fn, i);
                 if (k->kind != ND_PARAM) continue;
+                if (k->name && strcmp(k->name, "...") == 0) {
+                    variadic = true;
+                    continue;
+                }
                 const char *pty = k->kids.len ? hg_type_string(g_arena, hg_node_kid(k, 0)) : "?";
                 if (ai + 1 < (int)n->kids.len) {
                     const char *aty = check_expr(c, hg_node_kid(n, ai + 1),
@@ -2142,7 +2183,15 @@ static const char *check_call(Check *c, HgNode *n, const char *expected) {
                 }
                 ai++;
             }
-            if (ai != (int)n->kids.len - 1)
+            if (variadic) {
+                /* extra args: unchecked types (C variadic), still visited */
+                for (int q = ai + 1; q < (int)n->kids.len; q++)
+                    check_expr(c, hg_node_kid(n, q), NULL);
+                if ((int)n->kids.len - 1 < ai)
+                    hg_diag_add(c->diags, "E0200", n->span,
+                                "参数个数不匹配: %s 至少期望 %d 个，得到 %zu 个",
+                                path, ai, n->kids.len - 1);
+            } else if (ai != (int)n->kids.len - 1)
                 hg_diag_add(c->diags, "E0200", n->span, "参数个数不匹配: %s 期望 %d 个，得到 %zu 个",
                             path, ai, n->kids.len - 1);
             check_bounds(c, n, fn, subst);
@@ -2670,7 +2719,14 @@ static void check_stmt(Check *c, HgNode *n) {
             HgNode *lhs = hg_node_kid(n, 0);
             if (lhs->kind == ND_PATH && !env_get(c, lhs->name)) {
                 HgNode *d = hg_decl_lookup(lhs->name);
-                if (d && (d->kind == ND_CONST || d->kind == ND_STATIC))
+                if (d && d->kind == ND_STATIC &&
+                    (d->flags & HG_FLAG_EXTERN)) {
+                    if (c->unsafe_depth == 0)
+                        hg_diag_add(c->diags, "E0701", n->span,
+                                    "写 extern 变量 '%s' 须在 unsafe 块内",
+                                    lhs->name);
+                } else if (d && (d->kind == ND_CONST ||
+                                 d->kind == ND_STATIC))
                     hg_diag_add(c->diags, "E0402", n->span,
                                 "%s '%s' 不可赋值（SPEC §5.9）",
                                 d->kind == ND_CONST ? "const" : "static", lhs->name);
@@ -2810,11 +2866,21 @@ void hg_check(HgArena *arena, HgNode *mod, HgDiags *diags) {
             check_link_attr(diags, item);
             for (size_t j = 0; j < item->kids.len; j++) {
                 HgNode *k = hg_node_kid(item, j);
-                if (k->kind != ND_FN) continue;
-                if (fn_body(k))
+                if (k->kind != ND_FN && k->kind != ND_STATIC) continue;
+                if (k->kind == ND_FN && fn_body(k))
                     hg_diag_add(diags, "E0704", k->span,
                                 "extern 块内 '%s' 不能有函数体", k->name);
-                check_ffi_signature(diags, k);
+                if (k->kind == ND_STATIC) {
+                    const char *sty = k->kids.len
+                        ? hg_type_string(arena, hg_node_kid(k, 0)) : "?";
+                    if (!hg_ffi_safe_ty(sty, false))
+                        hg_diag_add(diags, "E0704", k->span,
+                                    "extern 变量类型 %s 不是 FFI 安全类型（SPEC §11）",
+                                    sty);
+                    check_link_attr(diags, k);
+                } else {
+                    check_ffi_signature(diags, k);
+                }
             }
         } else if (item->kind == ND_IMPL) {
             char base[128] = "";
@@ -2857,6 +2923,15 @@ void hg_check(HgArena *arena, HgNode *mod, HgDiags *diags) {
                 if (k->kind == ND_FN) check_fn(&c, k, target_ty, item);
             }
         } else if (item->kind == ND_FN) {
+            if (!(item->flags & HG_FLAG_EXTERN)) {
+                for (size_t j = 0; j < item->kids.len; j++) {
+                    HgNode *k = hg_node_kid(item, j);
+                    if (k->kind == ND_PARAM && k->name &&
+                        strcmp(k->name, "...") == 0)
+                        hg_diag_add(diags, "E0704", k->span,
+                                    "变参 ... 只允许 extern \"C\" 声明");
+                }
+            }
             if (item->flags & HG_FLAG_EXTERN) {
                 if (!item->aux || strcmp(item->aux, "C") != 0)
                     hg_diag_add(diags, "E0704", item->span,
