@@ -54,7 +54,7 @@ autofix[A1] clone tier1: s 交出后又被使用，已在交出点插入 COW 克
 
 - A5 闭包捕获：不逃逸 `borrow-shrink tier1`（借捕获）；逃逸 Clone 值 `clone tier1/2`（Copy/Shared 等 retain 档①，深克隆档②）；逃逸 `var` `shared tier2`（共享单元，闭包内改动外部可见）；资源逃逸捕获 E0404、spawn 非 Send 资源 E0406。
 - A6 递归装箱：直接递归 enum、经 Option/Result/tuple 自引用 struct 记 `box tier1`（字段自动堆装箱）；经 List 等容器记 `box tier1`；显式 Shared/Weak 不报告；直接自包含/互包含 E0405。
-- A8 跨任务/共享可变：spawn 捕获 Shared 或 channel 发送 Shared 记 `shared tier2`（原地升级 SyncShared，身份保持）；spawn 捕获 `var`/不可变值、SyncShared 字段与 mut 方法、Mutex/SyncShared[Mutex].with_lock 记 `lock-wrap tier2`（reason 写明锁点）。并发运行时（task/chan 真线程）已于 S7 落地，A8 升级在真线程下生效。
+- A8 跨任务/共享可变：spawn 捕获 Shared 或 channel 发送 Shared 记 `shared tier2`（原地升级 SyncShared，身份保持）；spawn 捕获 `var`/不可变值、SyncShared 字段与 mut 方法、Mutex/SyncShared<Mutex>.with_lock 记 `lock-wrap tier2`（reason 写明锁点）。并发运行时（task/chan 真线程）已于 S7 落地，A8 升级在真线程下生效。
 - 求值重排：纯标量读与同根 mut 借冲突时记 `borrow-shrink tier1` 并先求值只读侧；证明不了无副作用时保持快照。
 
 ## 判定与记录原则

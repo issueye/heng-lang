@@ -3,5 +3,5 @@
 // expect: stdout: 7
 // s0: yes
 import std.io;
-fn id[T](take v: T) -> T { v }
+fn id<T>(take v: T) -> T { v }
 fn main() !io { io.println("{id(7)}"); }

@@ -19,7 +19,7 @@ impl Shape {
 
 enum ParseError { Empty, BadNumber }
 
-fn parse_radius(text: String) -> Result[f64, ParseError] {
+fn parse_radius(text: String) -> Result<f64, ParseError> {
     if text.is_empty() { return Err(ParseError.Empty); }
     match text.parse_f64() {
         Some(v) => Ok(v),
@@ -27,13 +27,13 @@ fn parse_radius(text: String) -> Result[f64, ParseError] {
     }
 }
 
-fn total_area(shapes: List[Shape]) -> f64 {
+fn total_area(shapes: List<Shape>) -> f64 {
     var sum = 0.0;
     for s in shapes { sum += s.area(); }
     sum
 }
 
-fn main() -> Result[(), ParseError] !io !alloc {
+fn main() -> Result<(), ParseError> !io !alloc {
     let r = parse_radius("2.0")?;
     let shapes = [
         Shape.Circle { center: Point { x: 0.0, y: 0.0 }, radius: r },

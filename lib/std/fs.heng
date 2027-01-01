@@ -4,7 +4,7 @@ import std.io;
 struct File { handle: i64 }
 
 impl File {
-    fn open(path: String) -> Result[File, io.Error] !io !alloc {
+    fn open(path: String) -> Result<File, io.Error> !io !alloc {
         var handle: i64 = 0;
         var msg = "";
         var code: i64 = 0;
@@ -14,7 +14,7 @@ impl File {
             Err(io.Error { message: msg, code: code })
         }
     }
-    fn create(path: String) -> Result[File, io.Error] !io !alloc {
+    fn create(path: String) -> Result<File, io.Error> !io !alloc {
         var handle: i64 = 0;
         var msg = "";
         var code: i64 = 0;
@@ -24,7 +24,7 @@ impl File {
             Err(io.Error { message: msg, code: code })
         }
     }
-    fn read_to_string(mut self) -> Result[String, io.Error] !io !alloc {
+    fn read_to_string(mut self) -> Result<String, io.Error> !io !alloc {
         var out = "";
         var msg = "";
         var code: i64 = 0;
@@ -34,7 +34,7 @@ impl File {
             Err(io.Error { message: msg, code: code })
         }
     }
-    fn write(mut self, data: Bytes) -> Result[usize, io.Error] !io {
+    fn write(mut self, data: Bytes) -> Result<usize, io.Error> !io {
         var written: usize = 0;
         var msg = "";
         var code: i64 = 0;
@@ -44,7 +44,7 @@ impl File {
             Err(io.Error { message: msg, code: code })
         }
     }
-    fn sync(mut self) -> Result[(), io.Error] !io {
+    fn sync(mut self) -> Result<(), io.Error> !io {
         var msg = "";
         var code: i64 = 0;
         if __rt_file_sync(self.handle, msg, code) {
@@ -53,7 +53,7 @@ impl File {
             Err(io.Error { message: msg, code: code })
         }
     }
-    fn close(take self) -> Result[(), io.Error] !io {
+    fn close(take self) -> Result<(), io.Error> !io {
         var msg = "";
         var code: i64 = 0;
         if __rt_file_close(self.handle, msg, code) {
@@ -69,7 +69,7 @@ impl File {
     }
 }
 
-fn fs_read_to_string(path: String) -> Result[String, io.Error] !io !alloc {
+fn fs_read_to_string(path: String) -> Result<String, io.Error> !io !alloc {
     var out = "";
     var msg = "";
     var code: i64 = 0;
@@ -80,7 +80,7 @@ fn fs_read_to_string(path: String) -> Result[String, io.Error] !io !alloc {
     }
 }
 
-fn fs_write_string(path: String, data: String) -> Result[(), io.Error] !io {
+fn fs_write_string(path: String, data: String) -> Result<(), io.Error> !io {
     var msg = "";
     var code: i64 = 0;
     if __rt_fs_write_string(path, data, msg, code) {

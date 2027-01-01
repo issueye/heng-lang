@@ -24,7 +24,7 @@ typedef struct HgNode {
     char *aux;         /* suffix, fmt spec, convention (mut/take), visibility... */
     HgVec kids;        /* HgNode* */
     /* checker annotations */
-    char *ty;          /* inferred type, canonical string e.g. List[Shape] */
+    char *ty;          /* inferred type, canonical string e.g. List<Shape> */
     void *decl;        /* resolved declaration node */
     int flags;
     char *doc;         /* /// doc comment text joined by \n, or NULL (S8) */

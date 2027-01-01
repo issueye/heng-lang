@@ -123,7 +123,7 @@ fn main() !io !alloc {
 """, "3\ntrue true 1\ntrue\nxy\nfalse\n")
     expect_run("s8 nested literal pattern + guard fallthrough", """
 import std.io;
-fn classify(c: Option[char]) -> String {
+fn classify(c: Option<char>) -> String {
     match c {
         None => "none",
         Some('+') => "plus",
@@ -356,10 +356,10 @@ struct Score { value: i64 }
 impl Ord for Score {
     fn cmp(self, other: Self) -> Ordering { self.value.cmp(other.value) }
 }
-fn max[T: Ord](a: T, b: T) -> T {
+fn max<T: Ord>(a: T, b: T) -> T {
     if a.cmp(b) == Ordering.Less { b } else { a }
 }
-fn id[T](take v: T) -> T { v }
+fn id<T>(take v: T) -> T { v }
 fn main() !io !alloc {
     io.println("{max(3, 7)}");
     io.println(max("a", "b"));
@@ -371,8 +371,8 @@ fn main() !io !alloc {
 
     expect_run("generic struct + impl method", '''
 import std.io;
-struct Pair[T] { first: T, second: T }
-impl[T] Pair[T] {
+struct Pair<T> { first: T, second: T }
+impl<T> Pair<T> {
     fn get_first(self) -> T { self.first }
 }
 fn main() !io !alloc {
@@ -386,7 +386,7 @@ fn main() !io !alloc {
     expect_check_error("trait bound error E0206", '''
 import std.io;
 struct NoOrd { value: i64 }
-fn max[T: Ord](a: T, b: T) -> T {
+fn max<T: Ord>(a: T, b: T) -> T {
     if a.cmp(b) == Ordering.Less { b } else { a }
 }
 fn main() !io {
@@ -412,7 +412,7 @@ impl Shape for Rect {
     fn name(self) -> String { "rect" }
 }
 fn main() !io !alloc {
-    let shapes: List[dyn Shape] = [Circle { r: 1.0 }, Rect { w: 2.0, h: 3.0 }];
+    let shapes: List<dyn Shape> = [Circle { r: 1.0 }, Rect { w: 2.0, h: 3.0 }];
     for s in shapes {
         io.println("{s.name()} {s.area()}");
     }
@@ -432,7 +432,7 @@ impl Named for Res {
 struct Holder { item: dyn Named }
 fn main() !io !alloc {
     {
-        let items: List[dyn Named] = [Res { id: 1 }, Res { id: 2 }];
+        let items: List<dyn Named> = [Res { id: 1 }, Res { id: 2 }];
         io.println(items[0].label());
         io.println(items[1].label());
         let h = Holder { item: Res { id: 3 } };
@@ -448,7 +448,7 @@ struct Score { value: i64 }
 impl Ord for Score {
     fn cmp(self, other: Self) -> Ordering { self.value.cmp(other.value) }
 }
-fn sort_in_place[T: Ord](mut xs: List[T]) { xs.sort(); }
+fn sort_in_place<T: Ord>(mut xs: List<T>) { xs.sort(); }
 fn main() !io !alloc {
     var scores = [Score { value: 3 }, Score { value: 1 }, Score { value: 2 }];
     scores.sort();
@@ -494,7 +494,7 @@ fn main() !io !alloc {
 """, "衡 3\n", ["autofix[A1] clone tier1"])
     expect_report("autofix A2 borrow/mut snapshot", """
 import std.io;
-fn g(a: List[i64], mut b: List[i64]) -> usize { b.push(9); a.len() }
+fn g(a: List<i64>, mut b: List<i64>) -> usize { b.push(9); a.len() }
 fn main() !io !alloc {
     var xs = [1, 2, 3];
     let n = g(xs, xs);
@@ -504,8 +504,8 @@ fn main() !io !alloc {
 """, "3\n4\n", ["autofix[A2] snapshot tier1"])
     expect_report("autofix A3 field split", """
 import std.io;
-struct Pair { a: List[i64], b: List[i64] }
-fn both(mut a: List[i64], mut b: List[i64]) { a.push(1); b.push(2); }
+struct Pair { a: List<i64>, b: List<i64> }
+fn both(mut a: List<i64>, mut b: List<i64>) { a.push(1); b.push(2); }
 fn main() !io !alloc {
     var p = Pair { a: [0], b: [0] };
     both(p.a, p.b);
@@ -559,7 +559,7 @@ fn main() !io !alloc {
 import std.io;
 import std.fs;
 fn archive(take f: fs.File) {}
-fn main() -> Result[(), io.Error] !io {
+fn main() -> Result<(), io.Error> !io {
     let f = fs.File.open("x")?;
     archive(f);
     f.sync()?;
@@ -568,7 +568,7 @@ fn main() -> Result[(), io.Error] !io {
 """, "E0501")
     expect_check_error("same-place mut alias E0503", """
 import std.io;
-fn both(mut a: List[i64], mut b: List[i64]) { a.push(1); b.push(2); }
+fn both(mut a: List<i64>, mut b: List<i64>) { a.push(1); b.push(2); }
 fn main() !io !alloc { var xs = [0]; both(xs, xs); }
 """, "E0503")
     expect_check_ok_no_report("span dead before mut: borrow shrink, no report", """
@@ -666,7 +666,7 @@ fn main() !io !alloc {
     expect_run("closure escape field/list/generic apply", """
 import std.io;
 struct Holder { f: fn(i64) -> i64 }
-fn apply[T](f: fn(T) -> T, x: T) -> T { f(x) }
+fn apply<T>(f: fn(T) -> T, x: T) -> T { f(x) }
 fn main() !io !alloc {
     let base = 100;
     let h = Holder { f: |x: i64| x + base };
@@ -696,7 +696,7 @@ fn main() !io {}
 import std.io;
 import std.fs;
 import std.task;
-fn main() -> Result[(), io.Error] !io {
+fn main() -> Result<(), io.Error> !io {
     let f = fs.File.open("x")?;
     let h = task.spawn(|| f.handle);
     Ok(())
@@ -724,14 +724,14 @@ fn main() !io !alloc {
 import std.io;
 import std.task;
 fn main() !io !alloc {
-    let (tx, rx) = Channel.bounded[Shared[i64]](1);
+    let (tx, rx) = Channel.bounded<Shared<i64>>(1);
     let v = Shared.new(1);
     tx.send(v).unwrap();
 }
 """, ["autofix[A8] shared tier2"])
     expect_asan_run("Shared cycle + Weak collected at exit", """
 import std.io;
-struct Node { value: i64, next: Option[Shared[Node]] }
+struct Node { value: i64, next: Option<Shared<Node>> }
 fn main() !io !alloc {
     let weak = {
         var a = Shared.new(Node { value: 1, next: None });
@@ -744,7 +744,7 @@ fn main() !io !alloc {
 """, "true\n")
     expect_asan_run("closure stored in Shared cycle collected", """
 import std.io;
-struct Holder { f: Option[fn() -> i64] }
+struct Holder { f: Option<fn() -> i64> }
 fn main() !io !alloc {
     var h = Shared.new(Holder { f: None });
     h.f = Some(|| if h.f.is_some() { 1 } else { 0 });
@@ -775,18 +775,18 @@ fn eval(e: Expr) -> i64 {
         Expr.Add(a, b) => eval(a) + eval(b),
     }
 }
-struct Node { value: i64, next: Option[Node] }
+struct Node { value: i64, next: Option<Node> }
 fn main() !io !alloc {
     let e = Expr.Add(Expr.Num(1), Expr.Add(Expr.Num(2), Expr.Num(3)));
-    var head: Option[Node] = None;
+    var head: Option<Node> = None;
     for i in 0..2000 { head = Some(Node { value: i, next: head }); }
     io.println("{eval(e)} {head.unwrap().value}");
 }
 """, "6 1999\n", ["autofix[A6] box tier1"])
     expect_report("pure read reorder before mut borrow", """
 import std.io;
-struct P { a: i64, xs: List[i64] }
-fn f(mut xs: List[i64], n: i64) -> i64 { xs.push(n); xs.len() as i64 }
+struct P { a: i64, xs: List<i64> }
+fn f(mut xs: List<i64>, n: i64) -> i64 { xs.push(n); xs.len() as i64 }
 fn main() !io !alloc {
     var p = P { a: 3, xs: [1] };
     io.println("{f(p.xs, p.a)}");
@@ -852,7 +852,7 @@ fn main() !io !alloc {
 import std.io;
 import std.task;
 fn main() !io !alloc {
-    let (tx, rx) = Channel.bounded[i64](4);
+    let (tx, rx) = Channel.bounded<i64>(4);
     var sum = 0;
     task.scope(|s| {
         s.spawn(|| { for i in 0..10 { tx.send(i).unwrap(); } });
@@ -865,7 +865,7 @@ fn main() !io !alloc {
 import std.io;
 import std.task;
 fn main() !io !alloc {
-    let (tx, rx) = Channel.bounded[i64](1);
+    let (tx, rx) = Channel.bounded<i64>(1);
     io.println("{tx.try_send(1).is_ok()}");
     match tx.try_send(2) { Ok(_) => io.println("bad"), Err(e) => io.println("full {e}") }
     io.println("{rx.recv().unwrap()}");
@@ -897,6 +897,35 @@ fn main() !io !alloc {
 }
 """, "child boom", "sibling ran\n")
 
+
+    # generics <> (2027-01-01): decl/args/nested/expr-call vs compare/shift
+    expect_run("generics angle brackets", """
+import std.io;
+struct Pair<T> { first: T, second: T }
+fn sort2<T: Ord>(mut xs: List<T>) { xs.sort(); }
+fn id<T>(take v: T) -> T { v }
+fn main() !io !alloc {
+    var xs: List<i64> = [3, 1, 2];
+    sort2<i64>(xs);
+    let p: Pair<i64> = Pair<i64> { first: 40, second: 2 };
+    let q: Option<Shared<Pair<i64>>> = Some(Shared.new(p));
+    let r: Result<(), String> = Ok(());
+    let (tx, rx) = Channel.bounded<Shared<i64>>(1);
+    tx.send(Shared.new(7)).unwrap();
+    var a = 1;
+    var b = 2;
+    io.println("{xs[0]} {q.unwrap().first} {r.is_ok()} {id<String>("hi")}");
+    io.println("{rx.recv().unwrap().get()} {a < b} {a << 3} {16 >> 2} {xs[0..2].len()}");
+}
+""", "1 40 true hi\n7 true 8 4 2\n")
+    expect_check_error("generics old [] decl rejected",
+                       "fn f[T](x: List[T]) -> usize { x.len() }\nfn main() {}\n",
+                       "E0300")
+    expect_check_error("generics old [] call rejected", """
+import std.io;
+fn main() !io !alloc { let (tx, rx) = Channel.bounded[i64](1); }
+""", "E0300")
+
     # S8 FFI: Heng calls C (#[link], CString, CBox, mem, get_unchecked)
     expect_run("S8 heng calls C", """
 import std.io;
@@ -916,7 +945,7 @@ fn main() !io !alloc {
         io.println("{strlen(cs.as_ptr())}");
         let back = CStr.from_ptr(cs.as_ptr());
         io.println(back.to_string());
-        let p: *i64 = mem.alloc[i64](2);
+        let p: *i64 = mem.alloc<i64>(2);
         *p = 40;
         p[1] = 2;
         io.println("{*p + p[1]}");

@@ -8,14 +8,14 @@ static void base_of(const char *ty, char *buf, size_t cap) {
     hg_type_base(ty ? ty : "?", buf, cap);
 }
 static bool ty_arg(const char *ty, int idx, char *buf, size_t cap) {
-    const char *lb = ty ? strchr(ty, '[') : NULL;
+    const char *lb = ty ? strchr(ty, '<') : NULL;
     if (!lb) return false;
     const char *p = lb + 1;
     int depth = 0, cur = 0;
     const char *start = p;
     for (; *p; p++) {
-        if (*p == '[' || *p == '(') depth++;
-        else if (*p == ']' || *p == ')') { if (depth == 0) break; depth--; }
+        if (*p == '[' || *p == '(' || *p == '<') depth++;
+        else if (*p == ']' || *p == ')' || (*p == '>' && p[-1] != '-')) { if (depth == 0) break; depth--; }
         else if (*p == ',' && depth == 0) {
             if (cur == idx) { snprintf(buf, cap, "%.*s", (int)(p - start), start); return true; }
             cur++; start = p + 1;
@@ -41,8 +41,8 @@ static int tuple_tier(Own *o, const char *ty, int depth) {
     const char *start = q;
     if (*q == ')') return 0;
     for (;; q++) {
-        if (*q == '[' || *q == '(') d++;
-        else if (*q == ']' || *q == ')') {
+        if (*q == '[' || *q == '(' || *q == '<') d++;
+        else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
             if (d == 0) {
                 char elem[256];
                 snprintf(elem, sizeof elem, "%.*s", (int)(q - start), start);
@@ -299,11 +299,11 @@ static const char *strict_fix(const char *rule, const char *kind) {
     if (strcmp(rule, "A5") == 0)
         return "显式 .copy() 后捕获副本，或改借用参数传入（严格模式档②不自动修）";
     if (strcmp(rule, "A6") == 0)
-        return "显式写 Shared[T] 包装（严格模式档②不自动修）";
+        return "显式写 Shared<T> 包装（严格模式档②不自动修）";
     if (strcmp(rule, "A8") == 0 && strcmp(kind, "lock-wrap") == 0)
-        return "显式写 SyncShared[Mutex[T]] 并用 with_lock（严格模式档②不自动修）";
+        return "显式写 SyncShared<Mutex<T>> 并用 with_lock（严格模式档②不自动修）";
     if (strcmp(rule, "A8") == 0)
-        return "显式写 SyncShared[T]（严格模式档②不自动修）";
+        return "显式写 SyncShared<T>（严格模式档②不自动修）";
     return "显式写 .copy() 或改借用参数（严格模式档②不自动修）";
 }
 /* Record an autofix; tier2 warns, strict turns tier2 into an error.
@@ -735,7 +735,7 @@ static void visit_call(Own *o, HgNode *n, int ctx) {
                 } else if (clone_tier(o, sent->ty, 0) == 3 &&
                            strcmp(sb, "Sender") != 0 && o->report_enabled) {
                     hg_diag_add_fix(o->diags, "E0406", n->span,
-                                    "改用 SyncShared[Mutex[T]] 共享",
+                                    "改用 SyncShared<Mutex<T>> 共享",
                                     "经 channel 发送非 Send 资源 %s，无法自动升级",
                                     sent->ty ? sent->ty : "?");
                 }
@@ -836,8 +836,8 @@ static bool parse_fn_ty_own(const char *ty, char params[][256], int *convs,
     const char *start = p;
     const char *close = NULL;
     for (const char *q = p; *q; q++) {
-        if (*q == '(' || *q == '[') depth++;
-        else if (*q == ')' || *q == ']') {
+        if (*q == '(' || *q == '[' || *q == '<') depth++;
+        else if (*q == ')' || *q == ']' || (*q == '>' && q[-1] != '-')) {
             if (depth == 0 && *q == ')') { close = q; break; }
             depth--;
         } else if (*q == ',' && depth == 0) {
@@ -1161,7 +1161,8 @@ static void cap_scan(CapScan *s, HgNode *n, int ctx) {
     case ND_STRUCT_LIT:
         for (size_t i = 0; i < n->kids.len; i++) {
             HgNode *fi = hg_node_kid(n, i);
-            if (fi->kids.len) cap_scan(s, hg_node_kid(fi, 0), OWN_CTX_ESCAPE);
+            if (fi->kind == ND_FIELD_INIT && fi->kids.len)
+                cap_scan(s, hg_node_kid(fi, 0), OWN_CTX_ESCAPE);
         }
         return;
     case ND_LIST_LIT: case ND_TUPLE_LIT:
@@ -1342,7 +1343,7 @@ static void analyze_closure(Own *o, HgNode *n, int ctx) {
             if (resource) {
                 if (o->report_enabled)
                     hg_diag_add_fix(o->diags, "E0406", n->span,
-                                    "改用 SyncShared[Mutex[T]] 共享，或在 spawn 前完成使用",
+                                    "改用 SyncShared<Mutex<T>> 共享，或在 spawn 前完成使用",
                                     "跨任务闭包捕获非 Send 资源 %s（%s），无法自动升级",
                                     c->name, c->ty);
                 snprintf(c->mode, sizeof c->mode, "clone");
@@ -1461,7 +1462,7 @@ static void analyze_closure(Own *o, HgNode *n, int ctx) {
         } else if (strcmp(c->mode, "sync-shared") == 0) {
             char inner[256] = "?";
             ty_arg(c->ty, 0, inner, sizeof inner);
-            snprintf(vty, sizeof vty, "SyncShared[%s]", inner);
+            snprintf(vty, sizeof vty, "SyncShared<%s>", inner);
             is_var = false;
         } else {
             is_var = false;
@@ -1660,7 +1661,7 @@ static void visit_expr_ctx(Own *o, HgNode *n, bool return_ctx, int ctx) {
     case ND_STRUCT_LIT:
         for (size_t i = 0; i < n->kids.len; i++) {
             HgNode *fi = hg_node_kid(n, i);
-            if (fi->kids.len) {
+            if (fi->kind == ND_FIELD_INIT && fi->kids.len) {
                 check_escape_place(o, hg_node_kid(fi, 0));
                 visit_expr_ctx(o, hg_node_kid(fi, 0), false, OWN_CTX_ESCAPE);
             }
@@ -1893,8 +1894,8 @@ static bool contains_unboxed_self(const char *ty, const char *base) {
         const char *q = ty + 1; int d = 0; const char *start = q;
         if (*q == ')') return false;
         for (;; q++) {
-            if (*q == '[' || *q == '(') d++;
-            else if (*q == ']' || *q == ')') {
+            if (*q == '[' || *q == '(' || *q == '<') d++;
+            else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                 if (d == 0) {
                     char e[256];
                     snprintf(e, sizeof e, "%.*s", (int)(q - start), start);

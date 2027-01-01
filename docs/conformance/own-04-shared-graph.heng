@@ -3,5 +3,5 @@
 // expect: stdout: 1
 // s0: yes
 import std.io;
-struct Node { value: i64, next: Option[Shared[Node]] }
+struct Node { value: i64, next: Option<Shared<Node>> }
 fn main() !io !alloc { let a = Shared.new(Node { value: 1, next: None }); let b = Shared.new(Node { value: 2, next: Some(a) }); io.println("{b.next.unwrap().value}"); }

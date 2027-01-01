@@ -42,7 +42,7 @@ typedef struct HgListBuf {
 } HgListBuf;
 typedef struct { void **items; size_t len; size_t cap; HgListBuf *buf; } HgList;
 
-/* Span[T] view (S5 snapshot semantics): data points into a String/List
+/* Span<T> view (S5 snapshot semantics): data points into a String/List
    buffer retained by `owner` (refcounted). Creating a span retains the
    COW buffer, so later mutation of the source copies instead of
    invalidating the span (autofix A2/A7 snapshot). Span values are owned:
@@ -111,7 +111,7 @@ int32_t hg_utf8_decode(const char *data, size_t len, size_t *advance); /* -1 at 
 bool hg_char_is_digit(int32_t cp);
 bool hg_char_is_alphabetic(int32_t cp);
 int64_t hg_char_to_digit_at(int32_t cp, const char *file, int line, int col);
-/* Chars.collect() -> List[char] (S8): borrows the Chars string header. */
+/* Chars.collect() -> List<char> (S8): borrows the Chars string header. */
 HgList hg_chars_collect(HgString chars);
 
 /* ---- List (COW) ---- */
@@ -127,7 +127,7 @@ void *hg_list_get_opt(HgList list, size_t i);  /* NULL on OOB */
 size_t hg_list_len(HgList list);
 bool hg_list_is_empty(HgList list);
 HgSpan hg_list_span(HgList list);
-HgSpan hg_string_span(HgString s);             /* Span[u8] over bytes */
+HgSpan hg_string_span(HgString s);             /* Span<u8> over bytes */
 void *hg_span_get_at(HgSpan span, size_t i, const char *file, int line, int col);
 void *hg_span_get_opt(HgSpan span, size_t i);
 HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
@@ -174,9 +174,9 @@ int hg_box_cmp(void *a, void *b);        /* via type dict cmp, -1/0/1 */
 uint64_t hg_box_hash(void *box);
 HgString hg_box_display(void *box);      /* owned string */
 void hg_box_trace(void *box, HgTraceVisit visit, void *ctx);
-void hg_elem_clone_box(void *elem);      /* List[Box] callbacks */
+void hg_elem_clone_box(void *elem);      /* List<Box> callbacks */
 void hg_elem_drop_box(void *elem);
-void hg_elem_clone_dyn(void *elem);      /* List[dyn Trait] callbacks */
+void hg_elem_clone_dyn(void *elem);      /* List<dyn Trait> callbacks */
 void hg_elem_drop_dyn(void *elem);
 
 HgDyn hg_dyn_new(const HgDict *trait_dict, const void *src);
@@ -213,7 +213,7 @@ void *hg_weak_upgrade(void *p);          /* strong retain or NULL if dead */
 void hg_shared_collect_cycles(void);     /* trial-deletion pass (also automatic) */
 void hg_shared_set_cycle_collection(bool enabled); /* SPEC §6.7: default on */
 
-/* ---- Mutex[T] (S6): unique-owner box with a pthread mutex ---- */
+/* ---- Mutex<T> (S6): unique-owner box with a pthread mutex ---- */
 void *hg_mutex_new_typed(const void *elem, size_t elem_size,
                          HgDropFn drop_elem, HgTraceFn trace_elem);
 void *hg_mutex_clone(void *p);           /* internal retain (container COW) */
@@ -283,7 +283,7 @@ HG_CHECKED_DECL(uint16_t, u16);
 HG_CHECKED_DECL(uint8_t, u8);
 #undef HG_CHECKED_DECL
 
-/* element callbacks for List[T] COW clone/drop of common element types */
+/* element callbacks for List<T> COW clone/drop of common element types */
 void hg_elem_clone_string(void *elem);
 void hg_elem_drop_string(void *elem);
 void hg_elem_clone_list(void *elem);
@@ -378,7 +378,7 @@ void *hg_span_get_unchecked(HgSpan span, size_t i);
 bool hg_cstring_from_string(HgString s, HgString *out);
 HgString hg_cstr_from_ptr(const uint8_t *p); /* copies up to NUL; NULL -> empty */
 uint8_t *hg_cstring_as_ptr(HgString s);
-/* CBox[T]: owns a C pointer + deleter; refcounted handle (void*).
+/* CBox<T>: owns a C pointer + deleter; refcounted handle (void*).
    Drop of the last reference calls deleter(ptr) exactly once. */
 void *hg_cbox_new(void *ptr, void (*deleter)(void *));
 void *hg_cbox_clone(void *box);

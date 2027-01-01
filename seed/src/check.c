@@ -61,10 +61,10 @@ static const CoreMethod CORE_METHODS[] = {
     {"Hash", "hash", "u64", {NULL}, 0, 0},
     {"Clone", "clone", "Self", {NULL}, 0, 0},
     {"Clone", "copy", "Self", {NULL}, 0, 0},
-    {"Display", "fmt", "Result[(),FmtError]", {"Formatter"}, 1, 0},
-    {"Debug", "fmt", "Result[(),FmtError]", {"Formatter"}, 1, 0},
-    {"Iterator", "next", "Option[Self.Item]", {NULL}, 0, 1},
-    {"Error", "source", "Option[dyn Error]", {NULL}, 0, 0},
+    {"Display", "fmt", "Result<(),FmtError>", {"Formatter"}, 1, 0},
+    {"Debug", "fmt", "Result<(),FmtError>", {"Formatter"}, 1, 0},
+    {"Iterator", "next", "Option<Self.Item>", {NULL}, 0, 1},
+    {"Error", "source", "Option<dyn Error>", {NULL}, 0, 0},
     {NULL, NULL, NULL, {NULL}, 0, 0},
 };
 static const char *CORE_TRAITS[] = {
@@ -98,7 +98,7 @@ const char *hg_core_trait_method(const char *trait, int idx,
 }
 void hg_type_base(const char *ty, char *buf, size_t cap) {
     size_t i = 0;
-    while (ty && ty[i] && ty[i] != '[' && ty[i] != '(' && i + 1 < cap) { buf[i] = ty[i]; i++; }
+    while (ty && ty[i] && ty[i] != '<' && ty[i] != '[' && ty[i] != '(' && i + 1 < cap) { buf[i] = ty[i]; i++; }
     buf[i] = 0;
     /* strip module qualifier: fs.File -> File */
     char *dot = strrchr(buf, '.');
@@ -147,12 +147,12 @@ char *hg_type_string(HgArena *arena, HgNode *t) {
     } else {
         snprintf(buf, sizeof buf, "%s", t->name);
         if (t->kids.len) {
-            strcat(buf, "[");
+            strcat(buf, "<");
             for (size_t i = 0; i < t->kids.len; i++) {
                 if (i) strcat(buf, ",");
                 strcat(buf, hg_type_string(arena, hg_node_kid(t, i)));
             }
-            strcat(buf, "]");
+            strcat(buf, ">");
         }
     }
     return hg_arena_strdup(arena, buf);
@@ -253,7 +253,7 @@ static void resolve_node(Resolve *r, HgNode *n) {
         }
         scope_pop(r);
         return;
-    case ND_STRUCT: case ND_ENUM: {
+    case ND_STRUCT: case ND_ENUM: case ND_TYPE_ALIAS: {
         scope_push(r);
         for (size_t i = 0; i < n->kids.len; i++) {
             HgNode *k = hg_node_kid(n, i);
@@ -453,8 +453,8 @@ static bool parse_fn_ty(const char *ty, char params[][256], int *convs,
     const char *start = p;
     const char *close = NULL;
     for (const char *q = p; *q; q++) {
-        if (*q == '(' || *q == '[') depth++;
-        else if (*q == ')' || *q == ']') {
+        if (*q == '(' || *q == '[' || *q == '<') depth++;
+        else if (*q == ')' || *q == ']' || (*q == '>' && q[-1] != '-')) {
             if (depth == 0 && *q == ')') { close = q; break; }
             depth--;
         } else if (*q == ',' && depth == 0) {
@@ -524,8 +524,8 @@ static bool ty_compat(const char *a, const char *b) {
             int depth = 0; const char *start = q; int cnt = 0;
             if (*q == ')') { if (s2 == 0) na = 0; else nb = 0; continue; }
             for (;; q++) {
-                if (*q == '[' || *q == '(') depth++;
-                else if (*q == ']' || *q == ')') {
+                if (*q == '[' || *q == '(' || *q == '<') depth++;
+                else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                     if (depth == 0) {
                         snprintf(s2 ? eb[cnt] : ea[cnt], 256, "%.*s", (int)(q - start), start);
                         cnt++; break;
@@ -543,12 +543,12 @@ static bool ty_compat(const char *a, const char *b) {
         for (int i = 0; i < na; i++) if (!ty_compat(ea[i], eb[i])) return false;
         return true;
     }
-    /* structural: Base[args] pairwise, '?' arg matches anything */
+    /* structural: Base<args> pairwise, '?' arg matches anything */
     char ba[128], bb[128];
     hg_type_base(a, ba, sizeof ba); hg_type_base(b, bb, sizeof bb);
     if (strcmp(ba, bb) != 0) return false;
-    if (!strchr(a, '[') && !strchr(b, '[')) return true; /* fs.File == File */
-    if (!strchr(a, '[') || !strchr(b, '[')) return false;
+    if (!strchr(a, '<') && !strchr(b, '<')) return true; /* fs.File == File */
+    if (!strchr(a, '<') || !strchr(b, '<')) return false;
     for (int i = 0; i < 4; i++) {
         char aa[256], ab[256];
         bool ha = ty_arg_fwd(a, i, aa, sizeof aa);
@@ -567,16 +567,16 @@ static bool is_int_ty(const char *t) {
 static bool is_float_ty(const char *t) { return strcmp(t,"f32")==0 || strcmp(t,"f64")==0; }
 static bool is_numeric(const char *t) { return is_int_ty(t) || is_float_ty(t); }
 
-/* extract i-th type argument from "Base[A,B]" into buf; false if none */
+/* extract i-th type argument from "Base<A,B>" into buf; false if none */
 static bool ty_arg_fwd(const char *ty, int idx, char *buf, size_t cap) {
-    const char *lb = strchr(ty, '[');
+    const char *lb = strchr(ty, '<');
     if (!lb) return false;
     const char *p = lb + 1;
     int depth = 0, cur = 0;
     const char *start = p;
     for (; *p; p++) {
-        if (*p == '[' || *p == '(') depth++;
-        else if (*p == ']' || *p == ')') { if (depth == 0) break; depth--; }
+        if (*p == '[' || *p == '(' || *p == '<') depth++;
+        else if (*p == ']' || *p == ')' || (*p == '>' && p[-1] != '-')) { if (depth == 0) break; depth--; }
         else if (*p == ',' && depth == 0) {
             if (cur == idx) { snprintf(buf, cap, "%.*s", (int)(p - start), start); return true; }
             cur++; start = p + 1;
@@ -921,8 +921,8 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
             const char *q = ty + 1; int d = 0; const char *start = q;
             if (*q == ')') return true;
             for (;; q++) {
-                if (*q == '[' || *q == '(') d++;
-                else if (*q == ']' || *q == ')') {
+                if (*q == '[' || *q == '(' || *q == '<') d++;
+                else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                     if (d == 0) {
                         char e[256]; snprintf(e, sizeof e, "%.*s", (int)(q - start), start);
                         return has_trait_rec(trait, e, depth + 1);
@@ -1155,8 +1155,8 @@ static void bind_pattern_ty(Check *c, HgNode *pat, const char *ty) {
         if (ty && ty[0] == '(') {
             const char *q = ty + 1; int depth = 0; const char *start = q;
             if (*q != ')') for (;; q++) {
-                if (*q == '[' || *q == '(') depth++;
-                else if (*q == ']' || *q == ')') {
+                if (*q == '[' || *q == '(' || *q == '<') depth++;
+                else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                     if (depth == 0) {
                         if (ne < 8) snprintf(elems[ne++], 256, "%.*s", (int)(q - start), start);
                         break;
@@ -1288,40 +1288,35 @@ static const char *check_fn_call(Check *c, HgNode *n, const char *fn_ty) {
 
 static const char *check_call(Check *c, HgNode *n) {
     HgNode *callee = hg_node_kid(n, 0);
-    /* mem.alloc[T](n) -> *T (unsafe, SPEC §11) */
-    if (callee->kind == ND_INDEX) {
-        HgNode *inner0 = hg_node_kid(callee, 0);
-        if (inner0->kind == ND_FIELD_ACCESS) {
-            HgNode *o0 = hg_node_kid(inner0, 0);
-            if (o0->kind == ND_PATH && strcmp(o0->name, "mem") == 0 &&
-                strcmp(inner0->name, "alloc") == 0 && !env_get(c, "mem")) {
-                unsafe_guard(c, n, "mem.alloc", NULL);
-                HgNode *idx = hg_node_kid(callee, 1);
-                const char *elem = idx->kind == ND_PATH ? idx->name
-                    : idx->kind == ND_TYPE ? hg_type_string(g_arena, idx) : "?";
-                for (size_t i = 1; i < n->kids.len; i++)
-                    check_expr(c, hg_node_kid(n, i), "usize");
-                char buf[300]; snprintf(buf, sizeof buf, "*%s", elem);
-                return hg_arena_strdup(g_arena, buf);
-            }
+    /* mem.alloc<T>(n) -> *T (unsafe, SPEC §11) */
+    if (callee->kind == ND_FIELD_ACCESS && callee->kids.len > 1) {
+        HgNode *o0 = hg_node_kid(callee, 0);
+        if (o0->kind == ND_PATH && strcmp(o0->name, "mem") == 0 &&
+            strcmp(callee->name, "alloc") == 0 && !env_get(c, "mem")) {
+            unsafe_guard(c, n, "mem.alloc", NULL);
+            HgNode *ta = hg_node_kid(callee, 1);
+            const char *elem = ta->kind == ND_TYPE
+                ? hg_type_string(g_arena, ta) : "?";
+            for (size_t i = 1; i < n->kids.len; i++)
+                check_expr(c, hg_node_kid(n, i), "usize");
+            char buf[300]; snprintf(buf, sizeof buf, "*%s", elem);
+            return hg_arena_strdup(g_arena, buf);
         }
     }
-    /* Channel.bounded[T](cap) / Channel.unbounded[T]() */
-    if (callee->kind == ND_INDEX) {
-        HgNode *inner = hg_node_kid(callee, 0);
-        if (inner->kind == ND_FIELD_ACCESS) {
-            HgNode *o = hg_node_kid(inner, 0);
-            if (o->kind == ND_PATH && strcmp(o->name, "Channel") == 0 &&
-                (strcmp(inner->name, "bounded") == 0 ||
-                 strcmp(inner->name, "unbounded") == 0)) {
-                HgNode *idx = hg_node_kid(callee, 1);
-                const char *elem = idx->name ? idx->name : "?";
-                for (size_t i = 1; i < n->kids.len; i++)
-                    check_expr(c, hg_node_kid(n, i), "usize");
-                char buf[512];
-                snprintf(buf, sizeof buf, "(Sender[%s],Receiver[%s])", elem, elem);
-                return hg_arena_strdup(g_arena, buf);
-            }
+    /* Channel.bounded<T>(cap) / Channel.unbounded<T>() */
+    if (callee->kind == ND_FIELD_ACCESS && callee->kids.len > 1) {
+        HgNode *o = hg_node_kid(callee, 0);
+        if (o->kind == ND_PATH && strcmp(o->name, "Channel") == 0 &&
+            (strcmp(callee->name, "bounded") == 0 ||
+             strcmp(callee->name, "unbounded") == 0)) {
+            HgNode *ta = hg_node_kid(callee, 1);
+            const char *elem = ta->kind == ND_TYPE
+                ? hg_type_string(g_arena, ta) : "?";
+            for (size_t i = 1; i < n->kids.len; i++)
+                check_expr(c, hg_node_kid(n, i), "usize");
+            char buf[512];
+            snprintf(buf, sizeof buf, "(Sender<%s>,Receiver<%s>)", elem, elem);
+            return hg_arena_strdup(g_arena, buf);
         }
     }
     /* method call */
@@ -1349,7 +1344,7 @@ static const char *check_call(Check *c, HgNode *n) {
             parse_fn_ty(cty, params, convs, &np, ret, sizeof ret);
             if (is_scope) return hg_arena_strdup(g_arena, ret);
             char buf[300];
-            snprintf(buf, sizeof buf, "JoinHandle[%s]", ret);
+            snprintf(buf, sizeof buf, "JoinHandle<%s>", ret);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(base, "Scope") == 0 && strcmp(method, "spawn") == 0 &&
@@ -1358,11 +1353,11 @@ static const char *check_call(Check *c, HgNode *n) {
             char params[8][256], ret[256]; int convs[8], np = 0;
             parse_fn_ty(cty, params, convs, &np, ret, sizeof ret);
             char buf[300];
-            snprintf(buf, sizeof buf, "JoinHandle[%s]", ret);
+            snprintf(buf, sizeof buf, "JoinHandle<%s>", ret);
             return hg_arena_strdup(g_arena, buf);
         }
         {
-            /* Mutex[T].with_lock / SyncShared[Mutex[T]].with_lock */
+            /* Mutex<T>.with_lock / SyncShared<Mutex<T>>.with_lock */
             const char *mutex_inner = NULL;
             char inner1[256] = "?", inner2[256] = "?";
             if (strcmp(base, "Mutex") == 0) {
@@ -1402,7 +1397,7 @@ static const char *check_call(Check *c, HgNode *n) {
             arg_tys[nargs++] = check_expr(c, hg_node_kid(n, i), NULL);
         if (is_module) {
             if (strcmp(obj->name, "io") == 0) {
-                if (strcmp(method, "read_line") == 0) return "Result[String,io.Error]";
+                if (strcmp(method, "read_line") == 0) return "Result<String,io.Error>";
                 if (c->cur_fn && (c->cur_fn->flags & HG_FLAG_PUB) && !fn_has_effect(c->cur_fn, "io"))
                     hg_diag_add(c->diags, "E0601", n->span,
                                 "公开函数缺少效应标注 !io（SPEC §8.2）");
@@ -1415,12 +1410,12 @@ static const char *check_call(Check *c, HgNode *n) {
             if (strcmp(method, "new") == 0) {
                 if (strcmp(obj->name, "Shared") == 0 || strcmp(obj->name, "SyncShared") == 0) {
                     char buf[300];
-                    snprintf(buf, sizeof buf, "%s[%s]", obj->name, nargs ? arg_tys[0] : "?");
+                    snprintf(buf, sizeof buf, "%s<%s>", obj->name, nargs ? arg_tys[0] : "?");
                     return hg_arena_strdup(g_arena, buf);
                 }
                 if (strcmp(obj->name, "Mutex") == 0) {
                     char buf[300];
-                    snprintf(buf, sizeof buf, "Mutex[%s]", nargs ? arg_tys[0] : "?");
+                    snprintf(buf, sizeof buf, "Mutex<%s>", nargs ? arg_tys[0] : "?");
                     return hg_arena_strdup(g_arena, buf);
                 }
                 if (strcmp(obj->name, "BufWriter") == 0) return "BufWriter";
@@ -1434,18 +1429,18 @@ static const char *check_call(Check *c, HgNode *n) {
                 if (obj->kids.len && hg_node_kid(obj, 0)->kind == ND_TYPE)
                     elem = hg_type_string(g_arena, hg_node_kid(obj, 0));
                 char buf[512];
-                snprintf(buf, sizeof buf, "(Sender[%s],Receiver[%s])", elem, elem);
+                snprintf(buf, sizeof buf, "(Sender<%s>,Receiver<%s>)", elem, elem);
                 return hg_arena_strdup(g_arena, buf);
             }
             if (strcmp(obj->name, "fs") == 0) {
-                if (strcmp(method, "read_to_string") == 0) return "Result[String,io.Error]";
-                if (strcmp(method, "write_string") == 0) return "Result[(),io.Error]";
+                if (strcmp(method, "read_to_string") == 0) return "Result<String,io.Error>";
+                if (strcmp(method, "write_string") == 0) return "Result<(),io.Error>";
                 if (strcmp(method, "exists") == 0) return "bool";
-                return "Result[?,io.Error]";
+                return "Result<?,io.Error>";
             }
             if (strcmp(obj->name, "String") == 0 && strcmp(method, "new") == 0) return "String";
             if (strcmp(obj->name, "List") == 0 && strcmp(method, "new") == 0)
-                return nargs ? arg_tys[0] : "List[?]";
+                return nargs ? arg_tys[0] : "List<?>";
             if (strcmp(obj->name, "task") == 0) return "()";
             if (strcmp(obj->name, "mem") == 0) {
                 if (strcmp(method, "free") == 0) {
@@ -1458,7 +1453,7 @@ static const char *check_call(Check *c, HgNode *n) {
                 if (strcmp(method, "alloc") == 0) {
                     unsafe_guard(c, n, "mem.alloc", NULL);
                     hg_diag_add(c->diags, "E0200", n->span,
-                                "mem.alloc 需要显式元素类型: mem.alloc[T](n)");
+                                "mem.alloc 需要显式元素类型: mem.alloc<T](n)");
                     return "*()";
                 }
                 hg_diag_add(c->diags, "E0200", n->span, "mem 没有成员 %s", method);
@@ -1466,7 +1461,7 @@ static const char *check_call(Check *c, HgNode *n) {
             }
             if (strcmp(obj->name, "CString") == 0 &&
                 strcmp(method, "from_string") == 0)
-                return "Option[CString]";
+                return "Option<CString>";
             if (strcmp(obj->name, "CStr") == 0 &&
                 strcmp(method, "from_ptr") == 0) {
                 unsafe_guard(c, n, "CStr.from_ptr", NULL);
@@ -1479,7 +1474,7 @@ static const char *check_call(Check *c, HgNode *n) {
                 strcmp(method, "from_ptr") == 0) {
                 unsafe_guard(c, n, "CBox.from_ptr", NULL);
                 char buf[300];
-                snprintf(buf, sizeof buf, "CBox[%s]",
+                snprintf(buf, sizeof buf, "CBox<%s>",
                          nargs && is_ptr_ty(arg_tys[0]) ? arg_tys[0] + 1 : "?");
                 return hg_arena_strdup(g_arena, buf);
             }
@@ -1500,7 +1495,7 @@ static const char *check_call(Check *c, HgNode *n) {
             HgNode *mm = hg_method_lookup(type, method);
             if (mm) return fn_return_ty(mm);
             if (strcmp(type, "File") == 0)
-                return "Result[File,io.Error]";
+                return "Result<File,io.Error>";
         }
         /* generic variable receiver: dispatch via bound trait */
         if (is_var_name(recv_ty)) {
@@ -1602,7 +1597,7 @@ static const char *check_call(Check *c, HgNode *n) {
         char inner[256];
         if (strcmp(method, "len") == 0 || strcmp(method, "is_empty") == 0)
             return strcmp(method, "len") == 0 ? "usize" : "bool";
-        if (strcmp(method, "parse_f64") == 0) return "Option[f64]";
+        if (strcmp(method, "parse_f64") == 0) return "Option<f64>";
         if (strcmp(method, "unwrap") == 0) {
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) return hg_arena_strdup(g_arena, inner);
             return "?";
@@ -1641,12 +1636,12 @@ static const char *check_call(Check *c, HgNode *n) {
         if ((strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) &&
             strcmp(method, "downgrade") == 0) {
             ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
-            char buf[300]; snprintf(buf, sizeof buf, "Weak[%s]", inner);
+            char buf[300]; snprintf(buf, sizeof buf, "Weak<%s>", inner);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(base, "Weak") == 0 && strcmp(method, "upgrade") == 0) {
             ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
-            char buf[300]; snprintf(buf, sizeof buf, "Option[Shared[%s]]", inner);
+            char buf[300]; snprintf(buf, sizeof buf, "Option<Shared<%s>>", inner);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(base, "Sender") == 0 &&
@@ -1654,23 +1649,23 @@ static const char *check_call(Check *c, HgNode *n) {
             ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
             if (nargs) expect_compat(c, hg_node_kid(n, 1), inner, arg_tys[0], "send 值");
             char buf[320];
-            snprintf(buf, sizeof buf, "Result[(),SendError[%s]]", inner);
+            snprintf(buf, sizeof buf, "Result<(),SendError<%s>>", inner);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(base, "Receiver") == 0 && strcmp(method, "recv") == 0) {
             ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
-            char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", inner);
+            char buf[300]; snprintf(buf, sizeof buf, "Option<%s>", inner);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(base, "Receiver") == 0 && strcmp(method, "try_recv") == 0) {
             ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
-            char buf[320]; snprintf(buf, sizeof buf, "Result[Option[%s],()]", inner);
+            char buf[320]; snprintf(buf, sizeof buf, "Result<Option<%s>,()>", inner);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(base, "JoinHandle") == 0 && strcmp(method, "join") == 0) {
             ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
             char buf[320];
-            snprintf(buf, sizeof buf, "Result[%s,PanicError]", inner);
+            snprintf(buf, sizeof buf, "Result<%s,PanicError>", inner);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(method, "get") == 0) {
@@ -1681,10 +1676,10 @@ static const char *check_call(Check *c, HgNode *n) {
                 return "?";
             }
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) {
-                char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", inner);
+                char buf[300]; snprintf(buf, sizeof buf, "Option<%s>", inner);
                 return hg_arena_strdup(g_arena, buf);
             }
-            return "Option[?]";
+            return "Option<?>";
         }
         if (strcmp(method, "get_unchecked") == 0) {
             unsafe_guard(c, n, "get_unchecked", NULL);
@@ -1715,10 +1710,10 @@ static const char *check_call(Check *c, HgNode *n) {
             return "String";
         if (strcmp(method, "span") == 0) {
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) {
-                char buf[300]; snprintf(buf, sizeof buf, "Span[%s]", inner);
+                char buf[300]; snprintf(buf, sizeof buf, "Span<%s>", inner);
                 return hg_arena_strdup(g_arena, buf);
             }
-            return "Span[?]";
+            return "Span<?>";
         }
         if (strcmp(method, "chars") == 0) {
             if (strcmp(base, "String") != 0 && strcmp(base, "Bytes") != 0 &&
@@ -1737,22 +1732,22 @@ static const char *check_call(Check *c, HgNode *n) {
             if (ty_arg_fwd(recv_ty, 0, inner, sizeof inner)) return hg_arena_strdup(g_arena, inner);
             return "?";
         }
-        if (strcmp(method, "read_to_string") == 0) return "Result[String,io.Error]";
-        if (strcmp(method, "write") == 0) return "Result[usize,io.Error]";
-        if (strcmp(method, "write_line") == 0) return "Result[(),io.Error]";
+        if (strcmp(method, "read_to_string") == 0) return "Result<String,io.Error>";
+        if (strcmp(method, "write") == 0) return "Result<usize,io.Error>";
+        if (strcmp(method, "write_line") == 0) return "Result<(),io.Error>";
         if (strcmp(method, "collect") == 0) {
             if (strcmp(base, "Chars") != 0 && !ty_unknown(recv_ty))
                 hg_diag_add(c->diags, "E0200", n->span,
-                            "collect() 当前只支持 Chars -> List[char]，得到 %s", recv_ty);
-            return "List[char]";
+                            "collect() 当前只支持 Chars -> List<char]，得到 %s", recv_ty);
+            return "List<char>";
         }
         if (strcmp(method, "copy") == 0) return recv_ty;
         if (strcmp(method, "clone") == 0) return recv_ty;
-        if (strcmp(method, "recv") == 0) return "Option[?]";
-        if (strcmp(method, "send") == 0) return "Result[(),SendError]";
+        if (strcmp(method, "recv") == 0) return "Option<?>";
+        if (strcmp(method, "send") == 0) return "Result<(),SendError>";
         if (strcmp(method, "flush") == 0 || strcmp(method, "write_line") == 0 ||
             strcmp(method, "sync") == 0 || strcmp(method, "close") == 0)
-            return "Result[(),io.Error]";
+            return "Result<(),io.Error>";
         if (strcmp(method, "sort") == 0) {
             char elem[256] = "?";
             ty_arg_fwd(recv_ty, 0, elem, sizeof elem);
@@ -1791,11 +1786,11 @@ static const char *check_call(Check *c, HgNode *n) {
                     HgNode *g = hg_node_kid(decl, j);
                     if (g->kind != ND_GENERIC) continue;
                     const char *v = hg_hash_get(subst, g->name);
-                    strcat(buf, first ? "[" : ",");
+                    strcat(buf, first ? "<" : ",");
                     strcat(buf, v ? v : "?");
                     first = false;
                 }
-                if (!first) strcat(buf, "]");
+                if (!first) strcat(buf, ">");
                 rt = hg_arena_strdup(g_arena, buf);
             }
             hg_hash_free(subst);
@@ -1803,17 +1798,17 @@ static const char *check_call(Check *c, HgNode *n) {
         }
         if (strcmp(path, "Some") == 0) {
             const char *a = n->kids.len > 1 ? check_expr(c, hg_node_kid(n, 1), NULL) : "?";
-            char buf[300]; snprintf(buf, sizeof buf, "Option[%s]", a);
+            char buf[300]; snprintf(buf, sizeof buf, "Option<%s>", a);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(path, "Ok") == 0) {
             const char *a = n->kids.len > 1 ? check_expr(c, hg_node_kid(n, 1), NULL) : "()";
-            char buf[300]; snprintf(buf, sizeof buf, "Result[%s,?]", a);
+            char buf[300]; snprintf(buf, sizeof buf, "Result<%s,?>", a);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strcmp(path, "Err") == 0) {
             const char *a = n->kids.len > 1 ? check_expr(c, hg_node_kid(n, 1), NULL) : "?";
-            char buf[300]; snprintf(buf, sizeof buf, "Result[?,%s]", a);
+            char buf[300]; snprintf(buf, sizeof buf, "Result<?,%s>", a);
             return hg_arena_strdup(g_arena, buf);
         }
         if (strncmp(path, "__rt_", 5) == 0) {
@@ -1916,7 +1911,7 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
         const char *local = env_get(c, n->name);
         if (local) { ty = local; break; }
         if (strcmp(n->name, "self") == 0) { ty = c->self_ty ? c->self_ty : "?"; break; }
-        if (strcmp(n->name, "None") == 0) { ty = expected ? expected : "Option[?]"; break; }
+        if (strcmp(n->name, "None") == 0) { ty = expected ? expected : "Option<?>"; break; }
         const char *last = strrchr(n->name, '.');
         if (last) {
             char root[128]; snprintf(root, sizeof root, "%.*s", (int)(last - n->name), n->name);
@@ -1969,8 +1964,8 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
             char elems[8][256]; int ne = 0;
             const char *q = recv + 1; int depth = 0; const char *start = q;
             if (*q != ')') for (;; q++) {
-                if (*q == '[' || *q == '(') depth++;
-                else if (*q == ']' || *q == ')') {
+                if (*q == '[' || *q == '(' || *q == '<') depth++;
+                else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                     if (depth == 0) {
                         if (ne < 8) snprintf(elems[ne++], 256, "%.*s", (int)(q - start), start);
                         break;
@@ -1995,11 +1990,11 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
         char inner[256];
         if (idx->kind == ND_RANGE) {
             check_expr(c, idx, NULL);
-            if (strcmp(recv, "String") == 0 || strcmp(recv, "Bytes") == 0) ty = "Span[u8]";
+            if (strcmp(recv, "String") == 0 || strcmp(recv, "Bytes") == 0) ty = "Span<u8>";
             else if (ty_arg_fwd(recv, 0, inner, sizeof inner)) {
-                char buf[300]; snprintf(buf, sizeof buf, "Span[%s]", inner);
+                char buf[300]; snprintf(buf, sizeof buf, "Span<%s>", inner);
                 ty = hg_arena_strdup(g_arena, buf);
-            } else ty = "Span[?]";
+            } else ty = "Span<?>";
             break;
         }
         check_expr(c, idx, "usize");
@@ -2105,7 +2100,7 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
     case ND_RANGE: {
         const char *lt = check_expr(c, hg_node_kid(n, 0), NULL);
         check_expr(c, hg_node_kid(n, 1), lt);
-        char buf[300]; snprintf(buf, sizeof buf, "Range[%s]", lt);
+        char buf[300]; snprintf(buf, sizeof buf, "Range<%s>", lt);
         ty = hg_arena_strdup(g_arena, buf);
         break;
     }
@@ -2282,7 +2277,7 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
             if (ty_unknown(elem)) elem = et;
             else expect_compat(c, hg_node_kid(n, i), elem, et, "列表元素");
         }
-        char buf[300]; snprintf(buf, sizeof buf, "List[%s]", elem);
+        char buf[300]; snprintf(buf, sizeof buf, "List<%s>", elem);
         ty = hg_arena_strdup(g_arena, buf);
         break;
     }
@@ -2322,8 +2317,25 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
                     ai++;
                 }
             }
+            if (decl) { /* explicit Pair<T> { ... } type args */
+                int ai = 0;
+                for (size_t j = 0; j < decl->kids.len; j++) {
+                    HgNode *g = hg_node_kid(decl, j);
+                    if (g->kind != ND_GENERIC) continue;
+                    int ti = 0;
+                    for (size_t q = 0; q < n->kids.len; q++) {
+                        HgNode *ta = hg_node_kid(n, q);
+                        if (ta->kind != ND_TYPE) continue;
+                        if (ti++ == ai)
+                            hg_hash_put(subst, hg_arena_strdup(g_arena, g->name),
+                                        (void *)hg_type_string(g_arena, ta));
+                    }
+                    ai++;
+                }
+            }
             for (size_t i = 0; i < n->kids.len; i++) {
                 HgNode *fi = hg_node_kid(n, i);
+                if (fi->kind != ND_FIELD_INIT) continue;
                 const char *ft = field_ty(root, fi->name);
                 const char *vt = check_expr(c, hg_node_kid(fi, 0),
                                             ft ? subst_str(ft, subst) : NULL);
@@ -2339,11 +2351,11 @@ static const char *check_expr(Check *c, HgNode *n, const char *expected) {
                 HgNode *g = hg_node_kid(decl, j);
                 if (g->kind != ND_GENERIC) continue;
                 const char *v = hg_hash_get(subst, g->name);
-                strcat(buf, first ? "[" : ",");
+                strcat(buf, first ? "<" : ",");
                 strcat(buf, v ? v : "?");
                 first = false;
             }
-            if (!first) strcat(buf, "]");
+            if (!first) strcat(buf, ">");
             ty = hg_arena_strdup(g_arena, buf);
             hg_hash_free(subst);
         }
@@ -2480,7 +2492,7 @@ void hg_check(HgArena *arena, HgNode *mod, HgDiags *diags) {
                                 "Span 不能作字段类型（借用视图，SPEC §5.4）；改用 List");
                 if (ft[0] == '*' && !repr_c)
                     hg_diag_add_fix(diags, "E0703", f->span,
-                                    "改用 CBox[T] 持有，或把结构体标为 #[repr(C)]",
+                                    "改用 CBox<T> 持有，或把结构体标为 #[repr(C)>",
                                     "safe 结构体字段不能是裸指针 %s（SPEC §11）", ft);
                 if (repr_c && !hg_ffi_safe_ty(item->name, false)) {
                     /* report once per struct, on first bad field */

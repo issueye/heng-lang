@@ -9,11 +9,11 @@ impl Ord for Score {
     }
 }
 
-fn max[T: Ord](a: T, b: T) -> T {
+fn max<T: Ord>(a: T, b: T) -> T {
     if a.cmp(b) == Ordering.Less { b } else { a }
 }
 
-fn sort_in_place[T: Ord](mut xs: List[T]) {
+fn sort_in_place<T: Ord>(mut xs: List<T>) {
     xs.sort();
 }
 

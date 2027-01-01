@@ -3,6 +3,6 @@
 // expect: stdout: 5
 // s0: yes
 import std.io;
-fn get() -> Option[i64] { Some(5) }
-fn run() -> Option[i64] { let v = get()?; Some(v) }
+fn get() -> Option<i64> { Some(5) }
+fn run() -> Option<i64> { let v = get()?; Some(v) }
 fn main() !io { io.println("{run().unwrap()}"); }

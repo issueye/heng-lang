@@ -5,4 +5,4 @@
 import std.io;
 import std.chan;
 import std.task;
-fn main() !io !alloc { let (tx, rx) = Channel.bounded[i64](16); var sum = 0; task.scope(|s| { s.spawn(|| { for i in 0..100 { tx.send(i).unwrap(); } }); while let Some(v) = rx.recv() { sum += v; } }); io.println("{sum}"); }
+fn main() !io !alloc { let (tx, rx) = Channel.bounded<i64>(16); var sum = 0; task.scope(|s| { s.spawn(|| { for i in 0..100 { tx.send(i).unwrap(); } }); while let Some(v) = rx.recv() { sum += v; } }); io.println("{sum}"); }

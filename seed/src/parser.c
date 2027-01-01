@@ -29,6 +29,31 @@ static void expect_punct(Parser *p, const char *s) {
     if (!eat_punct(p, s))
         hg_diag_add(p->diags, "E0300", cur(p)->span, "期望 '%s'，得到 '%s'", s, cur(p)->text);
 }
+/* Generic angle brackets: the lexer maximal-munches >> / >>= / >=, so a
+   closing > may need splitting off a compound token (nested generics:
+   Option<Shared<Node>>). The remainder stays as the current token. */
+static bool eat_gt(Parser *p) {
+    HgToken *t = cur(p);
+    if (t->kind != TK_PUNCT) return false;
+    if (strcmp(t->text, ">") == 0) { advance(p); return true; }
+    const char *rest = NULL;
+    if (strcmp(t->text, ">>") == 0) rest = ">";
+    else if (strcmp(t->text, ">>=") == 0) rest = ">=";
+    else if (strcmp(t->text, ">=") == 0) rest = "=";
+    if (!rest) return false;
+    t->text = hg_arena_strdup(p->arena, rest);
+    t->span.col += 1;
+    return true;
+}
+static void expect_gt(Parser *p) {
+    if (!eat_gt(p))
+        hg_diag_add(p->diags, "E0300", cur(p)->span, "期望 '>'，得到 '%s'", cur(p)->text);
+}
+static void old_generic_diag(Parser *p, HgSpan span) {
+    hg_diag_add_fix(p->diags, "E0300", span,
+                    "泛型改用 <>：List<T>、fn sort<T: Ord>(...)、Channel.bounded<i64>(...)",
+                    "泛型不再使用 []（[] 只用于数组 [T; N]、索引与切片）");
+}
 static HgNode *node(Parser *p, HgNodeKind k, HgSpan span) { return hg_node_new(p->arena, k, span); }
 static char *dup(Parser *p, const char *s) { return hg_arena_strdup(p->arena, s); }
 
@@ -128,10 +153,19 @@ static HgNode *parse_type(Parser *p) {
         return n;
     }
     if (eat_punct(p, "!")) { HgNode *n = node(p, ND_TYPE, span); n->name = dup(p, "!"); return n; }
-    /* named type with optional [args] */
+    /* named type with optional <args> */
     HgNode *n = node(p, ND_TYPE, span);
     n->name = parse_path_text(p);
-    if (eat_punct(p, "[")) {
+    if (eat_punct(p, "<")) {
+        hg_node_add(n, parse_type(p));
+        while (eat_punct(p, ",")) {
+            if (is_punct(p, ">")) break;
+            hg_node_add(n, parse_type(p));
+        }
+        expect_gt(p);
+    } else if (is_punct(p, "[")) {
+        old_generic_diag(p, cur(p)->span);
+        advance(p);
         hg_node_add(n, parse_type(p));
         while (eat_punct(p, ",")) hg_node_add(n, parse_type(p));
         expect_punct(p, "]");
@@ -140,12 +174,18 @@ static HgNode *parse_type(Parser *p) {
 }
 
 static void parse_generics(Parser *p, HgNode *parent) {
-    if (!eat_punct(p, "[")) return;
+    bool old = false;
+    if (eat_punct(p, "<")) {
+    } else if (is_punct(p, "[")) {
+        old_generic_diag(p, cur(p)->span);
+        advance(p);
+        old = true;
+    } else return;
     for (;;) {
         HgNode *g = node(p, ND_GENERIC, cur(p)->span);
         g->name = dup(p, advance(p)->text);
         if (eat_punct(p, ":")) {
-            /* bounds: Trait (+ Trait)* ; bound may have [args] */
+            /* bounds: Trait (+ Trait)* ; bound may have <args> */
             for (;;) {
                 hg_node_add(g, parse_type(p));
                 if (!eat_punct(p, "+")) break;
@@ -153,9 +193,10 @@ static void parse_generics(Parser *p, HgNode *parent) {
         }
         hg_node_add(parent, g);
         if (!eat_punct(p, ",")) break;
-        if (is_punct(p, "]")) break;
+        if (is_punct(p, ">") || is_punct(p, "]")) break;
     }
-    expect_punct(p, "]");
+    if (old) expect_punct(p, "]");
+    else expect_gt(p);
 }
 
 static HgNode *parse_param(Parser *p) {
@@ -613,6 +654,119 @@ static bool expr_can_start(Parser *p) {
     return t->kind != TK_EOF;
 }
 
+/* Expression-position generic args Name<T>(...) vs comparison/shift:
+   scan ahead; the bracketed part must consist solely of type-shaped
+   tokens (Capitalized or primitive type names, nested <>, tuples,
+   arrays, fn/dyn, module paths, effects) and be followed by '('
+   (or a struct-literal '{'). `a < b > c` stays a comparison because
+   b is not type-shaped; `a << b` / `a >> b` are shift tokens and
+   never reach here. A capitalized comparison operand followed by a
+   call, `a < B > (c)`, parses as generic call (SPEC §3 要点 1);
+   write (a < B) > c for the comparison reading. */
+static bool type_shaped_ident(const char *t) {
+    if (isupper((unsigned char)t[0])) return true;
+    static const char *prim[] = {"i8","i16","i32","i64","i128","isize",
+        "u8","u16","u32","u64","u128","usize","f32","f64","bool","char",
+        "str",NULL};
+    for (int i = 0; prim[i]; i++) if (strcmp(t, prim[i]) == 0) return true;
+    return false;
+}
+static bool scan_generic_args(Parser *p, bool allow_brace) {
+    if (!is_punct(p, "<")) return false;
+    int depth = 1, paren = 0, brack = 0;
+    for (size_t i = p->pos + 1; i < p->len; i++) {
+        HgToken *tk = p->toks[i];
+        HgToken *prev = p->toks[i - 1];
+        if (tk->kind == TK_PUNCT) {
+            const char *x = tk->text;
+            if (strcmp(x, "<") == 0) depth++;
+            else if (strcmp(x, ">>") == 0) {
+                depth -= 2;
+                if (depth == 0) goto follow;
+                if (depth < 0) return false;
+            } else if (strcmp(x, ">") == 0) {
+                if (--depth == 0) goto follow;
+            } else if (strcmp(x, ">=") == 0) {
+                if (--depth == 0) return false; /* '=' remains: not a call */
+            } else if (strcmp(x, "(") == 0) paren++;
+            else if (strcmp(x, ")") == 0) { if (--paren < 0) return false; }
+            else if (strcmp(x, "[") == 0) brack++;
+            else if (strcmp(x, "]") == 0) { if (--brack < 0) return false; }
+            else if (strcmp(x, ",") == 0 || strcmp(x, ".") == 0 ||
+                     strcmp(x, "*") == 0 || strcmp(x, "!") == 0 ||
+                     strcmp(x, ";") == 0 || strcmp(x, "->") == 0) {}
+            else return false;
+            continue;
+        follow: {
+            if (i == p->pos + 1) return false; /* <> empty */
+            HgToken *next = i + 1 < p->len ? p->toks[i + 1] : tk;
+            if (next->kind == TK_PUNCT && strcmp(next->text, "(") == 0)
+                return paren == 0 && brack == 0;
+            if (allow_brace && next->kind == TK_PUNCT &&
+                strcmp(next->text, "{") == 0 &&
+                i + 3 < p->len && p->toks[i + 2]->kind == TK_IDENT &&
+                p->toks[i + 3]->kind == TK_PUNCT &&
+                strcmp(p->toks[i + 3]->text, ":") == 0)
+                return paren == 0 && brack == 0;
+            return false;
+        }
+        }
+        if (tk->kind == TK_IDENT) {
+            if (type_shaped_ident(tk->text)) continue;
+            /* module qualifier (io.Error) or effect name (!io) */
+            HgToken *next = i + 1 < p->len ? p->toks[i + 1] : tk;
+            if (prev->kind == TK_PUNCT &&
+                (strcmp(prev->text, ".") == 0 || strcmp(prev->text, "!") == 0))
+                continue;
+            if (next->kind == TK_PUNCT && strcmp(next->text, ".") == 0)
+                continue;
+            return false;
+        }
+        if (tk->kind == TK_KEYWORD) {
+            if (strcmp(tk->text, "dyn") == 0 || strcmp(tk->text, "fn") == 0 ||
+                strcmp(tk->text, "mut") == 0 || strcmp(tk->text, "take") == 0 ||
+                strcmp(tk->text, "Self") == 0) continue;
+            return false;
+        }
+        if (tk->kind == TK_INT) continue; /* [T; N] size */
+        return false;
+    }
+    return false;
+}
+static void parse_type_args_into(Parser *p, HgNode *n) {
+    advance(p); /* < */
+    hg_node_add(n, parse_type(p));
+    while (eat_punct(p, ",")) {
+        if (is_punct(p, ">")) break;
+        hg_node_add(n, parse_type(p));
+    }
+    expect_gt(p);
+}
+/* Old [] generic call Name[T](...): diagnose + recover as type args. */
+static bool scan_old_generic_args(Parser *p) {
+    if (!is_punct(p, "[") || peekn(p, 1)->kind != TK_IDENT ||
+        !type_shaped_ident(peekn(p, 1)->text)) return false;
+    size_t depth = 0;
+    for (size_t i = p->pos; i < p->len; i++) {
+        HgToken *tk = p->toks[i];
+        if (tk->kind != TK_PUNCT) continue;
+        if (strcmp(tk->text, "[") == 0) depth++;
+        else if (strcmp(tk->text, "]") == 0) {
+            if (--depth == 0)
+                return i + 1 < p->len && p->toks[i + 1]->kind == TK_PUNCT &&
+                       strcmp(p->toks[i + 1]->text, "(") == 0;
+        }
+    }
+    return false;
+}
+static void parse_old_type_args_into(Parser *p, HgNode *n) {
+    old_generic_diag(p, cur(p)->span);
+    advance(p); /* [ */
+    hg_node_add(n, parse_type(p));
+    while (eat_punct(p, ",")) hg_node_add(n, parse_type(p));
+    expect_punct(p, "]");
+}
+
 static HgNode *parse_primary(Parser *p) {
     HgToken *t = cur(p);
     if (is_kw(p, "if")) return parse_if(p);
@@ -698,6 +852,11 @@ static HgNode *parse_primary(Parser *p) {
     if (is_punct(p, "{")) return parse_block(p);
     if (t->kind == TK_IDENT || is_kw(p, "self") || is_kw(p, "Self")) {
         char *path = parse_path_text(p);
+        HgNode *n = node(p, ND_PATH, t->span);
+        n->name = path;
+        /* explicit generic args: Name<T>(...) / Pair<T> { ... } */
+        if (scan_generic_args(p, true)) parse_type_args_into(p, n);
+        else if (scan_old_generic_args(p)) parse_old_type_args_into(p, n);
         /* struct literal: Path { field: expr, ... } */
         if (is_punct(p, "{") && peekn(p, 1)->kind == TK_IDENT &&
             peekn(p, 2)->kind == TK_PUNCT && strcmp(peekn(p, 2)->text, ":") == 0) {
@@ -705,8 +864,7 @@ static HgNode *parse_primary(Parser *p) {
                 hg_diag_add_fix(p->diags, "E0300", t->span, "给结构体字面量加括号",
                                 "条件位置禁止裸结构体字面量（SPEC §3 要点 2）");
             advance(p); /* { */
-            HgNode *n = node(p, ND_STRUCT_LIT, t->span);
-            n->name = path;
+            n->kind = ND_STRUCT_LIT;
             while (!is_punct(p, "}")) {
                 HgNode *fi = node(p, ND_FIELD_INIT, cur(p)->span);
                 fi->name = dup(p, advance(p)->text);
@@ -719,32 +877,6 @@ static HgNode *parse_primary(Parser *p) {
             }
             expect_punct(p, "}");
             return n;
-        }
-        HgNode *n = node(p, ND_PATH, t->span);
-        n->name = path;
-        /* explicit generic args: Name[T](...) — '[' type ']' followed by '(' */
-        if (is_punct(p, "[") && peekn(p, 1)->kind == TK_IDENT &&
-            isupper((unsigned char)peekn(p, 1)->text[0])) {
-            /* scan to matching ] */
-            size_t i = p->pos, depth = 0; bool ok = false;
-            for (; i < p->len; i++) {
-                HgToken *tk = p->toks[i];
-                if (tk->kind == TK_PUNCT && strcmp(tk->text, "[") == 0) depth++;
-                if (tk->kind == TK_PUNCT && strcmp(tk->text, "]") == 0) {
-                    depth--;
-                    if (depth == 0) {
-                        ok = i + 1 < p->len && p->toks[i + 1]->kind == TK_PUNCT &&
-                             strcmp(p->toks[i + 1]->text, "(") == 0;
-                        break;
-                    }
-                }
-            }
-            if (ok) {
-                advance(p); /* [ */
-                hg_node_add(n, parse_type(p));
-                while (eat_punct(p, ",")) hg_node_add(n, parse_type(p));
-                expect_punct(p, "]");
-            }
         }
         return n;
     }
@@ -780,6 +912,8 @@ static HgNode *parse_postfix(Parser *p) {
             HgNode *n = node(p, ND_FIELD_ACCESS, span);
             n->name = dup(p, advance(p)->text);
             hg_node_add(n, e);
+            if (scan_generic_args(p, false)) parse_type_args_into(p, n);
+            else if (scan_old_generic_args(p)) parse_old_type_args_into(p, n);
             e = n;
         } else if (eat_punct(p, "?")) {
             HgNode *n = node(p, ND_QUESTION, span);

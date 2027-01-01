@@ -3,5 +3,5 @@
 // expect: stdout: 2
 // s0: yes
 import std.io;
-fn push_one(mut xs: List[i64]) { xs.push(1); }
+fn push_one(mut xs: List<i64>) { xs.push(1); }
 fn main() !io !alloc { var xs = [0]; push_one(xs); io.println("{xs.len()}"); }

@@ -56,7 +56,7 @@ mut take self Self true false as extern test
 | 字符串 | `"..."`，转义 `\" \\ \n \r \t \0 \u{...}`；插值 `"x = {expr}"`、`{{`/`}}` 为字面花括号 | `String`（UTF-8 保证）；插值表达式须实现 `Display` |
 | 原始字符串 | `r"..."`、`r#"..."#`（`#` 数量任意配对） | `String`，无转义、无插值 |
 | 字节串 | `b"..."`（仅 ASCII 与 `\xNN` 转义） | `Bytes` |
-| 列表 | `[1, 2, 3]`、`[]`（须上下文定型）、`[0; 16]`（重复） | `List[T]`；`[v; n]` 中 `n` 为常量表达式 |
+| 列表 | `[1, 2, 3]`、`[]`（须上下文定型）、`[0; 16]`（重复） | `List<T>`；`[v; n]` 中 `n` 为常量表达式 |
 | 元组 | `(1, "a")`、单元素 `(1,)`、`()` | `(T1, T2)` / `()` 单元 |
 
 ### §2.5 注释与文档注释
@@ -103,9 +103,9 @@ path        = ident { "." ident } ;
 fn-decl     = [ "mut" ] [ "unsafe" ] [ "extern" string-lit ] "fn" ident [ generics ]
               "(" [ params ] ")" [ "->" type ] { effect } [ block | ";" ] ;
               (* 无函数体仅限 extern 块内；extern "C" fn 须有函数体 *)
-generics    = "[" generic-param { "," generic-param } "]" ;
+generics    = "<" generic-param { "," generic-param } ">" ;
 generic-param = TypeIdent [ ":" bounds ] ;
-bounds      = TypeIdent { "+" TypeIdent } ;              (* trait 名 *)
+bounds      = type { "+" type } ;                        (* trait 名，可带 <args> *)
 params      = param { "," param } ;
 param       = [ "mut" | "take" ] ident ":" type
             | [ "mut" | "take" ] "self" ;                (* 仅 impl/trait 内 *)
@@ -120,7 +120,7 @@ enum-decl   = "enum" TypeIdent [ generics ] "{"
 variant     = TypeIdent [ "{" { ident ":" type "," } "}"
                         | "(" type { "," type } ")"
                         | "=" int-lit ] ;                (* 判别值仅无数据枚举 *)
-trait-decl  = "trait" TypeIdent [ generics ] "{"
+trait-decl  = "trait" TypeIdent [ generics ] [ ":" bounds ] "{"
               { assoc-type | fn-decl } "}" ;
 assoc-type  = "type" TypeIdent [ ":" bounds ] ";" ;
 impl-decl   = "impl" [ generics ] type [ "for" type ] "{"
@@ -134,11 +134,11 @@ type-alias  = "type" TypeIdent [ generics ] "=" type ;
 extern-block= "extern" string-lit "{" { fn-decl } "}" ; (* string-lit 须为 "C" *)
 test-decl   = "test" string-lit block ;
 
-type        = path [ "[" type-args "]" ]                (* String, List[i64], Shared[Node] *)
+type        = path [ "<" type-args ">" ]                (* String, List<i64>, Shared<Node> *)
             | "(" type { "," type } ")"                  (* 元组；单元素须尾逗号 *)
             | "[" type ";" const-expr "]"                (* 固定数组 [T; N] *)
             | "fn" "(" [ type { "," type } ] ")" [ "->" type ] { effect }
-            | "dyn" TypeIdent [ "[" type-args "]" ]
+            | "dyn" TypeIdent [ "<" type-args ">" ]
             | "*" type                                   (* 裸指针，仅 unsafe/extern 上下文，§11 *)
             | "Self" | "!" | "(" ")" ;
 type-args   = type { "," type } ;
@@ -175,8 +175,8 @@ index       = "[" expr "]" ;
 field       = "." ( ident | int-lit ) ;                  (* 元组字段 .0 *)
 primary     = literal | path-expr | "(" expr ")" | list-lit
             | struct-lit | block ;
-path-expr   = ident { "." ident } [ "[" type-args "]" ] ;
-              (* 含枚举构造 Shape.Circle、关联函数 List.new、泛型显式 Channel.bounded[i64] *)
+path-expr   = ident { "." ident } [ "<" type-args ">" ] ;
+              (* 含枚举构造 Shape.Circle、关联函数 List.new、泛型显式 Channel.bounded<i64> *)
 struct-lit  = path-expr "{" { ident ":" expr "," } "}" ;  (* 含枚举变体 Shape.Circle { ... } *)
 list-lit    = "[" [ expr { "," expr } ] "]" | "[" expr ";" const-expr "]" ;
 
@@ -189,7 +189,7 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 ```
 
 语法要点（规范性）：
-1. 泛型实参写在名字后 `Name[T]`；与索引表达式靠名字解析区分：`xs[i]` 中 `xs` 为值是索引，`List[i64]` 中 `List` 为类型是泛型。解析器先按路径解析、语义阶段定性（§5.1）。
+1. 泛型形参/实参一律用尖括号：声明 `fn sort<T: Ord>(...)`、`struct Pair<T>`、`impl<T> Pair<T>`；实参 `List<Shape>`、`Result<(), E>`、`Option<Shared<Node>>`（嵌套 `>>` 在类型位置拆为两个 `>`）。`[]` 只用于固定数组 `[T; N]`、索引 `xs[i]`、切片 `xs[a..b]` 与属性 `#[...]`；旧 `Name[T]` 写法报 E0300 并给出改 `<>` 的修复建议，不保留双语法。表达式位置显式泛型调用 `Channel.bounded<i64>(16)`、`mem.alloc<T>(n)`、`sort<i64>(xs)`：解析器前瞻扫描，`<...>` 内须全为类型形 token（大写/原语类型名、嵌套 `<>`、元组/数组/`fn`/`dyn`、模块路径、效应）且紧跟 `(`（或结构体字面量 `{`）才按泛型实参解析；`a < b > c`（小写值名）仍是比较，`a << b`/`a >> b` 仍是移位。大写值名参与的 `a < B > (c)` 按泛型调用解析，比较读法须写 `(a < B) > c`。
 2. `struct-lit` 与块的歧义：`if`/`while`/`match`/`for` 的条件位置禁止裸 `struct-lit`（须加括号），与 Rust 同策，保证无回溯解析。
 3. 闭包参数可省略类型（由上下文推断，§5.2）；无参闭包 `||`。
 4. 方法调用 `x.m(args)` 中接收者约定由 `m` 签名决定，调用点无标注（§6.2）。
@@ -220,11 +220,11 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 
 ### §4.5 运算符语义
 - 算术：整数溢出检查（§12.2）；浮点遵循 IEEE 754，NaN 比较为假、`!=` 为真。
-- 比较：`==`/`!=` 要求 `Eq`（标量/String/List 等自动具备，struct/enum 字段全 `Eq` 时自动）；`<` 等要求 `Ord`。`Shared[T]` 的 `==` 比较所指值（`T: Eq` 时），身份比较用 `===`（`!==` 否定）。
+- 比较：`==`/`!=` 要求 `Eq`（标量/String/List 等自动具备，struct/enum 字段全 `Eq` 时自动）；`<` 等要求 `Ord`。`Shared<T>` 的 `==` 比较所指值（`T: Eq` 时），身份比较用 `===`（`!==` 否定）。
 - `as` 转换：数值间显式转换（截断/符号扩展按目标类型，浮点转整数饱和到目标范围、NaN 转 0）；无数据枚举转整数；`char` 转整数；其余 `as` 非法 E0303。无任何隐式数值转换。
-- `?` 运算符：`expr?` 中 `expr: Result[T, E]`，成功得 `T`，失败从当前函数返回 `Err(e)`（`e` 经 `From` 转换到函数错误类型）；`Option[T]?` 同理返回 `None`（函数返回 `Option` 时）。`?` 只能在返回类型匹配的函数内（E0304）。
-- 索引 `xs[i]`：`List`/`Span`/固定数组/String（按字节索引非法，String 索引须用 `chars()` 或切片方法）；越界 panic（§12.2），`get(i) -> Option[T]` 为安全版。
-- 范围 `a..b`（右开）/`a..=b`（右闭）为 `Range[T]` 值，可迭代、可作切片参数。
+- `?` 运算符：`expr?` 中 `expr: Result<T, E>`，成功得 `T`，失败从当前函数返回 `Err(e)`（`e` 经 `From` 转换到函数错误类型）；`Option<T>?` 同理返回 `None`（函数返回 `Option` 时）。`?` 只能在返回类型匹配的函数内（E0304）。
+- 索引 `xs[i]`：`List`/`Span`/固定数组/String（按字节索引非法，String 索引须用 `chars()` 或切片方法）；越界 panic（§12.2），`get(i) -> Option<T>` 为安全版。
+- 范围 `a..b`（右开）/`a..=b`（右闭）为 `Range<T>` 值，可迭代、可作切片参数。
 
 ### §4.6 字符串插值
 `"x = {expr}"` 等价 `format` 拼接，`expr` 须实现 `Display`；格式说明 `{expr:spec}` 中 `spec` 为 std 格式化微语法（对齐/宽度/精度/进制），v0.1 冻结子集：`{:>10}` `{:04}` `{:.2}` `{:x}` `{:?}`（Debug）。
@@ -239,14 +239,14 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 | 标量 | `bool`、`i8 i16 i32 i64 i128 isize`、`u8 u16 u32 u64 u128 usize`、`f32 f64`、`char` |
 | 单元/底 | `()`、`!`（永不返回：`return`/`break`/`panic` 表达式类型） |
 | 复合值 | `struct`、`enum`（ADT）、元组 `(A, B)`、固定数组 `[T; N]` |
-| 容器（COW） | `String`、`Bytes`、`List[T]`、`Map[K, V]`、`Set[T]`、`Deque[T]` |
-| 共享 | `Shared[T]`、`SyncShared[T]`、`Weak[T]`（进阶） |
-| 视图（借用型） | `Span[T]`（含字符串视图以 `Span[char]`/切片方法表达） |
+| 容器（COW） | `String`、`Bytes`、`List<T>`、`Map<K, V>`、`Set<T>`、`Deque<T>` |
+| 共享 | `Shared<T>`、`SyncShared<T>`、`Weak<T>`（进阶） |
+| 视图（借用型） | `Span<T>`（含字符串视图以 `Span<char>`/切片方法表达） |
 | 函数 | `fn(A) -> B !effects`、闭包（匿名类型，实现 `Fn` trait 族） |
 | 动态 | `dyn Trait`（字典分发） |
 | 裸指针 | `*T`（仅 unsafe/extern，§11） |
 
-`Option[T]`、`Result[T, E]` 为 std 枚举（§12.3 核心 API），语言仅给 `?` 与模式语法糖（`Some/None/Ok/Err` 为预导入构造器）。
+`Option<T>`、`Result<T, E>` 为 std 枚举（§12.3 核心 API），语言仅给 `?` 与模式语法糖（`Some/None/Ok/Err` 为预导入构造器）。
 
 ### §5.2 推断规则
 - 函数签名必须全标注（参数与返回值；返回值省略即 `()`）。局部变量、闭包参数、泛型实参可推断。
@@ -261,8 +261,8 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 - `init` 为构造器约定（`Type.new(...)` 关联函数为 std 惯例，`init` 仅用于须保证字段不变量的类型，字段全赋值由编译器检查）；`deinit` 析构（§6.7），每类型至多一个，`deinit(self)` 只读借（不可复活 `self`、不可存出）。
 
 ### §5.4 容器与视图
-- `List[T]`/`Map[K, V]`/`Set[T]`/`String`/`Bytes` 为 COW 值类型：克隆共享缓冲区，任一主人写入时若缓冲区被共享则先复制。`Map` 键须 `Hash + Eq`，哈希抗 DoS（随机种子，种子不入产物确定性范围）。
-- `Span[T]` 借用视图：只能作参数与局部变量类型；作字段/返回值/容器元素类型 E0401，诊断建议改 `List[T]`（自动化解可提升局部使用，§7）。`Span` 由 `xs.span()`、切片 `xs[a..b]`（返回 `Span`）产生。
+- `List<T>`/`Map<K, V>`/`Set<T>`/`String`/`Bytes` 为 COW 值类型：克隆共享缓冲区，任一主人写入时若缓冲区被共享则先复制。`Map` 键须 `Hash + Eq`，哈希抗 DoS（随机种子，种子不入产物确定性范围）。
+- `Span<T>` 借用视图：只能作参数与局部变量类型；作字段/返回值/容器元素类型 E0401，诊断建议改 `List<T>`（自动化解可提升局部使用，§7）。`Span` 由 `xs.span()`、切片 `xs[a..b]`（返回 `Span`）产生。
 - 固定数组 `[T; N]` 为值类型，`N` 为常量表达式；数组字面量 `[v; n]` 要求 `T: Copy` 或 `v` 为常量。
 
 ### §5.5 模式匹配
@@ -271,7 +271,7 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 - `if let` / `while let` 为单模式匹配语法糖。
 
 ### §5.6 泛型与 trait
-- `fn f[T: Ord + Hash](...)`；约束为 trait 名合取；关联类型 `type Item;` 在 impl 中指定，使用 `T.Item`。
+- `fn f<T: Ord + Hash>(...)`；约束为 trait 名合取（可带实参，如 `T: From<E>`）；关联类型 `type Item;` 在 impl 中指定，使用 `T.Item`。声明位（fn/struct/enum/trait/impl/type）与实参位（`List<Shape>`、`Channel.bounded<i64>(...)`）统一 `<>`，消歧规则见 §3 要点 1；诊断中的类型名同样以 `<>` 呈现。
 - trait 可带默认方法；实现显式 `impl Trait for Type`；孤儿规则：impl 须位于 trait 或类型所在模块（E0207）。
 - 实现策略：类型擦除 + 字典传递为默认；`#[specialize]` 标注或热点清单触发选择性特化，特化份数上限与报告见 §13.3。语义上擦除与特化必须等价。
 - `dyn Trait` 为拥有的动态分发值（内部装箱+字典）；`dyn` 只能作拥有值（字段/参数/返回值均可），不存在借用型 `dyn` 表面语法。
@@ -286,16 +286,16 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 `const`/`static` 初始化、`[T; N]` 的 N、枚举判别值须为常量表达式：字面量、常量引用、算术/位运算、`const fn` 调用（v0.1 `const fn` 仅限纯标量运算函数，标注 `const fn`）。常量求值无 IO/分配效应（`!alloc` 的 const 容器在编译期构造、运行期 COW 共享）。常量溢出为编译错误 E0208。
 
 ### §5.9 全局变量
-`static` 必须不可变，或类型为 `Mutex[T]`/`Atomic*`/`SyncShared[T]`（E0402）；初始化为常量表达式，首次访问惰性初始化（线程安全）。`const` 为编译期常量，使用处内联。
+`static` 必须不可变，或类型为 `Mutex<T>`/`Atomic*`/`SyncShared<T>`（E0402）；初始化为常量表达式，首次访问惰性初始化（线程安全）。`const` 为编译期常量，使用处内联。
 
 ---
 
 ## §6 所有权（形式化表述）
 
 ### §6.1 三条规则（规范性）
-1. **唯一主人**：每个值在任一时刻至多一个主人（变量、字段、容器元素、任务）。主人离开作用域，值立即析构（§6.7）。`Shared[T]` 是唯一例外：多主人计数共享（规则 3）。
+1. **唯一主人**：每个值在任一时刻至多一个主人（变量、字段、容器元素、任务）。主人离开作用域，值立即析构（§6.7）。`Shared<T>` 是唯一例外：多主人计数共享（规则 3）。
 2. **借用临时**：借用是对值的临时只读/可改访问，不能存入字段/容器、不能返回、不能跨任务。借用由参数约定与局部别名产生（§6.2、§6.4），无引用类型表面语法；逃逸需求由自动化解提升（§7），不由用户标注。
-3. **共享显式**：长期多主人持有必须写 `Shared[T]`（或由自动化解包装并报告，§7 档②）。`SyncShared[T]` 为跨任务原子计数版，编译器可自动升级并报告。
+3. **共享显式**：长期多主人持有必须写 `Shared<T>`（或由自动化解包装并报告，§7 档②）。`SyncShared<T>` 为跨任务原子计数版，编译器可自动升级并报告。
 
 ### §6.2 参数约定
 | 约定 | 写法 | 语义 |
@@ -310,7 +310,7 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 - 返回值一律为拥有的值；返回借用在语法上不可表达。
 
 ### §6.3 引用二等公民
-不存在可命名的引用类型：`&T`/`&mut T` 不是类型（出现即 E0403，诊断解释参数约定）。借用只能存在于：参数约定、局部别名（§6.4）、`Span[T]` 视图、模式绑定、闭包借捕获（§6.5）、迭代变量。借用时长由编译器按最后使用点推断（函数内局部流分析），无跨函数约束求解。
+不存在可命名的引用类型：`&T`/`&mut T` 不是类型（出现即 E0403，诊断解释参数约定）。借用只能存在于：参数约定、局部别名（§6.4）、`Span<T>` 视图、模式绑定、闭包借捕获（§6.5）、迭代变量。借用时长由编译器按最后使用点推断（函数内局部流分析），无跨函数约束求解。
 
 ### §6.4 局部赋值与别名
 - `let t = s;`：`s: Copy` 时复制；否则 `t` 为 `s` 的只读借用别名（零成本）。`var t = s;` 且后续修改 `t` 时，自动化解在首次写入点克隆（COW 优先）使 `s` 不受影响（值语义保证）。
@@ -322,7 +322,7 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 闭包捕获方式自动推断，无标注：不逃逸闭包借捕获；逃逸闭包对 `Clone` 值克隆捕获、对 `var` 捕获共享单元（闭包内改动外部可见）、对资源要求显式 `take` 捕获写法 `|take f| ...` 不存在——资源逃逸捕获报 E0404 并给出改写建议（先 `let g = Shared.new(f)` 或改参数传入）。捕获环自动 `Shared` 包装（§7 档②）。
 
 ### §6.6 装箱与递归
-递归 enum 变体、经 `Option`/容器自引用的 struct，编译器自动堆装箱（用户不可见，析构随主人）。直接自包含（尺寸无限）E0405，建议改经容器/`Shared`。`Shared[T]` 构造 `Shared.new(v)`；解引用为借用访问（字段/方法直达），`===` 判身份；`Weak[T]` 由 `shared.downgrade()` 得，`weak.upgrade() -> Option[Shared[T]]`。
+递归 enum 变体、经 `Option`/容器自引用的 struct，编译器自动堆装箱（用户不可见，析构随主人）。直接自包含（尺寸无限）E0405，建议改经容器/`Shared`。`Shared<T>` 构造 `Shared.new(v)`；解引用为借用访问（字段/方法直达），`===` 判身份；`Weak<T>` 由 `shared.downgrade()` 得，`weak.upgrade() -> Option<Shared<T>>`。
 
 ### §6.7 析构顺序
 - 作用域退出时，变量按声明逆序析构；struct 字段按声明逆序；容器元素按索引逆序（List）/不保证顺序（Map/Set，规范禁止依赖）。
@@ -333,7 +333,7 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 ### §6.8 Send / Sync（自动推导，用户不书写）
 - `Send`：可转移到其他任务。`Copy`/不可变值/唯一主人值/`SyncShared`/`Channel` 端点为 Send；含任务私有资源（裸句柄、非原子 `Shared`）者非 Send。
 - `Sync`：可被多任务同时借用。不可变值/`SyncShared`/`Mutex`/`Atomic` 为 Sync；内部可变唯一主人值非 Sync。
-- 推导规则：struct/enum 全字段 Send/Sync 则自身 Send/Sync；`Shared[T]` 非 Send 非 Sync（自动升级路径见 §7）；`Mutex[T]` 在 `T: Send` 时 Sync。
+- 推导规则：struct/enum 全字段 Send/Sync 则自身 Send/Sync；`Shared<T>` 非 Send 非 Sync（自动升级路径见 §7）；`Mutex<T>` 在 `T: Send` 时 Sync。
 - 违反在 spawn/channel 边界报错 E0406 并给改法（改 channel 传值/不可变快照/`SyncShared`）。
 
 ---
@@ -360,7 +360,7 @@ const-expr  = expr ;  (* 语义限制：常量求值子集，§5.8 *)
 | A5 | 闭包捕获 | 闭包引用外部变量 | 借/克隆/共享单元推断①②；环 `Shared` 包装② | 资源逃逸捕获 E0404 |
 | A6 | 自引用/图 | 递归类型、多主人、环 | 自动装箱①；`Shared` 包装+回边弱化② | 直接自包含 E0405 |
 | A7 | 迭代时修改 | 迭代借用期间修改容器 | 快照迭代 COW①（改时复制②）；可证明追加优化为索引迭代① | 须边改边见新元素：lint W0507 建议索引循环（不报错） |
-| A8 | 跨任务共享 | spawn/channel 捕获或发送 | 不可变/`Shared` 升级 `SyncShared`②；共享可变包装 `SyncShared[Mutex[T]]` 并报告锁点② | 非 Send 资源 E0406 |
+| A8 | 跨任务共享 | spawn/channel 捕获或发送 | 不可变/`Shared` 升级 `SyncShared`②；共享可变包装 `SyncShared<Mutex<T>>` 并报告锁点② | 非 Send 资源 E0406 |
 | A9 | 借用逃逸 | 借用存字段/容器/跨作用域 | 提升克隆/转移/装箱/`Shared`①② | 资源逃逸且不可转移 E0509 |
 | A10 | 部分移动后整体使用 | 字段被 `take` 后用整体 | 已移动字段克隆补齐①② | 字段为资源 E0501 |
 
@@ -390,18 +390,18 @@ channel/任务同步、锁、原子操作不计 `io`。分配经容器/`Shared`/
 ## §9 并发
 
 ### §9.1 任务
-- `task.spawn(closure) -> JoinHandle[T]`：OS 线程级任务；闭包与返回值须 `Send`（自动化解 A8 先行）。
+- `task.spawn(closure) -> JoinHandle<T>`：OS 线程级任务；闭包与返回值须 `Send`（自动化解 A8 先行）。
 - `task.scope(|s| { s.spawn(...); ... })`：结构化作用域，作用域体执行完后等待全部子任务结束（join）；子任务 panic 在 scope 退出时传播为 panic（首个），其余子任务照常 join。
-- 任务无取消原语 v0.1（协作式：channel 关闭/标志位）；`JoinHandle.join() -> Result[T, PanicError]`。
+- 任务无取消原语 v0.1（协作式：channel 关闭/标志位）；`JoinHandle.join() -> Result<T, PanicError>`。
 
 ### §9.2 Channel
-- `Channel.bounded[T](cap) -> (Sender[T], Receiver[T])`；`Channel.unbounded[T]()`。`T` 必须 `Send`（自动化解 A8 先行升级，仍非 Send 报 E0406）。
-- `Sender[T]` 为可克隆句柄（`tx.clone()`）；`send(take v) -> Result[(), SendError[T]]` 转移所有权；全部 Sender 释放后 channel 关闭，`recv() -> Option[T]` 排空后返回 `None`。`Receiver[T]` 唯一（多消费者用 `SyncShared[Mutex[Receiver[T]]]` 或 std 广播通道，extra）。
-- 有界 channel 满时 `send` 阻塞；`try_send(take v) -> Result[(), SendError[T]]` 非阻塞（满或已关闭时 `Err` 把值还给调用方）；`try_recv() -> Result[Option[T], ()]` 非阻塞（`Ok(Some v)` 取到值、`Ok(None)` 已关闭且排空、`Err(())` 暂空）。
+- `Channel.bounded<T>(cap) -> (Sender<T>, Receiver<T>)`；`Channel.unbounded<T>()`。`T` 必须 `Send`（自动化解 A8 先行升级，仍非 Send 报 E0406）。
+- `Sender<T>` 为可克隆句柄（`tx.clone()`）；`send(take v) -> Result<(), SendError<T>>` 转移所有权；全部 Sender 释放后 channel 关闭，`recv() -> Option<T>` 排空后返回 `None`。`Receiver<T>` 唯一（多消费者用 `SyncShared<Mutex<Receiver<T>>>` 或 std 广播通道，extra）。
+- 有界 channel 满时 `send` 阻塞；`try_send(take v) -> Result<(), SendError<T>>` 非阻塞（满或已关闭时 `Err` 把值还给调用方）；`try_recv() -> Result<Option<T>, ()>` 非阻塞（`Ok(Some v)` 取到值、`Ok(None)` 已关闭且排空、`Err(())` 暂空）。
 - `select` 多路等待：std 宏式 API `chan.select([...])`（M2 交付，S0 不含；语法不新增关键字）。
 
 ### §9.3 共享状态
-`Mutex[T]`（`with_lock(|mut g| ...)` 作用域 API 为主，`lock() -> MutexGuard` 守卫析构解锁）、`RwLock[T]`、`AtomicI64/AtomicU64/AtomicBool`（顺序一致性默认，`Ordering` 参数可选）。锁中毒（持锁 panic）：`with_lock` 传播 panic 且锁恢复可用（不设 poisoned 状态，规范选择简单性）。
+`Mutex<T>`（`with_lock(|mut g| ...)` 作用域 API 为主，`lock() -> MutexGuard` 守卫析构解锁）、`RwLock<T>`、`AtomicI64/AtomicU64/AtomicBool`（顺序一致性默认，`Ordering` 参数可选）。锁中毒（持锁 panic）：`with_lock` 传播 panic 且锁恢复可用（不设 poisoned 状态，规范选择简单性）。
 
 ---
 
@@ -431,7 +431,7 @@ channel/任务同步、锁、原子操作不计 `io`。分配经容器/`Shared`/
 ### §11.3 C FFI
 - 调用 C：`extern "C" { fn puts(s: *u8) -> i32; }`，调用点 unsafe。`#[link("z")]` 声明链接库。`repr(C)` 布局与 C 一致；`CString`/`CStr` 跨界字符串显式转换。
 - 被 C 调用：`pub extern "C" fn f(...)` + `--emit-header` 生成头文件；panic 不得跨 FFI 展开（边界捕获转错误码/中止，规范强制）；回调闭包跨界须为无捕获 `fn` 指针或不透明句柄+蹦床。
-- 所有权约定：Heng 值传 C 默认借用（调用期间有效）；C 长期持有须转不透明句柄（内部计数，C 侧调 `heng_release`）；C 内存进 Heng 用 `CBox[T]`（自定义删除器）；extern 声明可标 `#[owned]`/`#[borrowed]`，bindgen 默认 borrowed 并 lint 提醒核对。
+- 所有权约定：Heng 值传 C 默认借用（调用期间有效）；C 长期持有须转不透明句柄（内部计数，C 侧调 `heng_release`）；C 内存进 Heng 用 `CBox<T>`（自定义删除器）；extern 声明可标 `#[owned]`/`#[borrowed]`，bindgen 默认 borrowed 并 lint 提醒核对。
 - 裸指针 `*T` 仅出现在 unsafe/extern 上下文类型中；safe 代码中声明 `*T` 字段/变量 E0703（`CBox` 除外）。
 
 ---
@@ -439,7 +439,7 @@ channel/任务同步、锁、原子操作不计 `io`。分配经容器/`Shared`/
 ## §12 运行时行为、panic 与标准库
 
 ### §12.1 程序入口
-`fn main()` 或 `fn main() -> Result[(), E]`（`E: Display`，Err 时打印并以退出码 1 结束）或 `fn main(args: List[String]) ...`。退出码：正常 0；panic 未捕获 101；`std.process.exit(code)` 显式。
+`fn main()` 或 `fn main() -> Result<(), E>`（`E: Display`，Err 时打印并以退出码 1 结束）或 `fn main(args: List<String>) ...`。退出码：正常 0；panic 未捕获 101；`std.process.exit(code)` 显式。
 
 ### §12.2 panic / trap 清单（冻结）
 以下情形 panic（展开析构与 defer；`panic = abort` 配置时直接中止）：
@@ -456,36 +456,36 @@ safe 代码无未定义行为：上表之外不存在 trap；`Shared` 环泄漏�
 
 ```heng
 // core
-enum Option[T] { Some(T), None }
-enum Result[T, E] { Ok(T), Err(E) }
+enum Option<T> { Some(T), None }
+enum Result<T, E> { Ok(T), Err(E) }
 enum Ordering { Less, Equal, Greater }
-trait Iterator { type Item; fn next(mut self) -> Option[Self.Item]; }
+trait Iterator { type Item; fn next(mut self) -> Option<Self.Item>; }
 trait Ord { fn cmp(self, other: Self) -> Ordering; }  // 标量/String 由 std 提供 impl
-trait Display { fn fmt(self, mut f: Formatter) -> Result[(), FmtError]; }
-trait Error: Display { fn source(self) -> Option[dyn Error]; }
+trait Display { fn fmt(self, mut f: Formatter) -> Result<(), FmtError>; }
+trait Error: Display { fn source(self) -> Option<dyn Error>; }
 fn panic(msg: String) -> ! !panic
 fn assert(cond: bool) !panic
-impl[T] Option[T] { fn unwrap(take self) -> T !panic; fn map[U](take self, f: fn(T) -> U) -> Option[U]; fn is_some(self) -> bool }
-impl[T, E] Result[T, E] { fn unwrap(take self) -> T !panic; fn map[U](take self, f: fn(T) -> U) -> Result[U, E] }
+impl<T> Option<T> { fn unwrap(take self) -> T !panic; fn map<U>(take self, f: fn(T) -> U) -> Option<U>; fn is_some(self) -> bool }
+impl<T, E> Result<T, E> { fn unwrap(take self) -> T !panic; fn map<U>(take self, f: fn(T) -> U) -> Result<U, E> }
 
 // alloc
-struct String;  impl String { fn new() -> String !alloc; fn len(self) -> usize; fn push_str(mut self, s: String) !alloc; fn chars(self) -> Chars; fn copy(self) -> String !alloc; fn is_empty(self) -> bool; fn parse_f64(self) -> Option[f64]; fn from_char(c: char) -> String !alloc; fn push_char(mut self, c: char) !alloc }
-struct List[T]; impl[T] List[T] { fn new() -> List[T] !alloc; fn len(self) -> usize; fn push(mut self, take v: T) !alloc; fn get(self, i: usize) -> Option[T]; fn span(self) -> Span[T]; fn sort(mut self) }  // 仅 T: Ord 时可用（约束写在 impl[T: Ord] 块）
-struct Map[K, V]; impl[K: Hash + Eq, V] Map[K, V] { fn new() -> Map[K, V] !alloc; fn get(self, k: K) -> Option[V]; fn insert(mut self, take k: K, take v: V) -> Option[V] !alloc; fn contains(self, k: K) -> bool }
-struct Shared[T]; impl[T] Shared[T] { fn new(take v: T) -> Shared[T] !alloc; fn downgrade(self) -> Weak[T]; fn get(self) -> T }  // get 克隆所指值（T: Clone）
-struct Span[T]; impl[T] Span[T] { fn len(self) -> usize; fn get(self, i: usize) -> Option[T] }
+struct String;  impl String { fn new() -> String !alloc; fn len(self) -> usize; fn push_str(mut self, s: String) !alloc; fn chars(self) -> Chars; fn copy(self) -> String !alloc; fn is_empty(self) -> bool; fn parse_f64(self) -> Option<f64>; fn from_char(c: char) -> String !alloc; fn push_char(mut self, c: char) !alloc }
+struct List<T>; impl<T> List<T> { fn new() -> List<T> !alloc; fn len(self) -> usize; fn push(mut self, take v: T) !alloc; fn get(self, i: usize) -> Option<T>; fn span(self) -> Span<T>; fn sort(mut self) }  // 仅 T: Ord 时可用（约束写在 impl<T: Ord> 块）
+struct Map<K, V>; impl<K: Hash + Eq, V> Map<K, V> { fn new() -> Map<K, V> !alloc; fn get(self, k: K) -> Option<V>; fn insert(mut self, take k: K, take v: V) -> Option<V> !alloc; fn contains(self, k: K) -> bool }
+struct Shared<T>; impl<T> Shared<T> { fn new(take v: T) -> Shared<T> !alloc; fn downgrade(self) -> Weak<T>; fn get(self) -> T }  // get 克隆所指值（T: Clone）
+struct Span<T>; impl<T> Span<T> { fn len(self) -> usize; fn get(self, i: usize) -> Option<T> }
 
 // std.io / std.fs / std.task / std.chan / std.sync / std.time / std.process
-mod io { fn print(msg: String) !io; fn println(msg: String) !io; fn eprintln(msg: String) !io; struct Error; struct BufWriter; impl BufWriter { fn new(take f: fs.File) -> BufWriter !alloc; fn write_line(mut self, s: String) -> Result[(), Error] !io; fn flush(mut self) -> Result[(), Error] !io } }
-mod fs { struct File; impl File { fn open(path: String) -> Result[File, io.Error] !io !alloc; fn create(path: String) -> Result[File, io.Error] !io !alloc; fn read_to_string(mut self) -> Result[String, io.Error] !io !alloc; fn write(mut self, data: Bytes) -> Result[usize, io.Error] !io; fn sync(mut self) -> Result[(), io.Error] !io; fn close(take self) -> Result[(), io.Error] !io }
-         fn read_to_string(path: String) -> Result[String, io.Error] !io !alloc; fn write_string(path: String, data: String) -> Result[(), io.Error] !io }
-mod task { fn spawn[T: Send](take f: fn() -> T) -> JoinHandle[T] !alloc; fn scope[T](f: fn(Scope) -> T) -> T !alloc }
-mod chan { struct Sender[T]; struct Receiver[T]; fn bounded[T](cap: usize) -> (Sender[T], Receiver[T]) !alloc }
-mod sync { struct Mutex[T]; impl[T] Mutex[T] { fn new(take v: T) -> Mutex[T] !alloc; fn with_lock[U](self, f: fn(mut T) -> U) -> U } }
+mod io { fn print(msg: String) !io; fn println(msg: String) !io; fn eprintln(msg: String) !io; struct Error; struct BufWriter; impl BufWriter { fn new(take f: fs.File) -> BufWriter !alloc; fn write_line(mut self, s: String) -> Result<(), Error> !io; fn flush(mut self) -> Result<(), Error> !io } }
+mod fs { struct File; impl File { fn open(path: String) -> Result<File, io.Error> !io !alloc; fn create(path: String) -> Result<File, io.Error> !io !alloc; fn read_to_string(mut self) -> Result<String, io.Error> !io !alloc; fn write(mut self, data: Bytes) -> Result<usize, io.Error> !io; fn sync(mut self) -> Result<(), io.Error> !io; fn close(take self) -> Result<(), io.Error> !io }
+         fn read_to_string(path: String) -> Result<String, io.Error> !io !alloc; fn write_string(path: String, data: String) -> Result<(), io.Error> !io }
+mod task { fn spawn<T: Send>(take f: fn() -> T) -> JoinHandle<T> !alloc; fn scope<T>(f: fn(Scope) -> T) -> T !alloc }
+mod chan { struct Sender<T>; struct Receiver<T>; fn bounded<T>(cap: usize) -> (Sender<T>, Receiver<T>) !alloc }
+mod sync { struct Mutex<T>; impl<T> Mutex<T> { fn new(take v: T) -> Mutex<T> !alloc; fn with_lock<U>(self, f: fn(mut T) -> U) -> U } }
 mod time { struct Instant; fn now() -> Instant !time; fn sleep(d: Duration) !time }
-mod process { fn args() -> List[String] !alloc; fn exit(code: i32) -> !; fn run(cmd: String, args: List[String]) -> Result[Output, io.Error] !io !alloc }
+mod process { fn args() -> List<String> !alloc; fn exit(code: i32) -> !; fn run(cmd: String, args: List<String>) -> Result<Output, io.Error> !io !alloc }
 ```
-注：上表 `mod` 为文档分组简写，非语言语法（模块即文件，§10.1）。`char` 方法：`is_digit/is_alphabetic/to_digit`（core）；`Iterator.collect() -> List[Item]`（alloc）。`Channel.bounded[T](cap)` 为 `std.chan` 的预导入别名形式（`Channel` 为模块别名），与 `chan.bounded` 等价。
+注：上表 `mod` 为文档分组简写，非语言语法（模块即文件，§10.1）。`char` 方法：`is_digit/is_alphabetic/to_digit`（core）；`Iterator.collect() -> List<Item>`（alloc）。`Channel.bounded<T>(cap)` 为 `std.chan` 的预导入别名形式（`Channel` 为模块别名），与 `chan.bounded` 等价。
 
 ### §12.4 诊断格式
 人类格式三要素：是什么（错误码+一句话）、为什么（ span 标注+说明）、怎么改（一键修复片段）。示例：

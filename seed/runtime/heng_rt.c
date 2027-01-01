@@ -1050,7 +1050,7 @@ void hg_shared_collect_cycles(void) {
     pthread_mutex_unlock(&g_collect_mu);
 }
 
-/* ---------------- Mutex[T] ---------------- */
+/* ---------------- Mutex<T> ---------------- */
 typedef struct {
     _Atomic size_t rc;
     size_t elem_size;

@@ -5,8 +5,8 @@
 import std.io;
 import std.fs;
 import std.chan;
-fn main() -> Result[(), io.Error] !io !alloc {
-    let (tx, rx) = Channel.bounded[fs.File](1);
+fn main() -> Result<(), io.Error> !io !alloc {
+    let (tx, rx) = Channel.bounded<fs.File>(1);
     let f = fs.File.open("x")?;
     tx.send(f).unwrap();
     Ok(())

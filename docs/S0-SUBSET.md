@@ -18,7 +18,7 @@
 | §3 | 语法全集（EBNF 全部产生式） | 解析器一次到位，避免 stage1 改语法 |
 | §4 | 表达式/语句语义：块尾值、if/match 表达式、defer、for/while/loop、?、as、索引、范围、插值 | |
 | §5.1–5.5 | 标量、struct/enum/元组/固定数组、容器 COW、Shared/Weak、Span、模式匹配穷尽性 | |
-| §5.6 | 泛型擦除+字典传递、trait（含关联类型、默认方法）、孤儿规则、dyn | 特化除外（§2.2） |
+| §5.6 | 泛型擦除+字典传递（`<>` 形参/实参，SPEC §3 要点 1 消歧）、trait（含关联类型、默认方法）、孤儿规则、dyn | 特化除外（§2.2） |
 | §5.7 | Copy/Clone 自动推导、Eq/Debug 自动、Hash/Ord derive | |
 | §5.8–5.9 | 常量求值子集、const/static 规则 | const fn 仅纯标量 |
 | §6 | 所有权三规则、参数约定、借用别名、闭包捕获推断、自动装箱、析构顺序、Send/Sync 推导 | 核心，不可裁剪 |
@@ -49,11 +49,11 @@
 ## 3. 「够写编译器」验证：stage1 编译器需求清单
 | 编译器部件 | 需要的语言能力 | S0 覆盖 |
 |---|---|---|
-| 词法器 | String/Bytes 遍历、char 分类、List[Token]、enum Token、文件读入 | §5/§12.3 fs、examples/08 已演示片段 |
+| 词法器 | String/Bytes 遍历、char 分类、List<Token>、enum Token、文件读入 | §5/§12.3 fs、examples/08 已演示片段 |
 | 语法解析器 | 递归下降、enum AST（递归自动装箱）、Option/Result+?、模式匹配、Shared 父指针或索引数组 | §5.3/§6.6；AST 唯一主人树+Shared 回边，自动化解 A6 兜底 |
-| 名称解析/符号表 | Map[String, Symbol]、作用域栈 List、字符串驻留（Map 键） | §5.4 Map |
+| 名称解析/符号表 | Map<String, Symbol>、作用域栈 List、字符串驻留（Map 键） | §5.4 Map |
 | 类型检查 | enum Type（递归）、泛型擦除字典、trait 约束检查、诊断构造（String 插值） | §5.6 |
-| 所有权/自动化解分析 | CFG 基本块 List、位集（List[u64]）、流分析迭代、克隆/Shared 插入标记 | §6/§7；编译器代码默认严格模式 |
+| 所有权/自动化解分析 | CFG 基本块 List、位集（List<u64>）、流分析迭代、克隆/Shared 插入标记 | §6/§7；编译器代码默认严格模式 |
 | MIR 与代码生成（转译 C） | String 构建（push_str）、格式化插值、文件写出、排序 | §12.3 |
 | 驱动/工具链 | 命令行参数、进程调用 C 编译器、退出码、环境变量 | process.args/run（§12.3） |
 | 并发（模块并行，M2） | task.scope、Channel、Mutex | §9（stage1 后期启用，S0 已含） |

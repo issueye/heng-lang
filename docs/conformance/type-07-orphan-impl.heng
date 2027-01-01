@@ -3,5 +3,5 @@
 // expect: diagnostic: E0207
 // s0: yes
 import std.io;
-impl Display for i64 { fn fmt(self, mut f: Formatter) -> Result[(), FmtError] { Ok(()) } }
+impl Display for i64 { fn fmt(self, mut f: Formatter) -> Result<(), FmtError> { Ok(()) } }
 fn main() {}

@@ -134,14 +134,14 @@ static void emit_panic_at(Gen *g, HgNode *n, const char *msg) {
 
 /* ---- type string utilities ---- */
 static bool ty_arg(const char *ty, int idx, char *buf, size_t cap) {
-    const char *lb = ty ? strchr(ty, '[') : NULL;
+    const char *lb = ty ? strchr(ty, '<') : NULL;
     if (!lb) return false;
     const char *p = lb + 1;
     int depth = 0, cur = 0;
     const char *start = p;
     for (; *p; p++) {
-        if (*p == '[' || *p == '(') depth++;
-        else if (*p == ']' || *p == ')') { if (depth == 0) break; depth--; }
+        if (*p == '[' || *p == '(' || *p == '<') depth++;
+        else if (*p == ']' || *p == ')' || (*p == '>' && p[-1] != '-')) { if (depth == 0) break; depth--; }
         else if (*p == ',' && depth == 0) {
             if (cur == idx) { snprintf(buf, cap, "%.*s", (int)(p - start), start); return true; }
             cur++; start = p + 1;
@@ -206,12 +206,12 @@ static char *repr_ty(Gen *g, const char *ty) {
         strcmp(base, "Sender") == 0 || strcmp(base, "Receiver") == 0 ||
         strcmp(base, "JoinHandle") == 0 || strcmp(base, "Span") == 0) {
         char a[256] = "?"; ty_arg(ty, 0, a, sizeof a);
-        return arena_printf(g, "%s[%s]", base, repr_ty(g, a));
+        return arena_printf(g, "%s<%s>", base, repr_ty(g, a));
     }
     if (strcmp(base, "Result") == 0) {
         char a[256] = "?", b[256] = "?";
         ty_arg(ty, 0, a, sizeof a); ty_arg(ty, 1, b, sizeof b);
-        return arena_printf(g, "Result[%s,%s]", repr_ty(g, a), repr_ty(g, b));
+        return arena_printf(g, "Result<%s,%s>", repr_ty(g, a), repr_ty(g, b));
     }
     if (ty[0] == '(') {
         char buf[1024]; snprintf(buf, sizeof buf, "(");
@@ -435,8 +435,8 @@ static bool is_droppable_rec(Gen *g, const char *ty, int depth) {
         const char *q = ty + 1; int d = 0; const char *start = q;
         if (*q == ')') return false;
         for (;; q++) {
-            if (*q == '[' || *q == '(') d++;
-            else if (*q == ']' || *q == ')') {
+            if (*q == '[' || *q == '(' || *q == '<') d++;
+            else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                 if (d == 0) {
                     char elem[256];
                     snprintf(elem, sizeof elem, "%.*s", (int)(q - start), start);
@@ -588,8 +588,8 @@ static bool parse_fn_ty_gen(const char *ty, char params[][256], int *convs,
     const char *start = p;
     const char *close = NULL;
     for (const char *q = p; *q; q++) {
-        if (*q == '(' || *q == '[') depth++;
-        else if (*q == ')' || *q == ']') {
+        if (*q == '(' || *q == '[' || *q == '<') depth++;
+        else if (*q == ')' || *q == ']' || (*q == '>' && q[-1] != '-')) {
             if (depth == 0 && *q == ')') { close = q; break; }
             depth--;
         } else if (*q == ',' && depth == 0) {
@@ -650,8 +650,8 @@ static bool contains_unboxed_self_gen(const char *ty, const char *base) {
         const char *q = ty + 1; int d = 0; const char *start = q;
         if (*q == ')') return false;
         for (;; q++) {
-            if (*q == '[' || *q == '(') d++;
-            else if (*q == ']' || *q == ')') {
+            if (*q == '[' || *q == '(' || *q == '<') d++;
+            else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                 if (d == 0) {
                     char e[256];
                     snprintf(e, sizeof e, "%.*s", (int)(q - start), start);
@@ -675,7 +675,7 @@ static const char *stored_field_ty(Gen *g, HgNode *decl, HgNode *field) {
     if (decl && decl->kind == ND_STRUCT && strcmp(ft, decl->name) == 0)
         return ft; /* direct self-contain: E0405 in checker */
     if (decl && contains_unboxed_self_gen(ft, decl->name))
-        return arena_printf(g, "Boxed[%s]", ft);
+        return arena_printf(g, "Boxed<%s>", ft);
     return ft;
 }
 static char *trace_fn_name(Gen *g, const char *ty) {
@@ -1015,8 +1015,8 @@ static void gen_convert_temp(Gen *g, const char *temp, const char *src_ty,
         for (int s2 = 0; s2 < 2; s2++) {
             const char *q = srcs[s2] + 1; int depth = 0; const char *start = q; int cnt = 0;
             if (*q != ')') for (;; q++) {
-                if (*q == '[' || *q == '(') depth++;
-                else if (*q == ']' || *q == ')') {
+                if (*q == '[' || *q == '(' || *q == '<') depth++;
+                else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                     if (depth == 0) {
                         if (cnt < 8) snprintf(s2 ? des[cnt] : ses[cnt], 256, "%.*s", (int)(q - start), start);
                         cnt++; break;
@@ -1505,8 +1505,8 @@ static void gen_string_part(Gen *g, HgNode *part) {
                 emit(g, "), hg_string_from_cstr(\"'\"), true, true), true, true)");
             } else if (is_var_ty(g, ety)) {
                 emit(g, "hg_box_display("); gen_expr(g, e, NULL); emit(g, ")");
-            } else if (hg_decl_lookup(ety) || strncmp(ety, "List[", 5) == 0 ||
-                       strncmp(ety, "Option[", 7) == 0 || strncmp(ety, "Result[", 7) == 0 ||
+            } else if (hg_decl_lookup(ety) || strncmp(ety, "List<", 5) == 0 ||
+                       strncmp(ety, "Option<", 7) == 0 || strncmp(ety, "Result<", 7) == 0 ||
                        ety[0] == '(') {
                 ArgPlan plans[1];
                 plans[0] = make_plan(g, e, ety, 0);
@@ -1558,7 +1558,7 @@ static void gen_string_part(Gen *g, HgNode *part) {
             emit(g, "({ %s = ", t.name);
             gen_expr(g, e, NULL);
             emit(g, "; hg_box_display(%s.data); })", t.name);
-        } else if (strncmp(ety, "SendError[", 10) == 0) {
+        } else if (strncmp(ety, "SendError<", 10) == 0) {
             emit(g, "hg_display_%s(", mangle(g, repr_ty(g, ety)));
             gen_expr(g, e, NULL);
             emit(g, ")");
@@ -1859,7 +1859,7 @@ static void emit_recv_call(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty, 
     emit(g, "; ");
     temp_activate(g, rt);
     if (try_) {
-        /* Result[Option[T],()]: Ok(Some v) / Ok(None)=closed / Err=empty */
+        /* Result<Option<T>,()>: Ok(Some v) / Ok(None)=closed / Err=empty */
         emit(g, "if (hg_channel_try_recv(%s, &%s, &%s)) { "
                 "%s.tag = 1; %s.ok.tag = 1; %s.ok.val = %s; ",
              rt.name, vt.name, state, r.name, r.name, r.name, vt.name);
@@ -1909,38 +1909,34 @@ static void emit_join_call(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty) 
 static void gen_call(Gen *g, HgNode *n, const char *expected) {
     HgNode *callee = hg_node_kid(n, 0);
     (void)expected;
-    /* mem.alloc[T](n) */
-    if (callee->kind == ND_INDEX) {
-        HgNode *inner = hg_node_kid(callee, 0);
-        if (inner->kind == ND_FIELD_ACCESS) {
-            HgNode *o = hg_node_kid(inner, 0);
-            if (o->kind == ND_PATH && strcmp(o->name, "mem") == 0 &&
-                strcmp(inner->name, "alloc") == 0 && !lookup(g, "mem")) {
-                HgNode *idx = hg_node_kid(callee, 1);
-                const char *elem = idx->kind == ND_PATH ? idx->name
-                    : idx->kind == ND_TYPE ? hg_type_string(g->arena, idx) : "?";
-                emit(g, "(%s *)hg_mem_alloc((size_t)(", c_type(g, elem));
-                if (n->kids.len > 1) gen_expr(g, hg_node_kid(n, 1), NULL);
-                else emit(g, "0");
-                emit(g, "), sizeof(%s), \"%s\", %d, %d)",
-                     c_type(g, elem), n->span.file, n->span.line, n->span.col);
-                return;
-            }
+    /* mem.alloc<T>(n) */
+    if (callee->kind == ND_FIELD_ACCESS && callee->kids.len > 1) {
+        HgNode *o = hg_node_kid(callee, 0);
+        if (o->kind == ND_PATH && strcmp(o->name, "mem") == 0 &&
+            strcmp(callee->name, "alloc") == 0 && !lookup(g, "mem")) {
+            HgNode *ta = hg_node_kid(callee, 1);
+            const char *elem = ta->kind == ND_TYPE
+                ? hg_type_string(g->arena, ta) : "?";
+            emit(g, "(%s *)hg_mem_alloc((size_t)(", c_type(g, elem));
+            if (n->kids.len > 1) gen_expr(g, hg_node_kid(n, 1), NULL);
+            else emit(g, "0");
+            emit(g, "), sizeof(%s), \"%s\", %d, %d)",
+                 c_type(g, elem), n->span.file, n->span.line, n->span.col);
+            return;
         }
     }
-    /* Channel.bounded[T](cap) / Channel.unbounded[T]() */
-    if (callee->kind == ND_INDEX) {
-        HgNode *inner = hg_node_kid(callee, 0);
-        if (inner->kind == ND_FIELD_ACCESS) {
-            HgNode *o = hg_node_kid(inner, 0);
-            if (o->kind == ND_PATH && strcmp(o->name, "Channel") == 0 &&
-                (strcmp(inner->name, "bounded") == 0 ||
-                 strcmp(inner->name, "unbounded") == 0)) {
-                HgNode *idx = hg_node_kid(callee, 1);
-                emit_channel_new(g, n, idx->name ? idx->name : "i64",
-                                 strcmp(inner->name, "bounded") == 0);
-                return;
-            }
+    /* Channel.bounded<T>(cap) / Channel.unbounded<T>() */
+    if (callee->kind == ND_FIELD_ACCESS && callee->kids.len > 1) {
+        HgNode *o = hg_node_kid(callee, 0);
+        if (o->kind == ND_PATH && strcmp(o->name, "Channel") == 0 &&
+            (strcmp(callee->name, "bounded") == 0 ||
+             strcmp(callee->name, "unbounded") == 0)) {
+            HgNode *ta = hg_node_kid(callee, 1);
+            const char *elem = ta->kind == ND_TYPE
+                ? hg_type_string(g->arena, ta) : "i64";
+            emit_channel_new(g, n, elem,
+                             strcmp(callee->name, "bounded") == 0);
+            return;
         }
     }
     if (callee->kind == ND_FIELD_ACCESS) {
@@ -2029,7 +2025,7 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             if (strcmp(mod, "Channel") == 0 &&
                 (strcmp(method, "bounded") == 0 || strcmp(method, "unbounded") == 0)) {
                 char elem[256] = "i64";
-                /* n->ty is (Sender[T],Receiver[T]) */
+                /* n->ty is (Sender<T>,Receiver<T>) */
                 char tx_ty[300] = "?";
                 const char *e0 = declared_field_ty(g, n->ty, "0");
                 if (e0) snprintf(tx_ty, sizeof tx_ty, "%s", e0);
@@ -2248,7 +2244,7 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             emit(g, "({ bool __ok = hg_parse_f64(");
             gen_expr(g, obj, NULL);
             emit(g, ", &%s); (%s){ .tag = __ok ? 1 : 0, .val = %s }; })",
-                 t.name, c_type(g, "Option[f64]"), t.name);
+                 t.name, c_type(g, "Option<f64>"), t.name);
             return;
         }
         if (strcmp(method, "unwrap") == 0 || strcmp(method, "expect") == 0) {
@@ -2385,7 +2381,7 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
         if (strcmp(method, "get") == 0) {
             char elem[256] = "?";
             ty_arg(recv_ty, 0, elem, sizeof elem);
-            const char *opt_ty = n->ty ? n->ty : "Option[?]";
+            const char *opt_ty = n->ty ? n->ty : "Option<?>";
             if (strcmp(base, "Span") == 0) {
                 Temp p = new_temp(g, "Box", false);
                 emit(g, "({ %s = hg_span_get_opt(", p.name);
@@ -2517,7 +2513,7 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
         }
         if (strcmp(method, "collect") == 0 && strcmp(base, "Chars") == 0) {
             Temp t = new_temp(g, "Chars", true);
-            Temp r = new_temp(g, "List[char]", false);
+            Temp r = new_temp(g, "List<char>", false);
             emit(g, "({ %s = ", t.name);
             gen_owned(g, obj, "Chars");
             emit(g, "; ");
@@ -2710,8 +2706,8 @@ static const char *declared_field_ty(Gen *g, const char *obj_ty, const char *fie
         const char *q = obj_ty + 1; int depth = 0; const char *start = q; int cnt = 0;
         if (*q == ')') return NULL;
         for (;; q++) {
-            if (*q == '[' || *q == '(') depth++;
-            else if (*q == ']' || *q == ')') {
+            if (*q == '[' || *q == '(' || *q == '<') depth++;
+            else if (*q == ']' || *q == ')' || (*q == '>' && q[-1] != '-')) {
                 if (depth == 0) {
                     if (cnt == idx) {
                         char buf[256];
@@ -3060,8 +3056,8 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
              strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
              strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) &&
             l->ty && (is_var_ty(g, l->ty) || strncmp(l->ty, "dyn ", 4) == 0 ||
-                      hg_decl_lookup(l->ty) || strncmp(l->ty, "List[", 5) == 0 ||
-                      strncmp(l->ty, "Option[", 7) == 0 || strncmp(l->ty, "Result[", 7) == 0 ||
+                      hg_decl_lookup(l->ty) || strncmp(l->ty, "List<", 5) == 0 ||
+                      strncmp(l->ty, "Option<", 7) == 0 || strncmp(l->ty, "Result<", 7) == 0 ||
                       l->ty[0] == '(')) {
             bool is_eq_op = strcmp(op, "==") == 0 || strcmp(op, "!=");
             ArgPlan plans[2];
@@ -3131,9 +3127,12 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
                 if (var->kind == ND_VARIANT && strcmp(var->name, vname) == 0) variant = var;
             }
             emit(g, "(%s){ .tag = %d, .u.%s = {", root, tag, vname);
+            bool first_fi = true;
             for (size_t i = 0; i < n->kids.len; i++) {
                 HgNode *fi = hg_node_kid(n, i);
-                if (i) emit(g, ", ");
+                if (fi->kind != ND_FIELD_INIT) continue;
+                if (!first_fi) emit(g, ", ");
+                first_fi = false;
                 emit(g, ".%s = ", fi->name);
                 const char *fty = hg_node_kid(fi, 0)->ty;
                 if (variant) for (size_t q = 0; q < variant->kids.len; q++) {
@@ -3146,9 +3145,12 @@ static void gen_expr(Gen *g, HgNode *n, const char *expected) {
             emit(g, "} }");
         } else {
             emit(g, "(%s){", root);
+            bool first_fi = true;
             for (size_t i = 0; i < n->kids.len; i++) {
                 HgNode *fi = hg_node_kid(n, i);
-                if (i) emit(g, ", ");
+                if (fi->kind != ND_FIELD_INIT) continue;
+                if (!first_fi) emit(g, ", ");
+                first_fi = false;
                 emit(g, ".%s = ", fi->name);
                 const char *fty = declared_field_ty(g, root, fi->name);
                 gen_convert_owned(g, hg_node_kid(fi, 0),
@@ -4068,7 +4070,7 @@ static void collect_all_type(Gen *g, HgHash *seen, HgVec *out, const char *ty) {
                                 containers keep args normalized recursively */
     if (strstr(ty, "io.") || strstr(ty, "fs.")) return;
     if (is_var_ty(g, ty) || strncmp(ty, "dyn ", 4) == 0) return;
-    if (strncmp(ty, "Span[", 5) == 0) return;
+    if (strncmp(ty, "Span<", 5) == 0) return;
     char base[128]; hg_type_base(ty, base, sizeof base);
     if (!hg_is_primitive(base) && strcmp(base, "String") != 0 &&
         strcmp(base, "Bytes") != 0 && strcmp(base, "List") != 0 &&
@@ -5324,7 +5326,7 @@ static void emit_closure_call(Gen *g, HgNode *n, HgNode *callee, const char *fn_
         emit(g, "%s; })", r.name);
     }
 }
-/* Mutex[T].with_lock / SyncShared[Mutex[T]].with_lock */
+/* Mutex<T>.with_lock / SyncShared<Mutex<T>>.with_lock */
 static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty) {
     char base[128]; hg_type_base(recv_ty, base, sizeof base);
     char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
@@ -5853,7 +5855,7 @@ char *hg_codegen_c_opts(HgArena *arena, HgNode *mod, HgDiags *diags,
     if (!hg_decl_lookup("FmtError"))
         emit(&g, "typedef struct { int tag; } FmtError;\n");
     emit(&g, "typedef struct { int tag; int ok; FmtError err; } %s;\n",
-         c_type(&g, "Result[(),FmtError]"));
+         c_type(&g, "Result<(),FmtError>"));
 
     for (size_t i = 0; i < mod->kids.len; i++) {
         HgNode *item = hg_node_kid(mod, i);
@@ -5995,7 +5997,7 @@ char *hg_codegen_c_opts(HgArena *arena, HgNode *mod, HgDiags *diags,
     collect_all_from_node(&g, seen_all, &all_types, mod);
     {
         static const char *always[] = {"i64","f64","bool","char","String","Bytes",
-                                       "Ordering","List[String]",NULL};
+                                       "Ordering","List<String>",NULL};
         for (int i = 0; always[i]; i++) collect_all_type(&g, seen_all, &all_types, always[i]);
         for (size_t i = 0; i < mod->kids.len; i++) {
             HgNode *item = hg_node_kid(mod, i);
@@ -6011,7 +6013,7 @@ char *hg_codegen_c_opts(HgArena *arena, HgNode *mod, HgDiags *diags,
         for (size_t i = 0; i < all_types.len; i++)
             collect_type(&g, seen2, &types, all_types.items[i]);
         collect_type(&g, seen2, &types, "String");
-        collect_type(&g, seen2, &types, "List[String]");
+        collect_type(&g, seen2, &types, "List<String>");
         gen_clone_drop_helpers(&g, &types);
         {
             HgVec tt = {0};

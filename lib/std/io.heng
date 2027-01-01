@@ -9,7 +9,7 @@ fn io_print(msg: String) !io { __rt_print(msg); }
 fn io_println(msg: String) !io { __rt_println(msg); }
 fn io_eprintln(msg: String) !io { __rt_eprintln(msg); }
 
-fn io_read_line() -> Result[String, io.Error] !io !alloc {
+fn io_read_line() -> Result<String, io.Error> !io !alloc {
     var out = "";
     var msg = "";
     var code: i64 = 0;
@@ -26,7 +26,7 @@ impl BufWriter {
     fn new(take f: File) -> BufWriter !alloc {
         BufWriter { file: f, buf: "" }
     }
-    fn write_line(mut self, s: String) -> Result[(), io.Error] !io !alloc {
+    fn write_line(mut self, s: String) -> Result<(), io.Error> !io !alloc {
         self.buf.push_str(s);
         self.buf.push_char('\n');
         if self.buf.len() >= 8192 {
@@ -35,7 +35,7 @@ impl BufWriter {
             Ok(())
         }
     }
-    fn flush(mut self) -> Result[(), io.Error] !io !alloc {
+    fn flush(mut self) -> Result<(), io.Error> !io !alloc {
         if self.buf.is_empty() { return Ok(()); }
         let data = self.buf.as_bytes();
         self.buf = "";

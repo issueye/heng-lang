@@ -11,7 +11,7 @@ enum Token {
 }
 
 struct Lexer {
-    src: List[char],
+    src: List<char>,
     pos: usize,
 }
 
@@ -20,11 +20,11 @@ impl Lexer {
         Lexer { src: text.chars().collect(), pos: 0 }
     }
 
-    fn peek(self) -> Option[char] {
+    fn peek(self) -> Option<char> {
         self.src.get(self.pos)
     }
 
-    mut fn bump(self) -> Option[char] {
+    mut fn bump(self) -> Option<char> {
         let c = self.peek();
         if c.is_some() { self.pos += 1; }
         c

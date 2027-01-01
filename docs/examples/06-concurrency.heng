@@ -4,7 +4,7 @@ import std.chan;
 import std.task;
 
 fn pipeline() -> i64 !alloc {
-    let (tx, rx) = Channel.bounded[i64](16);
+    let (tx, rx) = Channel.bounded<i64>(16);
     var sum = 0;
     task.scope(|s| {
         s.spawn(|| {

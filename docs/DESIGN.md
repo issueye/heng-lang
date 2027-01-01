@@ -14,14 +14,14 @@
 |---|---|---|
 | 定位 | 系统 + 应用 + 工具的通用编译语言 | 能写编译器、服务端、CLI、桌面应用后端；不做脚本、不做前端 |
 | 内存模型 | **极简所有权**：唯一主人 + 临时借用（参数约定推断）+ 显式共享；无生命周期标注、无 `&`/`&mut` 表面语法；借用冲突由编译器**自动化解**（克隆/COW/装箱/RC 兜底）优先于报错 | 保留 Rust 的安全与确定性析构，把心智成本砍到三条规则；自动化解可审计、严格模式可关 |
-| 空值/错误 | `Option[T]` / `Result[T, E]` + `?` 传播；无异常、无空指针 | 借 Rust/Swift，错误显式如 Go 但不啰嗦 |
+| 空值/错误 | `Option<T>` / `Result<T, E>` + `?` 传播；无异常、无空指针 | 借 Rust/Swift，错误显式如 Go 但不啰嗦 |
 | 类型系统 | 静态、强类型、ADT 枚举、trait 约束的泛型（擦除+选择性特化，见 §7.3）、无继承、无 HKT | 表达力够写编译器；泛型策略为编译速度让路 |
 | 并发 | 结构化并发：作用域任务 + channel；所有权天然隔离，共享可变显式或自动兜底包装 | 借 Go 的易用；数据竞争自由由所有权+`Send`/`Sync` 自动推导保证 |
 | 效应系统 | **轻量版**：公开 API 标注效应标签（`io`/`alloc`/`panic` 等），无代数效应处理器 | 借 Blood 的可测试性，避开其实现复杂度；M4 再评估深化 |
 | 后端 | **双后端**：开发模式快速后端（QBE 式自研 SSA 直出机器码，M3 落地；此前转译 C + tcc/`cc -O0`）+ 发布模式转译 C（C99）走系统 C 编译器优化 | 编译速度与优化质量/可移植/FFI 不再二选一；共享同一 MIR |
 | 编译器 | C11 种子（stage0，只实现子集）→ 新语言重写（stage1）→ 自编译 fixpoint 验证（stage2） | 每步可验证；借用检查只做函数内局部流分析，种子可实现且快 |
 | 工具链 | 单命令 `heng`：build/test/fmt/lint/doc/pkg/run/check/watch；LSP 内置；自动化解报告是一等输出 | 借 Go/Zig 的一体化，agent-first 诊断 |
-| 语法风格 | 类 Rust 骨架 + Go 的克制（`[]` 泛型、无分号、关键字少） | 目标用户熟悉，解析无歧义 |
+| 语法风格 | 类 Rust 骨架 + Go 的克制（`<>` 泛型、无分号、关键字少） | 目标用户熟悉；`<>` 与主流语言直觉一致（2027-01-01 用户定版，取代原 `[]` 方案，见 DECISIONS §10） |
 
 核心赌注：**所有权不必等于陡峭学习曲线**。Rust 的陡，一半来自生命周期标注与借用检查器的「拒绝优先」姿态，一半来自编译慢带来的试错成本。衡保留所有权的安全内核（唯一主人、借用不逃逸、确定性析构），但把表面压到三条规则（§2.1），把借用冲突的默认处理从「报错让用户改」换成「编译器自动化解 + 性能提示」（§2.4），并把编译速度写成量化目标与架构约束（§7.3）。自动兜底（克隆/装箱/`Shared` 包装）全部可审计，严格模式一键转回报错，供性能敏感代码使用。
 
@@ -80,7 +80,7 @@
 
 1. **每个值有唯一主人**：变量、字段、容器元素各是主人；主人离开作用域，值立即释放（确定性析构）。赋值/传参默认是「借给对方看」，不是交出主人身份——交出要写 `take`（见 §2.2），且编译器在多数误用时自动克隆兜底（§2.4）。
 2. **借用只是临时看/改，不能带走**：借来的值不能存进结构体、不能返回、不能跨任务——这些不是要用户背的禁令，而是编译器自动处理的事（自动提升为所有权转移/克隆/装箱，§2.4）；只有语义上无法自动处理时才报错并给改法。
-3. **共享要显式**：一个值要被多处长期持有，写 `Shared[T]`（唯一共享写法）；图结构与环靠它，或由编译器自动包装并报告（§2.4）。同步版 `SyncShared` 由编译器在跨任务时自动升级，不要求用户预判。
+3. **共享要显式**：一个值要被多处长期持有，写 `Shared<T>`（唯一共享写法）；图结构与环靠它，或由编译器自动包装并报告（§2.4）。同步版 `SyncShared` 由编译器在跨任务时自动升级，不要求用户预判。
 
 由此消失的 Rust 概念：生命周期标注（`'a`）、`&`/`&mut` 引用类型、`Rc` vs `Arc` vs `Weak` 抉择、`.clone()` 被迫复制（仍可显式写，但从不被迫）、`Box` 手工装箱（递归类型自动装箱）、`move` 闭包标注（捕获方式自动推断）。
 
@@ -90,7 +90,7 @@
 
 ```heng
 fn len_of(s: String) -> usize          // 默认 in：临时借，只读，调用后 s 仍归调用方
-fn push_all(mut xs: List[i64], v: i64) // mut：临时借且可改（inout），改动对调用方可见
+fn push_all(mut xs: List<i64>, v: i64) // mut：临时借且可改（inout），改动对调用方可见
 fn consume(take f: File)               // take：拿走所有权，调用后调用方变量失效（或自动克隆兜底，§2.4）
 fn make() -> String                    // 返回拥有的值
 ```
@@ -105,9 +105,9 @@ fn make() -> String                    // 返回拥有的值
 1. **值类型**：标量、`struct`、`enum`、元组、固定数组。唯一主人，作用域退出即析构。含堆缓冲区的（`String`/`List`/`Map`/`Set` 及含它们的 struct）克隆是 **COW**：共享缓冲区、写时复制（借 Swift），自动克隆在这些类型上近乎免费。
 2. **`Copy` 自动推导**：标量、及字段全为 `Copy` 且体积小（默认 ≤ 32 字节，属性可调）的 struct 自动 `Copy`，赋值即复制，用户不写 derive。含资源/`Shared`/大字段者非 Copy。
 3. **`Clone` 自动派生**：字段全 `Clone` 的 struct/enum 自动可克隆；资源类型（`File`、锁守卫、socket）与身份类型不自动克隆——这是自动化解的硬边界（§2.4）。
-4. **共享类型** `Shared[T]`：引用计数共享所有权，赋值共享同一对象，`===` 判身份；`SyncShared[T]` 为原子计数版。`Weak[T]` 仅作进阶工具（L3）提供，教程不要求，环的默认解法是自动包装+环收集兜底（§2.4），不是手写 weak。
+4. **共享类型** `Shared<T>`：引用计数共享所有权，赋值共享同一对象，`===` 判身份；`SyncShared<T>` 为原子计数版。`Weak<T>` 仅作进阶工具（L3）提供，教程不要求，环的默认解法是自动包装+环收集兜底（§2.4），不是手写 weak。
 5. **递归类型自动装箱**：递归 `enum` 变体、`struct` 经 `Option`/容器自引用，编译器自动插入堆装箱（内部 `Box`，用户不可见）；直接自包含（尺寸无限）报错并建议改经容器/`Shared`（点名修复）。
-6. **切片视图** `Span[T]`/`Bytes`：借用型视图，只能作参数与局部（不能存字段/返回）；需要带走时编译器自动提升为拥有的 `List`/`String`（COW 共享缓冲区，零复制常见）。
+6. **切片视图** `Span<T>`/`Bytes`：借用型视图，只能作参数与局部（不能存字段/返回）；需要带走时编译器自动提升为拥有的 `List`/`String`（COW 共享缓冲区，零复制常见）。
 
 ### 2.4 编译器自动化解清单（核心）
 
@@ -122,7 +122,7 @@ fn make() -> String                    // 返回拥有的值
 | **闭包捕获**（捕获方式抉择、move 标注） | 自动推断：不逃逸闭包借捕获；逃逸闭包对 `Clone` 值克隆捕获、对 `var` 捕获共享单元（改动外部可见，同 Swift）；捕获环自动 `Shared` 包装 | 克隆/`Shared` 包装提示；捕获资源且闭包逃逸→报错，建议显式 `take` 捕获（诊断给出改写） |
 | **自引用结构体 / 图结构** | 递归装箱自动；多主人/环自动包装 `Shared`（回边可自动弱化为内部弱引用，报告标注）；`Shared` 环由可选环收集器回收（内部机制，可关，关则泄漏不 UB） | `Shared` 包装提示（计数成本+析构时机变「最后持有者」）；严格模式报错要求显式 `Shared`/`Weak` 设计 |
 | **迭代时修改容器** | 语义定义为**快照迭代**：迭代借用与修改冲突时自动 COW 快照（缓冲区共享，改时才复制）；编译器能证明改动是追加且不影响已遍历区时优化为索引迭代 | 快照复制提示（大容器）；需要边改边看新元素→报错级 lint 建议改显式索引循环 |
-| **跨线程共享** | 唯一主人 `take` 进任务本就合法；不可变值/`Shared` 自动升级 `SyncShared`（原子计数）；共享可变自动包装 `SyncShared[Mutex[T]]`，方法调用自动加锁（报告标注锁点） | 锁包装提示（竞争/死锁风险说明）；含任务私有资源（裸 fd 句柄等非 `Send`）→报错+建议（改 channel 传值/改不可变快照）。`Send`/`Sync` 全自动推导，用户不书写 |
+| **跨线程共享** | 唯一主人 `take` 进任务本就合法；不可变值/`Shared` 自动升级 `SyncShared`（原子计数）；共享可变自动包装 `SyncShared<Mutex<T>>`，方法调用自动加锁（报告标注锁点） | 锁包装提示（竞争/死锁风险说明）；含任务私有资源（裸 fd 句柄等非 `Send`）→报错+建议（改 channel 传值/改不可变快照）。`Send`/`Sync` 全自动推导，用户不书写 |
 | **生命周期推断失败**（Rust 需标注处） | 无标注语法：借用不逃逸由结构保证；逃逸需求一律走提升（克隆/转移/装箱/`Shared`） | 提升成本提示；无「请加生命周期标注」类错误码存在 |
 | **部分移动后使用整体** | 字段级跟踪：未移动字段照常可用；整体使用时对已移动字段自动克隆补齐（`Clone` 时） | 同 use-after-move 边界 |
 
@@ -139,7 +139,7 @@ fn make() -> String                    // 返回拥有的值
 
 | 面 | 规则 |
 |---|---|
-| 空指针 | 无 null；可空一律 `Option[T]`，解包用 `match`/`if let`/`?`/`unwrap()`（panic，lint 警告） |
+| 空指针 | 无 null；可空一律 `Option<T>`，解包用 `match`/`if let`/`?`/`unwrap()`（panic，lint 警告） |
 | 切片/数组边界 | 默认边界检查（panic）；编译器可证明时消除；`unsafe` 内可 `get_unchecked` |
 | 整数溢出 | debug 与 release **都检查**（默认 panic）；要回绕写 `wrapping_add` 等显式方法或 `#[overflow(wrap)]` |
 | 除零/移位溢出 | panic（所有构建模式） |
@@ -156,7 +156,7 @@ fn make() -> String                    // 返回拥有的值
 
 - `unsafe { ... }` 块内可用：裸指针 `*T` 解引用与算术、调用 `unsafe fn`、FFI 调用、`get_unchecked`、手动分配/释放、`repr(C)` 布局字段直访、内联汇编（后置）。
 - `unsafe fn` 签名必须带 `/// # Safety` 义务文档（lint 强制，借 Rust）。
-- **FFI 所有权边界**：Heng 值传给 C 默认借用（调用期间有效）；需 C 长期持有时显式转不透明句柄（内部 `Shared` 计数，C 侧调 `heng_release`）；C 内存进 Heng 用 `CBox[T]`（自定义删除器）；`extern` 声明标 `#[owned]`/`#[borrowed]` 注明约定，bindgen 默认 borrowed 并 lint 提醒核对。
+- **FFI 所有权边界**：Heng 值传给 C 默认借用（调用期间有效）；需 C 长期持有时显式转不透明句柄（内部 `Shared` 计数，C 侧调 `heng_release`）；C 内存进 Heng 用 `CBox<T>`（自定义删除器）；`extern` 声明标 `#[owned]`/`#[borrowed]` 注明约定，bindgen 默认 borrowed 并 lint 提醒核对。
 - 规范承诺：**safe 代码的内存错误必是编译器或 std 的 bug**，按安全漏洞流程处理。自动化解插入的代码与手写代码同等受此承诺覆盖。
 
 ---
@@ -171,29 +171,29 @@ fn make() -> String                    // 返回拥有的值
 
 - **结构体** `struct`（值语义、唯一主人）：命名字段、元组结构体、单元结构体；字段默认私有，`pub` 公开；`repr(C)`/`repr(packed)` 控制布局（默认布局编译器可重排）。
 - **枚举** `enum`：代数数据类型，变体可带数据，递归变体自动装箱；无数据枚举可指定判别值并转整数（`as`）。
-- **共享** `Shared[T]`/`SyncShared[T]`（引用计数，唯一共享写法）；`Weak[T]` 进阶可选（L3）。无继承（组合 + trait 代替）。
+- **共享** `Shared<T>`/`SyncShared<T>`（引用计数，唯一共享写法）；`Weak<T>` 进阶可选（L3）。无继承（组合 + trait 代替）。
 - **联合**：只有带标签联合（即枚举）；裸 `union` 仅 `unsafe` + `repr(C)`。
-- **元组** `(A, B)`、**固定数组** `[T; N]`、**列表** `List[T]`（COW）、**映射** `Map[K, V]`、**集合** `Set[T]`、**视图** `Span[T]`/`Bytes`（借用型，不能存字段/返回，带走自动提升，§2.3）。
+- **元组** `(A, B)`、**固定数组** `[T; N]`、**列表** `List<T>`（COW）、**映射** `Map<K, V>`、**集合** `Set<T>`、**视图** `Span<T>`/`Bytes`（借用型，不能存字段/返回，带走自动提升，§2.3）。
 - **函数类型** `fn(A) -> B`；**闭包** `|x| x + 1`，捕获方式自动推断（§2.4），无捕获标注。
 
 ### 3.3 泛型与约束：trait 路线（为编译速度调整实现）
 
 - trait 定义行为契约，可带默认方法、关联类型（v1 限常见形态）。实现显式 `impl Trait for Type`；孤儿规则保证一致性。
-- 约束写在参数上：`fn sort[T: Ord](mut xs: List[T])`；多约束 `T: Ord + Hash`。
+- 约束写在参数上：`fn sort<T: Ord>(mut xs: List<T>)`；多约束 `T: Ord + Hash`。
 - **实现策略（速度优先）**：默认**类型擦除 + 字典传递**（借 Swift 泛型与 Go 形状模板的工程经验）——泛型函数每模块编译一次，`T` 的析构/克隆/方法经字典（vtable 式）调用，杜绝单态化爆炸与重复编译；发布模式对热点小函数做**选择性特化**（`#[specialize]` 标注或 PGO 式热点清单），特化份数有上限并入构建报告。动态分发 `dyn Trait` 与擦除共用字典机制。
 - 速度代价如实声明：擦除版泛型有字典调用与装箱开销，数值热循环建议 `#[specialize]` 或具体类型；基准报告分开列擦除/特化两档（§10 M5）。
 - 否决：继承、HKT、泛型特化全集、const 泛型全集（仅 `[T; N]`）。
 
 ### 3.4 Option / Result 与错误处理
 
-- `Option[T]` / `Result[T, E]` 为 std 枚举，语言给 `?` 运算符；错误类型每模块自有枚举实现 `Error` trait，`dyn Error` 作应用层兜底。
+- `Option<T>` / `Result<T, E>` 为 std 枚举，语言给 `?` 运算符；错误类型每模块自有枚举实现 `Error` trait，`dyn Error` 作应用层兜底。
 - `panic` 只用于程序 bug；可恢复错误一律 `Result`，`#[must_use]` 保证处理。panic 默认展开并运行析构/`defer`，可配置 `panic = abort`。
 - 否决异常；否决 Go 式多返回值错误。
 
 ### 3.5 字符串与集合
 
 - `String`（UTF-8、COW）；插值 `"x = {x}"`；子串为借用视图，带走自动提升为共享缓冲区的 `String`。
-- 核心集合：`List[T]`、`Map[K, V]`（抗 DoS 哈希）、`Set[T]`、`Deque[T]`、`SortedMap[K, V]`（后置）。迭代器协议 `Iterator` + `for` + 链式适配器；**迭代中修改容器语义为快照迭代**（§2.4 自动 COW），无失效问题。
+- 核心集合：`List<T>`、`Map<K, V>`（抗 DoS 哈希）、`Set<T>`、`Deque<T>`、`SortedMap<K, V>`（后置）。迭代器协议 `Iterator` + `for` + 链式适配器；**迭代中修改容器语义为快照迭代**（§2.4 自动 COW），无失效问题。
 
 ### 3.6 模块与可见性
 
@@ -203,7 +203,7 @@ fn make() -> String                    // 返回拥有的值
 
 ### 3.7 细化类型（轻量版，后置 M4）
 
-借 Blood 的 `type Percent = u64 where self <= 100`，明确为运行时校验：构造经 `Percent.check(n) -> Option[Percent]`。不做 SMT 静态证明；实验特性，不进 1.0 核心。
+借 Blood 的 `type Percent = u64 where self <= 100`，明确为运行时校验：构造经 `Percent.check(n) -> Option<Percent>`。不做 SMT 静态证明；实验特性，不进 1.0 核心。
 
 ### 3.8 效应系统（轻量版）
 
@@ -242,13 +242,13 @@ impl Shape {
     }
 }
 
-fn total_area(shapes: List[Shape]) -> f64 {
+fn total_area(shapes: List<Shape>) -> f64 {
     var sum = 0.0;
     for s in shapes { sum += s.area(); }   // 借用迭代，shapes 调用后仍可用
     sum
 }
 
-fn main() -> Result[(), io.Error] !io !alloc {
+fn main() -> Result<(), io.Error> !io !alloc {
     let shapes = load_shapes("shapes.txt")?;
     io.println("共 {shapes.len()} 个图形，总面积 {total_area(shapes)}");
     io.println("再算一次：{total_area(shapes)}");   // 没有 move 后不可用
@@ -260,11 +260,11 @@ fn main() -> Result[(), io.Error] !io !alloc {
 // 泛型、错误处理、文件 IO——同样无所有权标注
 trait Ord { fn cmp(self, other: Self) -> Ordering; }
 
-fn max[T: Ord](a: T, b: T) -> T {
+fn max<T: Ord>(a: T, b: T) -> T {
     if a.cmp(b) == Ordering.Less { b } else { a }   // 返回拥有的值（克隆/COW 自动）
 }
 
-fn write_report(path: String, rows: List[String]) -> Result[(), io.Error] !io !alloc {
+fn write_report(path: String, rows: List<String>) -> Result<(), io.Error> !io !alloc {
     let file = fs.File.create(path)?;
     var w = BufWriter.new(file);
     defer w.flush();
@@ -277,8 +277,8 @@ fn write_report(path: String, rows: List[String]) -> Result[(), io.Error] !io !a
 
 ```heng
 // mut 参数：改动对调用方可见；take 参数：交出所有权
-fn sort_in_place[T: Ord](mut xs: List[T]) { xs.sort(); }
-fn archive(take f: File) -> Result[(), io.Error] !io { f.sync()?; Ok(()) }
+fn sort_in_place<T: Ord>(mut xs: List<T>) { xs.sort(); }
+fn archive(take f: File) -> Result<(), io.Error> !io { f.sync()?; Ok(()) }
 
 fn demo() {
     var xs = [3, 1, 2];
@@ -292,7 +292,7 @@ fn demo() {
 // 图结构：显式 Shared（或让编译器自动包装并看报告）
 struct Node {
     value: i64,
-    next: Option[Shared[Node]],
+    next: Option<Shared<Node>>,
 }
 
 fn graph_demo() {
@@ -303,7 +303,7 @@ fn graph_demo() {
 
 // 并发：结构化任务 + channel；捕获自动推断
 fn pipeline() -> i64 !alloc {
-    let (tx, rx) = Channel.bounded[i64](16);
+    let (tx, rx) = Channel.bounded<i64>(16);
     task.scope(|s| {
         s.spawn(|| { for i in 0..100 { tx.send(i).unwrap(); } });
     });
@@ -317,7 +317,7 @@ fn pipeline() -> i64 !alloc {
 
 ### 4.4 语法取舍说明
 
-- 泛型 `[]` 而非 `<>`（借 Go）：解析无歧义，C 种子解析器简单、快。
+- 泛型 `<>` 而非 `[]`（2027-01-01 用户定版，取代原借 Go 的 `[]` 方案）：与 Rust/C++/Java 直觉一致；代价是表达式位置须前瞻消歧（类型形 token 扫描 + 紧跟 `(`，SPEC §3 要点 1），嵌套 `>>` 拆分。`[]` 只留给数组/索引/切片，旧写法报 E0300 并给修复建议，不保留双语法。
 - 效应标注签名尾 `!io !alloc`：grep 友好，agent 易读。
 - 无三元运算符、无 `++`/`--`、赋值不返回值。
 - 宏：v1 仅内置 `derive`（`Eq/Hash/Debug`；`Copy`/`Clone` 自动推导不需写）与格式化类内置；声明式宏 M3 后评估，过程宏不进 1.0（自举与编译速度双重成本）。
@@ -341,7 +341,7 @@ fn pipeline() -> i64 !alloc {
 - 用户表面无分配器参数（否决 Zig 式穿透签名）：分配点由类型决定（`String`/`List`/`Map`/`Shared`/装箱/闭包）。
 - 运行时可配置：全局分配器替换（C ABI）、内存预算与超限策略、`mem.stats()` 统计（分配/克隆/自动化解计数）供剖析与测试断言。
 - 嵌入/无堆：`core` 层无分配 + 编译开关禁用堆类型；固定缓冲分配器作运行时配置，不进签名。
-- 区域（arena，借 Vale 内部参考）：仅编译器内部与 std `Arena[T]` 工具类型提供批量临时数据，不进语言所有权模型。
+- 区域（arena，借 Vale 内部参考）：仅编译器内部与 std `Arena<T>` 工具类型提供批量临时数据，不进语言所有权模型。
 
 ### 5.2 运行时
 
@@ -362,8 +362,8 @@ fn pipeline() -> i64 !alloc {
 ### 6.1 选择：结构化并发 + channel
 
 - **任务**：`task.spawn`（OS 线程级，v1）+ `task.scope` 结构化作用域（子任务不逃逸、panic 有归属）；闭包捕获自动推断（§2.4）。
-- **通信**：`Channel[T]` 有界/无界；发送即转移所有权（`take` 语义），接收得唯一主人——所有权让 channel 零拷贝且无竞争。`select` 多路等待（M2）。
-- **共享状态**：`Mutex[T]`/`RwLock[T]`/`Atomic*`；`with_lock` 作用域 API 为主，守卫析构兜底解锁；跨任务共享可变可显式写 `SyncShared[Mutex[T]]`，也可由编译器自动包装并报告（§2.4）。
+- **通信**：`Channel<T>` 有界/无界；发送即转移所有权（`take` 语义），接收得唯一主人——所有权让 channel 零拷贝且无竞争。`select` 多路等待（M2）。
+- **共享状态**：`Mutex<T>`/`RwLock<T>`/`Atomic*`；`with_lock` 作用域 API 为主，守卫析构兜底解锁；跨任务共享可变可显式写 `SyncShared<Mutex<T>>`，也可由编译器自动包装并报告（§2.4）。
 - **数据竞争防线**：所有权隔离（唯一主人天然私有）+ `Send`/`Sync` 自动推导（用户不书写）：`Copy`/不可变/`SyncShared` 可共享，含内部可变的唯一主人值 `take` 进任务合法、借用不可跨任务（自动提升为克隆/转移或报错，§2.4）。
 - **否决**：async/await 着色；裸 goroutine 无结构并发；actor 作语言原语（std 库封装）。远期栈式协程作库级运行时，不进核心。
 
