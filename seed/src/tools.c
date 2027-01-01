@@ -1400,16 +1400,1448 @@ static int doc_main(int argc, char **argv) {
     return rc;
 }
 
+
+/* ---------- pkg (SPEC §10.2, DESIGN §9.2) ---------- */
+/* heng.toml + heng.lock; v1 sources: path / git / vendoring, no
+   registry. Whole-program merge: every module's declarations are
+   renamed into a per-module namespace and imports rewritten, then
+   the merged AST goes through the normal driver pipeline. */
+
+static const uint32_t SHA256_K[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+    0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+    0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+    0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+    0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+    0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+    0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+    0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+    0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+};
+typedef struct { uint32_t h[8]; uint64_t len; unsigned char buf[64];
+                 size_t buflen; } Sha256;
+#define ROR(x,n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void sha256_block(Sha256 *s, const unsigned char *p) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[i*4] << 24) | ((uint32_t)p[i*4+1] << 16) |
+               ((uint32_t)p[i*4+2] << 8) | p[i*4+3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ROR(w[i-15],7) ^ ROR(w[i-15],18) ^ (w[i-15] >> 3);
+        uint32_t s1 = ROR(w[i-2],17) ^ ROR(w[i-2],19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=s->h[0],b=s->h[1],c=s->h[2],d=s->h[3],
+             e=s->h[4],f=s->h[5],g=s->h[6],h=s->h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = ROR(e,6) ^ ROR(e,11) ^ ROR(e,25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + SHA256_K[i] + w[i];
+        uint32_t S0 = ROR(a,2) ^ ROR(a,13) ^ ROR(a,22);
+        uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + mj;
+        h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    }
+    s->h[0]+=a; s->h[1]+=b; s->h[2]+=c; s->h[3]+=d;
+    s->h[4]+=e; s->h[5]+=f; s->h[6]+=g; s->h[7]+=h;
+}
+static void sha256_init(Sha256 *s) {
+    static const uint32_t H0[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,
+        0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    memcpy(s->h, H0, sizeof H0);
+    s->len = 0; s->buflen = 0;
+}
+static void sha256_update(Sha256 *s, const void *data, size_t n) {
+    const unsigned char *p = data;
+    s->len += n;
+    while (n) {
+        size_t take = 64 - s->buflen;
+        if (take > n) take = n;
+        memcpy(s->buf + s->buflen, p, take);
+        s->buflen += take; p += take; n -= take;
+        if (s->buflen == 64) { sha256_block(s, s->buf); s->buflen = 0; }
+    }
+}
+static void sha256_final(Sha256 *s, char out_hex[65]) {
+    uint64_t bits = s->len * 8;
+    unsigned char pad = 0x80;
+    sha256_update(s, &pad, 1);
+    pad = 0;
+    while (s->buflen != 56) sha256_update(s, &pad, 1);
+    unsigned char lb[8];
+    for (int i = 0; i < 8; i++) lb[i] = (unsigned char)(bits >> (56 - 8*i));
+    /* bypass len accounting for the length block */
+    memcpy(s->buf + 56, lb, 8);
+    sha256_block(s, s->buf);
+    static const char *hex = "0123456789abcdef";
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++)
+            out_hex[i*8+j] = hex[(s->h[i] >> (28 - 4*j)) & 15];
+    out_hex[64] = 0;
+}
+
+/* collect files under dir with suffix, relative paths sorted */
+typedef struct { char **items; int n, cap; } StrList;
+static void sl_push(StrList *l, char *s) {
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 16;
+        l->items = realloc(l->items, l->cap * sizeof *l->items);
+    }
+    l->items[l->n++] = s;
+}
+static int cmp_str(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+static void collect_files(const char *root, const char *rel,
+                          const char *suffix, StrList *out) {
+    char *dir = rel[0] ? path_join(root, rel) : xstrdup(root);
+    DIR *d = opendir(dir);
+    if (!d) { free(dir); return; }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        if (strcmp(e->d_name, "target") == 0 ||
+            strcmp(e->d_name, "vendor") == 0)
+            continue;
+        char *r = rel[0] ? path_join(rel, e->d_name) : xstrdup(e->d_name);
+        char *full = path_join(root, r);
+        struct stat st;
+        if (stat(full, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) collect_files(root, r, suffix, out);
+            else if (ends_with(r, suffix)) sl_push(out, xstrdup(r));
+        }
+        free(r);
+        free(full);
+    }
+    closedir(d);
+    free(dir);
+}
+/* content checksum: heng.toml + src 下全部 .heng, path+content hashed */
+static bool pkg_checksum(const char *root, char out_hex[65]) {
+    StrList files = {0};
+    collect_files(root, "src", ".heng", &files);
+    qsort(files.items, files.n, sizeof *files.items, cmp_str);
+    Sha256 s;
+    sha256_init(&s);
+    const char *fixed[] = { "heng.toml", NULL };
+    for (int pass = 0; pass < 2; pass++) {
+        int count = pass == 0 ? 1 : files.n;
+        for (int i = 0; i < count; i++) {
+            const char *rel = pass == 0 ? fixed[0] : files.items[i];
+            char *full = path_join(root, rel);
+            size_t len;
+            char *data = hg_read_file(full, &len);
+            free(full);
+            if (!data) {
+                for (int j = 0; j < files.n; j++) free(files.items[j]);
+                free(files.items);
+                return false;
+            }
+            sha256_update(&s, rel, strlen(rel));
+            sha256_update(&s, "\0", 1);
+            sha256_update(&s, data, len);
+            sha256_update(&s, "\0", 1);
+            free(data);
+        }
+    }
+    for (int j = 0; j < files.n; j++) free(files.items[j]);
+    free(files.items);
+    sha256_final(&s, out_hex);
+    return true;
+}
+
+/* --- heng.toml subset parser --- */
+typedef struct {
+    char *name, *version, *edition, *entry, *kind;
+    bool strict;
+    struct { char *name, *version_req, *path, *git, *rev; } deps[64];
+    int ndeps;
+} Manifest;
+
+static char *toml_trim(char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    size_t n = strlen(s);
+    while (n && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r'))
+        s[--n] = 0;
+    return s;
+}
+static char *toml_string(const char *v) {
+    /* "basic" or 'literal' */
+    if (v[0] != '"' && v[0] != '\'') return NULL;
+    char q = v[0];
+    SBuf b = {0};
+    for (const char *p = v + 1; *p && *p != q; p++) {
+        if (q == '"' && *p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') sb_putc(&b, '\n');
+            else if (*p == 't') sb_putc(&b, '\t');
+            else sb_putc(&b, *p);
+        } else sb_putc(&b, *p);
+    }
+    return b.buf ? b.buf : xstrdup("");
+}
+static bool toml_parse(const char *path, Manifest *m, char *err, size_t ecap) {
+    memset(m, 0, sizeof *m);
+    size_t len;
+    char *src = hg_read_file(path, &len);
+    if (!src) {
+        snprintf(err, ecap, "cannot read %s", path);
+        return false;
+    }
+    char section[64] = "";
+    char *save = NULL;
+    for (char *line = strtok_r(src, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        /* strip comment outside strings (subset: # after value) */
+        bool in_str = false;
+        for (char *p = line; *p; p++) {
+            if (*p == '"') in_str = !in_str;
+            if (*p == '#' && !in_str) { *p = 0; break; }
+        }
+        char *t = toml_trim(line);
+        if (!*t) continue;
+        if (t[0] == '[' && t[1] != '[') {
+            char *close = strchr(t, ']');
+            if (!close) {
+                snprintf(err, ecap, "%s: bad section %s", path, t);
+                free(src);
+                return false;
+            }
+            *close = 0;
+            snprintf(section, sizeof section, "%s", toml_trim(t + 1));
+            continue;
+        }
+        char *eq = strchr(t, '=');
+        if (!eq) {
+            snprintf(err, ecap, "%s: expected key = value: %s", path, t);
+            free(src);
+            return false;
+        }
+        *eq = 0;
+        char *key = toml_trim(t);
+        char *val = toml_trim(eq + 1);
+        if (strcmp(section, "dependencies") == 0) {
+            if (m->ndeps >= 64) {
+                snprintf(err, ecap, "%s: too many dependencies", path);
+                free(src);
+                return false;
+            }
+            int i = m->ndeps++;
+            m->deps[i].name = xstrdup(key);
+            if (val[0] == '{') {
+                /* inline table: k = "v", ... */
+                char *inner = val + 1;
+                char *close = strrchr(inner, '}');
+                if (close) *close = 0;
+                char *isave = NULL;
+                for (char *part = strtok_r(inner, ",", &isave); part;
+                     part = strtok_r(NULL, ",", &isave)) {
+                    char *ieq = strchr(part, '=');
+                    if (!ieq) continue;
+                    *ieq = 0;
+                    char *ik = toml_trim(part);
+                    char *iv = toml_string(toml_trim(ieq + 1));
+                    if (!iv) continue;
+                    if (strcmp(ik, "path") == 0) m->deps[i].path = iv;
+                    else if (strcmp(ik, "git") == 0) m->deps[i].git = iv;
+                    else if (strcmp(ik, "rev") == 0 ||
+                             strcmp(ik, "branch") == 0 ||
+                             strcmp(ik, "tag") == 0) m->deps[i].rev = iv;
+                    else if (strcmp(ik, "version") == 0)
+                        m->deps[i].version_req = iv;
+                    else free(iv);
+                }
+            } else {
+                m->deps[i].version_req = toml_string(val);
+            }
+        } else if (strcmp(section, "package") == 0 || section[0] == 0) {
+            if (strcmp(key, "name") == 0) m->name = toml_string(val);
+            else if (strcmp(key, "version") == 0) m->version = toml_string(val);
+            else if (strcmp(key, "edition") == 0) m->edition = toml_string(val);
+            else if (strcmp(key, "strict-ownership") == 0)
+                m->strict = strcmp(val, "true") == 0;
+        } else if (strcmp(section, "target") == 0) {
+            if (strcmp(key, "entry") == 0) m->entry = toml_string(val);
+            else if (strcmp(key, "kind") == 0) m->kind = toml_string(val);
+        }
+        /* unknown sections/keys ignored (forward compatible) */
+    }
+    free(src);
+    if (!m->name) {
+        snprintf(err, ecap, "%s: [package] name missing", path);
+        return false;
+    }
+    if (!m->version) m->version = xstrdup("0.1.0");
+    if (!m->edition) m->edition = xstrdup("0.1");
+    return true;
+}
+static void manifest_free(Manifest *m) {
+    free(m->name); free(m->version); free(m->edition);
+    free(m->entry); free(m->kind);
+    for (int i = 0; i < m->ndeps; i++) {
+        free(m->deps[i].name); free(m->deps[i].version_req);
+        free(m->deps[i].path); free(m->deps[i].git); free(m->deps[i].rev);
+    }
+}
+/* version req: plain/^ = compatible (>= req, same major; 0.x same minor),
+   = exact, >= floor. Returns true if satisfied/unknown. */
+static void parse_ver(const char *v, int out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    if (!v) return;
+    sscanf(v, "%d.%d.%d", &out[0], &out[1], &out[2]);
+}
+static bool version_satisfies(const char *req, const char *ver) {
+    if (!req || !ver) return true;
+    int r[3], v[3];
+    const char *p = req;
+    enum { COMPAT, EXACT, FLOOR } mode = COMPAT;
+    if (starts_with(p, ">=")) { mode = FLOOR; p += 2; }
+    else if (p[0] == '=') { mode = EXACT; p++; }
+    else if (p[0] == '^') p++;
+    while (*p == ' ') p++;
+    parse_ver(p, r);
+    parse_ver(ver, v);
+    int cmp = 0;
+    for (int i = 0; i < 3; i++)
+        if (v[i] != r[i]) { cmp = v[i] > r[i] ? 1 : -1; break; }
+    if (mode == EXACT) return cmp == 0;
+    if (cmp < 0) return false;
+    if (mode == FLOOR) return true;
+    if (r[0] > 0) return v[0] == r[0];
+    return v[0] == 0 && v[1] == r[1];
+}
+
+
+/* --- dependency resolution + lockfile --- */
+typedef struct {
+    char *name, *version, *root; /* root dir on disk */
+    char *source;                /* lock source string */
+    char checksum[65];
+    Manifest man;
+    bool is_root_pkg;
+} Pkg;
+
+typedef struct {
+    Pkg pkgs[128];
+    int npkgs;
+    char *root_dir;
+    bool offline;
+    char err[1024];
+} Resolve;
+
+static char *shell_quote(const char *s) {
+    SBuf b = {0};
+    sb_putc(&b, '\'');
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') sb_puts(&b, "'\\''");
+        else sb_putc(&b, *p);
+    }
+    sb_putc(&b, '\'');
+    return b.buf;
+}
+static int run_cmd_quiet(const char *cmd) {
+    int st = system(cmd);
+    if (st == -1) return 2;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 2;
+}
+static bool safe_token(const char *s) {
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; p++)
+        if (!isalnum((unsigned char)*p) && strchr("._/-:@~+#", *p) == NULL)
+            return false;
+    return true;
+}
+
+/* materialize a git dep: vendor/ > target/pkg-cache/ > clone (online) */
+static char *git_dep_root(Resolve *r, const char *name, const char *url,
+                          const char *rev, char **resolved_rev) {
+    char *vendor = path_join(r->root_dir, "vendor");
+    char *vroot = path_join(vendor, name);
+    free(vendor);
+    char *vtoml = path_join(vroot, "heng.toml");
+    if (file_exists(vtoml)) {
+        free(vtoml);
+        *resolved_rev = xstrdup(rev ? rev : "");
+        return vroot;
+    }
+    free(vtoml);
+    free(vroot);
+    /* cache key: name + hash(url@rev) */
+    Sha256 s; sha256_init(&s);
+    sha256_update(&s, url, strlen(url));
+    sha256_update(&s, "@", 1);
+    if (rev) sha256_update(&s, rev, strlen(rev));
+    char hex[65];
+    sha256_final(&s, hex);
+    char sub[256];
+    snprintf(sub, sizeof sub, "target/pkg-cache/%s-%.12s", name, hex);
+    char *cache = path_join(r->root_dir, sub);
+    char *ctoml = path_join(cache, "heng.toml");
+    if (!file_exists(ctoml)) {
+        if (r->offline) {
+            snprintf(r->err, sizeof r->err,
+                     "git dependency '%s' not in vendor/cache and --offline",
+                     name);
+            free(cache); free(ctoml);
+            return NULL;
+        }
+        if (!safe_token(url) || (rev && !safe_token(rev))) {
+            snprintf(r->err, sizeof r->err,
+                     "git dependency '%s': unsafe url/rev", name);
+            free(cache); free(ctoml);
+            return NULL;
+        }
+        char *parent = path_join(r->root_dir, "target/pkg-cache");
+        mkdir_p(parent);
+        free(parent);
+        char *qu = shell_quote(url);
+        char *qc = shell_quote(cache);
+        SBuf cmd = {0};
+        sb_printf(&cmd, "git clone --quiet %s %s", qu, qc);
+        int rc = run_cmd_quiet(cmd.buf);
+        free(cmd.buf); free(qu); free(qc);
+        if (rc != 0) {
+            snprintf(r->err, sizeof r->err,
+                     "git clone failed for dependency '%s' (%s)", name, url);
+            free(cache); free(ctoml);
+            return NULL;
+        }
+        if (rev) {
+            char *qr = shell_quote(rev);
+            char *qc2 = shell_quote(cache);
+            SBuf c2 = {0};
+            sb_printf(&c2, "git -C %s checkout --quiet %s", qc2, qr);
+            rc = run_cmd_quiet(c2.buf);
+            free(c2.buf); free(qr); free(qc2);
+            if (rc != 0) {
+                snprintf(r->err, sizeof r->err,
+                         "git checkout %s failed for dependency '%s'",
+                         rev, name);
+                free(cache); free(ctoml);
+                return NULL;
+            }
+        }
+    }
+    free(ctoml);
+    /* resolved rev = HEAD sha when available */
+    *resolved_rev = xstrdup(rev ? rev : "");
+    char *qc = shell_quote(cache);
+    SBuf cmd = {0};
+    sb_printf(&cmd, "git -C %s rev-parse HEAD 2>/dev/null", qc);
+    free(qc);
+    FILE *p = popen(cmd.buf, "r");
+    free(cmd.buf);
+    if (p) {
+        char buf[128] = "";
+        if (fgets(buf, sizeof buf, p)) {
+            buf[strcspn(buf, "\n")] = 0;
+            if (strlen(buf) >= 7) {
+                free(*resolved_rev);
+                *resolved_rev = xstrdup(buf);
+            }
+        }
+        pclose(p);
+    }
+    return cache;
+}
+
+static Pkg *resolve_find(Resolve *r, const char *name) {
+    for (int i = 0; i < r->npkgs; i++)
+        if (strcmp(r->pkgs[i].name, name) == 0) return &r->pkgs[i];
+    return NULL;
+}
+static bool resolve_dep(Resolve *r, const char *from_dir, Manifest *from,
+                        int di);
+static bool resolve_all(Resolve *r, Pkg *pkg) {
+    for (int i = 0; i < pkg->man.ndeps; i++)
+        if (!resolve_dep(r, pkg->root, &pkg->man, i)) return false;
+    return true;
+}
+static bool resolve_dep(Resolve *r, const char *from_dir, Manifest *from,
+                        int di) {
+    char *name = from->deps[di].name;
+    if (resolve_find(r, name)) return true; /* already resolved (dedup) */
+    if (r->npkgs >= 128) {
+        snprintf(r->err, sizeof r->err, "too many packages");
+        return false;
+    }
+    char *root = NULL;
+    SBuf source = {0};
+    if (from->deps[di].path) {
+        /* vendor copy wins over the path source (vendoring) */
+        char *vendor = path_join(r->root_dir, "vendor");
+        char *vroot = path_join(vendor, name);
+        free(vendor);
+        char *vtoml = path_join(vroot, "heng.toml");
+        if (file_exists(vtoml)) {
+            root = vroot;
+            sb_printf(&source, "vendor+vendor/%s", name);
+        } else {
+            free(vroot);
+            root = from->deps[di].path[0] == '/'
+                       ? xstrdup(from->deps[di].path)
+                       : path_join(from_dir, from->deps[di].path);
+            sb_printf(&source, "path+%s", from->deps[di].path);
+        }
+        free(vtoml);
+    } else if (from->deps[di].git) {
+        char *resolved = NULL;
+        root = git_dep_root(r, name, from->deps[di].git,
+                            from->deps[di].rev, &resolved);
+        if (!root) { free(source.buf); return false; }
+        sb_printf(&source, "git+%s#%s", from->deps[di].git,
+                  resolved ? resolved : "");
+        free(resolved);
+    } else {
+        snprintf(r->err, sizeof r->err,
+                 "dependency '%s' has only a version requirement; "
+                 "no registry in v1 (SPEC §10.2) — use path/git/vendor",
+                 name);
+        free(source.buf);
+        return false;
+    }
+    char *toml = path_join(root, "heng.toml");
+    Pkg *pkg = &r->pkgs[r->npkgs];
+    memset(pkg, 0, sizeof *pkg);
+    char err[512];
+    if (!toml_parse(toml, &pkg->man, err, sizeof err)) {
+        snprintf(r->err, sizeof r->err, "%s", err);
+        free(toml); free(root); free(source.buf);
+        return false;
+    }
+    free(toml);
+    if (strcmp(pkg->man.name, name) != 0) {
+        snprintf(r->err, sizeof r->err,
+                 "dependency '%s' manifest name is '%s'", name, pkg->man.name);
+        free(root); free(source.buf);
+        return false;
+    }
+    if (!version_satisfies(from->deps[di].version_req, pkg->man.version)) {
+        snprintf(r->err, sizeof r->err,
+                 "dependency '%s' version %s does not satisfy %s",
+                 name, pkg->man.version, from->deps[di].version_req);
+        free(root); free(source.buf);
+        return false;
+    }
+    pkg->name = xstrdup(name);
+    pkg->version = xstrdup(pkg->man.version);
+    pkg->root = root;
+    pkg->source = source.buf;
+    if (!pkg_checksum(root, pkg->checksum)) {
+        snprintf(r->err, sizeof r->err,
+                 "dependency '%s': cannot checksum %s", name, root);
+        return false;
+    }
+    r->npkgs++;
+    return resolve_all(r, pkg);
+}
+static bool resolve_root(Resolve *r, const char *root_dir) {
+    bool offline = r->offline;
+    memset(r, 0, sizeof *r);
+    r->offline = offline;
+    r->root_dir = xstrdup(root_dir);
+    char *toml = path_join(root_dir, "heng.toml");
+    Pkg *pkg = &r->pkgs[0];
+    char err[512];
+    if (!toml_parse(toml, &pkg->man, err, sizeof err)) {
+        snprintf(r->err, sizeof r->err, "%s", err);
+        free(toml);
+        return false;
+    }
+    free(toml);
+    if (strcmp(pkg->man.edition, "0.1") != 0) {
+        snprintf(r->err, sizeof r->err,
+                 "edition \"%s\" not supported (this heng: \"0.1\")",
+                 pkg->man.edition);
+        return false;
+    }
+    pkg->name = xstrdup(pkg->man.name);
+    pkg->version = xstrdup(pkg->man.version);
+    pkg->root = xstrdup(root_dir);
+    pkg->source = xstrdup("root");
+    pkg->is_root_pkg = true;
+    if (!pkg_checksum(root_dir, pkg->checksum)) {
+        snprintf(r->err, sizeof r->err, "cannot checksum %s", root_dir);
+        return false;
+    }
+    r->npkgs = 1;
+    return resolve_all(r, pkg);
+}
+static void resolve_free(Resolve *r) {
+    for (int i = 0; i < r->npkgs; i++) {
+        free(r->pkgs[i].name); free(r->pkgs[i].version);
+        free(r->pkgs[i].root); free(r->pkgs[i].source);
+        manifest_free(&r->pkgs[i].man);
+    }
+    free(r->root_dir);
+}
+static char *lock_render(Resolve *r) {
+    /* deterministic: sorted by name */
+    int idx[128];
+    for (int i = 0; i < r->npkgs; i++) idx[i] = i;
+    for (int i = 0; i < r->npkgs; i++)
+        for (int j = i + 1; j < r->npkgs; j++)
+            if (strcmp(r->pkgs[idx[j]].name, r->pkgs[idx[i]].name) < 0) {
+                int t = idx[i]; idx[i] = idx[j]; idx[j] = t;
+            }
+    SBuf b = {0};
+    sb_puts(&b, "# generated by heng pkg; do not edit\nversion = 1\n");
+    for (int i = 0; i < r->npkgs; i++) {
+        Pkg *p = &r->pkgs[idx[i]];
+        sb_printf(&b, "\n[[package]]\nname = \"%s\"\nversion = \"%s\"\n"
+                      "source = \"%s\"\nchecksum = \"sha256:%s\"\n",
+                  p->name, p->version, p->source, p->checksum);
+    }
+    return b.buf;
+}
+/* returns: 0 lock matches, 1 missing, 2 mismatch */
+static int lock_check(Resolve *r, char *detail, size_t dcap) {
+    char *path = path_join(r->root_dir, "heng.lock");
+    size_t len;
+    char *cur = hg_read_file(path, &len);
+    free(path);
+    if (!cur) return 1;
+    char *want = lock_render(r);
+    int rc = strcmp(cur, want) == 0 ? 0 : 2;
+    if (rc == 2 && detail)
+        snprintf(detail, dcap,
+                 "heng.lock does not match resolved dependencies "
+                 "(run heng pkg update)");
+    free(cur);
+    free(want);
+    return rc;
+}
+static bool lock_write(Resolve *r) {
+    char *path = path_join(r->root_dir, "heng.lock");
+    char *text = lock_render(r);
+    bool ok = write_file(path, text);
+    free(path);
+    free(text);
+    return ok;
+}
+static char *find_pkg_root(const char *start) {
+    char dir[4096];
+    if (start) snprintf(dir, sizeof dir, "%s", start);
+    else if (!getcwd(dir, sizeof dir)) return NULL;
+    for (;;) {
+        char *toml = path_join(dir, "heng.toml");
+        bool ok = file_exists(toml);
+        free(toml);
+        if (ok) return xstrdup(dir);
+        char *slash = strrchr(dir, '/');
+        if (!slash || slash == dir) {
+            if (slash == dir && dir[1]) { dir[1] = 0; continue; }
+            return NULL;
+        }
+        *slash = 0;
+    }
+}
+
+
+/* --- whole-program module merge --- */
+typedef struct {
+    char *mod_path;   /* net.http / depname / depname.sub */
+    char *file;
+    char *prefix;     /* rename prefix, "" never (entry uses __root__) */
+    Pkg *pkg;
+    HgNode *mod;      /* parsed */
+    bool is_entry;
+    /* decl name -> HgNode* (top-level, before rename) */
+    HgHash *decls;
+} PkgModule;
+
+typedef struct {
+    PkgModule mods[512];
+    int nmods;
+    HgArena *arena;
+    HgDiags *diags;
+    Resolve *res;
+} Merge;
+
+static PkgModule *merge_find(Merge *mg, const char *mod_path) {
+    for (int i = 0; i < mg->nmods; i++)
+        if (strcmp(mg->mods[i].mod_path, mod_path) == 0)
+            return &mg->mods[i];
+    return NULL;
+}
+static bool is_decl_kind(HgNodeKind k) {
+    return k == ND_FN || k == ND_STRUCT || k == ND_ENUM || k == ND_TRAIT ||
+           k == ND_CONST || k == ND_STATIC || k == ND_TYPE_ALIAS;
+}
+static void merge_collect_decls(Merge *mg, PkgModule *m) {
+    m->decls = hg_hash_new();
+    for (size_t i = 0; i < m->mod->kids.len; i++) {
+        HgNode *n = hg_node_kid(m->mod, i);
+        if (is_decl_kind(n->kind) && n->name &&
+            !(n->flags & HG_FLAG_EXTERN))
+            hg_hash_put(m->decls, n->name, n);
+        if (n->kind == ND_EXTERN_BLOCK)
+            for (size_t j = 0; j < n->kids.len; j++) {
+                HgNode *k = hg_node_kid(n, j);
+                if (k->name) hg_hash_put(m->decls, k->name, k);
+            }
+    }
+    (void)mg;
+}
+static char *rename_join(HgArena *a, const char *prefix, const char *name) {
+    SBuf b = {0};
+    sb_puts(&b, prefix);
+    sb_puts(&b, name);
+    char *out = hg_arena_strdup(a, b.buf);
+    free(b.buf);
+    return out;
+}
+/* rewrite one dotted name in module m; returns new name or NULL=keep */
+static char *merge_rewrite_name(Merge *mg, PkgModule *m, HgNode *node,
+                                const char *name, HgHash *imports) {
+    if (!name || !name[0]) return NULL;
+    /* own declaration */
+    const char *dot = strchr(name, '.');
+    char head[256];
+    size_t hl = dot ? (size_t)(dot - name) : strlen(name);
+    if (hl >= sizeof head) return NULL;
+    memcpy(head, name, hl);
+    head[hl] = 0;
+    if (!dot && hg_hash_get(m->decls, head)) {
+        HgNode *d = hg_hash_get(m->decls, head);
+        if (d->flags & HG_FLAG_EXTERN) return NULL; /* C symbol */
+        if (strcmp(head, "main") == 0 && m->is_entry) return NULL;
+        return rename_join(mg->arena, m->prefix, head);
+    }
+    if (dot && hg_hash_get(m->decls, head)) {
+        /* own Type.Variant */
+        HgNode *d = hg_hash_get(m->decls, head);
+        if (d->flags & HG_FLAG_EXTERN) return NULL;
+        SBuf b = {0};
+        sb_printf(&b, "%s%s", m->prefix, name);
+        char *out = hg_arena_strdup(mg->arena, b.buf);
+        free(b.buf);
+        return out;
+    }
+    /* imported module: alias.Decl[.Variant] */
+    PkgModule *target = imports ? hg_hash_get(imports, head) : NULL;
+    if (target && dot) {
+        const char *rest = dot + 1;
+        const char *dot2 = strchr(rest, '.');
+        char seg[256];
+        size_t sl = dot2 ? (size_t)(dot2 - rest) : strlen(rest);
+        if (sl >= sizeof seg) return NULL;
+        memcpy(seg, rest, sl);
+        seg[sl] = 0;
+        HgNode *d = hg_hash_get(target->decls, seg);
+        if (!d) {
+            hg_diag_add(mg->diags, "E0202", node->span,
+                        "模块 '%s' 没有声明 '%s'", target->mod_path, seg);
+            return NULL;
+        }
+        bool same_pkg = target->pkg == m->pkg;
+        bool vis = (d->flags & HG_FLAG_PUB) &&
+                   (same_pkg || !(d->flags & HG_FLAG_PUB_CRATE));
+        if (!vis && !(d->flags & HG_FLAG_EXTERN))
+            hg_diag_add(mg->diags, "E0202", node->span,
+                        "'%s.%s' 不是 pub 声明，不能跨模块引用（SPEC §10.1）",
+                        target->mod_path, seg);
+        if (d->flags & HG_FLAG_EXTERN) return NULL; /* C symbol name */
+        SBuf b = {0};
+        sb_printf(&b, "%s%s", target->prefix, rest);
+        char *out = hg_arena_strdup(mg->arena, b.buf);
+        free(b.buf);
+        return out;
+    }
+    return NULL;
+}
+static void merge_rewrite_node(Merge *mg, PkgModule *m, HgNode *n,
+                               HgHash *imports);
+static void merge_rewrite_kids(Merge *mg, PkgModule *m, HgNode *n,
+                               HgHash *imports) {
+    for (size_t i = 0; i < n->kids.len; i++)
+        merge_rewrite_node(mg, m, hg_node_kid(n, i), imports);
+}
+static void merge_rewrite_node(Merge *mg, PkgModule *m, HgNode *n,
+                               HgHash *imports) {
+    if (!n) return;
+    /* alias.decl field access -> renamed path */
+    if (n->kind == ND_FIELD_ACCESS && n->kids.len) {
+        HgNode *obj = hg_node_kid(n, 0);
+        if (obj->kind == ND_PATH && obj->name && !strchr(obj->name, '.')) {
+            PkgModule *target = imports ? hg_hash_get(imports, obj->name)
+                                        : NULL;
+            if (target && n->name && hg_hash_get(target->decls, n->name)) {
+                HgNode *d = hg_hash_get(target->decls, n->name);
+                bool same_pkg = target->pkg == m->pkg;
+                bool vis = (d->flags & HG_FLAG_PUB) &&
+                           (same_pkg || !(d->flags & HG_FLAG_PUB_CRATE));
+                if (!vis && !(d->flags & HG_FLAG_EXTERN))
+                    hg_diag_add(mg->diags, "E0202", n->span,
+                                "'%s.%s' 不是 pub 声明，不能跨模块引用（SPEC §10.1）",
+                                target->mod_path, n->name);
+                if (!(d->flags & HG_FLAG_EXTERN)) {
+                    n->kind = ND_PATH;
+                    n->name = rename_join(mg->arena, target->prefix, n->name);
+                    /* keep type-arg kids (generic call), drop obj */
+                    HgVec kept = {0};
+                    for (size_t i = 1; i < n->kids.len; i++)
+                        hg_vec_push(&kept, hg_node_kid(n, i));
+                    hg_vec_free(&n->kids);
+                    n->kids = kept;
+                    merge_rewrite_kids(mg, m, n, imports);
+                    return;
+                }
+            }
+        }
+    }
+    if ((n->kind == ND_PATH || n->kind == ND_STRUCT_LIT ||
+         n->kind == ND_TYPE) && n->name) {
+        /* type nodes named tuple/array/ptr/dyn/fn are structural */
+        bool structural = n->kind == ND_TYPE &&
+            (strcmp(n->name, "tuple") == 0 || strcmp(n->name, "array") == 0 ||
+             strcmp(n->name, "ptr") == 0 || strcmp(n->name, "dyn") == 0 ||
+             strcmp(n->name, "fn") == 0);
+        if (!structural) {
+            char *nn = merge_rewrite_name(mg, m, n, n->name, imports);
+            if (nn) n->name = nn;
+        }
+    } else if (n->kind == ND_PATTERN && n->name && n->aux &&
+               strcmp(n->aux, "variant") == 0) {
+        char *nn = merge_rewrite_name(mg, m, n, n->name, imports);
+        if (nn) n->name = nn;
+    } else if (n->kind == ND_IMPL && n->name) {
+        char *nn = merge_rewrite_name(mg, m, n, n->name, imports);
+        if (nn) n->name = nn;
+    }
+    merge_rewrite_kids(mg, m, n, imports);
+}
+/* process one module: resolve imports, rewrite refs, rename decls.
+   Returns merged kids (imports of known modules dropped, std kept). */
+static void merge_process_module(Merge *mg, PkgModule *m, HgVec *out_kids) {
+    HgHash *imports = hg_hash_new(); /* alias -> PkgModule* */
+    for (size_t i = 0; i < m->mod->kids.len; i++) {
+        HgNode *n = hg_node_kid(m->mod, i);
+        if (n->kind != ND_IMPORT || !n->name) continue;
+        if (strncmp(n->name, "std", 3) == 0) continue;
+        PkgModule *target = merge_find(mg, n->name);
+        if (!target) {
+            hg_diag_add(mg->diags, "E0901", n->span,
+                        "找不到模块 '%s'（包内模块路径或依赖名，SPEC §10.1）",
+                        n->name);
+            continue;
+        }
+        const char *alias = n->aux;
+        if (!alias) {
+            const char *dot = strrchr(n->name, '.');
+            alias = dot ? dot + 1 : n->name;
+        }
+        hg_hash_put(imports, hg_arena_strdup(mg->arena, alias), target);
+    }
+    for (size_t i = 0; i < m->mod->kids.len; i++) {
+        HgNode *n = hg_node_kid(m->mod, i);
+        if (n->kind == ND_IMPORT && n->name &&
+            strncmp(n->name, "std", 3) != 0)
+            continue; /* resolved import: drop */
+        merge_rewrite_node(mg, m, n, imports);
+        if (is_decl_kind(n->kind) && n->name &&
+            !(n->flags & HG_FLAG_EXTERN) &&
+            !(m->is_entry && strcmp(n->name, "main") == 0))
+            n->name = rename_join(mg->arena, m->prefix, n->name);
+        hg_vec_push(out_kids, n);
+    }
+    hg_hash_free(imports);
+}
+static char *mod_prefix(const char *kind, const char *mod_path) {
+    SBuf b = {0};
+    sb_printf(&b, "__%s_", kind);
+    for (const char *p = mod_path; *p; p++)
+        sb_putc(&b, (*p == '.' || *p == '-') ? '_' : *p);
+    sb_puts(&b, "__");
+    return b.buf;
+}
+/* add all modules of one package; entry only for root package */
+static bool merge_add_package(Merge *mg, Pkg *pkg, bool with_entry,
+                              const char *entry_rel, char **entry_file) {
+    StrList files = {0};
+    collect_files(pkg->root, "src", ".heng", &files);
+    qsort(files.items, files.n, sizeof *files.items, cmp_str);
+    /* determine entry: explicit, else src/main.heng, else src/lib.heng */
+    char entry_buf[1024] = "";
+    if (entry_rel) snprintf(entry_buf, sizeof entry_buf, "%s", entry_rel);
+    else {
+        char *p1 = path_join(pkg->root, "src/main.heng");
+        char *p2 = path_join(pkg->root, "src/lib.heng");
+        if (file_exists(p1)) snprintf(entry_buf, sizeof entry_buf, "src/main.heng");
+        else if (file_exists(p2)) snprintf(entry_buf, sizeof entry_buf, "src/lib.heng");
+        free(p1); free(p2);
+    }
+    if (!entry_buf[0]) {
+        fprintf(stderr, "heng pkg: package '%s' has no src/main.heng or "
+                        "src/lib.heng\n", pkg->name);
+        return false;
+    }
+    for (int i = 0; i < files.n; i++) {
+        const char *rel = files.items[i]; /* src/... */
+        bool is_entry_file = strcmp(rel, entry_buf) == 0;
+        if (is_entry_file && !with_entry && pkg->is_root_pkg) continue;
+        if (mg->nmods >= 512) {
+            fprintf(stderr, "heng pkg: too many modules\n");
+            return false;
+        }
+        PkgModule *m = &mg->mods[mg->nmods];
+        memset(m, 0, sizeof *m);
+        m->pkg = pkg;
+        m->file = path_join(pkg->root, rel);
+        m->is_entry = pkg->is_root_pkg && is_entry_file;
+        /* module path */
+        SBuf mp = {0};
+        if (is_entry_file) {
+            sb_puts(&mp, pkg->name);
+            for (char *p = mp.buf; *p; p++) if (*p == '-') *p = '_';
+        } else {
+            if (!pkg->is_root_pkg) {
+                sb_puts(&mp, pkg->name);
+                for (char *p = mp.buf; *p; p++) if (*p == '-') *p = '_';
+                sb_putc(&mp, '.');
+            }
+            const char *sub = rel + 4; /* skip src/ */
+            size_t sl = strlen(sub) - 5; /* strip .heng */
+            for (size_t q = 0; q < sl; q++)
+                sb_putc(&mp, sub[q] == '/' ? '.' : sub[q]);
+        }
+        m->mod_path = mp.buf;
+        m->prefix = m->is_entry ? xstrdup("__root__")
+                                : mod_prefix(pkg->is_root_pkg ? "mod" : "pkg",
+                                             m->mod_path);
+        if (m->is_entry && entry_file) *entry_file = xstrdup(m->file);
+        mg->nmods++;
+    }
+    for (int i = 0; i < files.n; i++) free(files.items[i]);
+    free(files.items);
+    return true;
+}
+/* parse all modules, merge into one ND_MODULE. Parse/merge diags go to
+   diags (already initialized with entry source). */
+static HgNode *merge_build(Merge *mg, const char *entry_file) {
+    for (int i = 0; i < mg->nmods; i++) {
+        PkgModule *m = &mg->mods[i];
+        size_t len;
+        char *src = hg_read_file(m->file, &len);
+        if (!src) {
+            fprintf(stderr, "heng pkg: cannot read %s\n", m->file);
+            return NULL;
+        }
+        m->mod = hg_parse(mg->arena, hg_arena_strdup(mg->arena, m->file),
+                          src, len, mg->diags);
+        free(src);
+        merge_collect_decls(mg, m);
+    }
+    HgNode *merged = hg_node_new(mg->arena, ND_MODULE,
+                                 (HgSpan){ entry_file, 1, 1, 1, 1 });
+    merged->name = (char *)entry_file;
+    /* deps first, then local modules, entry last */
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = 0; i < mg->nmods; i++) {
+            PkgModule *m = &mg->mods[i];
+            int cls = m->is_entry ? 2 : (m->pkg->is_root_pkg ? 1 : 0);
+            if (cls != pass) continue;
+            merge_process_module(mg, m, &merged->kids);
+        }
+    }
+    return merged;
+}
+
+
+/* --- pkg commands --- */
+typedef struct {
+    bool offline, locked;
+    const char *manifest_path;
+    const char *out;
+    bool backend_fast, lib;
+    const char *filter;
+    bool json, report_autofix;
+    int budget;
+    const char *rest[64];
+    int nrest;
+} PkgOpts;
+
+static int pkg_resolve_or_report(PkgOpts *o, Resolve *r, char **root_out) {
+    char *root = o->manifest_path ? xstrdup(o->manifest_path)
+                                  : find_pkg_root(NULL);
+    if (!root) {
+        fprintf(stderr, "heng pkg: no heng.toml found (run heng new or "
+                        "heng pkg init)\n");
+        return 2;
+    }
+    if (ends_with(root, "heng.toml")) {
+        char *slash = strrchr(root, '/');
+        if (slash && slash != root) *slash = 0;
+        else if (slash == root) root[1] = 0;
+        else { free(root); root = xstrdup("."); }
+    }
+    memset(r, 0, sizeof *r);
+    r->offline = o->offline;
+    if (!resolve_root(r, root)) {
+        fprintf(stderr, "heng pkg: %s\n", r->err);
+        free(root);
+        return 1;
+    }
+    *root_out = root;
+    return 0;
+}
+/* lock discipline: --locked errors on mismatch; otherwise rewrite */
+static int pkg_lock_gate(PkgOpts *o, Resolve *r) {
+    char detail[512] = "";
+    int st = lock_check(r, detail, sizeof detail);
+    if (st == 0) return 0;
+    if (o->locked) {
+        fprintf(stderr, "heng pkg: %s (--locked)\n",
+                st == 1 ? "heng.lock missing" : detail);
+        return 1;
+    }
+    if (!lock_write(r)) {
+        fprintf(stderr, "heng pkg: cannot write heng.lock\n");
+        return 2;
+    }
+    return 0;
+}
+
+static int pkg_build_like(PkgOpts *o, const char *cmd) {
+    Resolve r;
+    char *root = NULL;
+    int rc = pkg_resolve_or_report(o, &r, &root);
+    if (rc) return rc;
+    rc = pkg_lock_gate(o, &r);
+    if (rc) { resolve_free(&r); free(root); return rc; }
+    Pkg *rootpkg = &r.pkgs[0];
+    HgArena *arena = hg_arena_new();
+    HgDiags diags;
+    Merge mg = {0};
+    mg.arena = arena;
+    mg.diags = &diags;
+    mg.res = &r;
+    char *entry_file = NULL;
+    bool ok = true;
+    for (int i = 0; i < r.npkgs && ok; i++)
+        ok = merge_add_package(&mg, &r.pkgs[i], r.pkgs[i].is_root_pkg,
+                               r.pkgs[i].is_root_pkg ? rootpkg->man.entry
+                                                     : NULL,
+                               &entry_file);
+    if (!ok || !entry_file) {
+        resolve_free(&r); free(root); hg_arena_free(arena);
+        return 1;
+    }
+    size_t elen;
+    char *esrc = hg_read_file(entry_file, &elen);
+    hg_diags_init(&diags, arena, esrc ? esrc : "");
+    diags.main_file = entry_file;
+    HgNode *merged = merge_build(&mg, entry_file);
+    if (!merged) {
+        resolve_free(&r); free(root); free(esrc); hg_arena_free(arena);
+        return 1;
+    }
+    if (hg_diags_has_errors(&diags)) {
+        hg_diags_print_range(&diags, 0, o->json, o->report_autofix, stderr);
+        hg_vec_free(&diags.diags);
+        resolve_free(&r); free(root); free(esrc); hg_arena_free(arena);
+        return 1;
+    }
+    /* lint/doc/fmt over package files */
+    if (strcmp(cmd, "lint") == 0 || strcmp(cmd, "doc") == 0 ||
+        strcmp(cmd, "fmt") == 0) {
+        int frc = 0;
+        for (int i = 0; i < mg.nmods; i++) {
+            PkgModule *m = &mg.mods[i];
+            if (!m->pkg->is_root_pkg) continue;
+            if (strcmp(cmd, "lint") == 0) {
+                LintOpts lo = {0};
+                lo.budget = o->budget;
+                lo.max_unsafe = -1;
+                lo.json = o->json;
+                lo.report_autofix = o->report_autofix;
+                lo.strict = rootpkg->man.strict;
+                int x = lint_one(&lo, m->file);
+                if (x > frc) frc = x;
+            } else if (strcmp(cmd, "doc") == 0) {
+                DocOpts dop = {0};
+                dop.format = "md";
+                dop.priv = !m->is_entry;
+                char *text = NULL;
+                int x = doc_one(&dop, m->file, &text);
+                if (x > frc) frc = x;
+                if (text) { fputs(text, stdout); free(text); }
+            } else { /* fmt --check over root package */
+                size_t len;
+                char *src = hg_read_file(m->file, &len);
+                if (src) {
+                    char *fmt = hg_fmt_source(src, len);
+                    if (strcmp(fmt, src) != 0) {
+                        fprintf(stderr, "%s: not formatted\n", m->file);
+                        frc = 1;
+                    }
+                    free(fmt);
+                    free(src);
+                }
+            }
+        }
+        hg_vec_free(&diags.diags);
+        resolve_free(&r); free(root); free(esrc); hg_arena_free(arena);
+        return frc;
+    }
+    HgOpts ho = {0};
+    ho.cmd = cmd;
+    ho.file = entry_file;
+    ho.json = o->json;
+    ho.report_autofix = o->report_autofix;
+    ho.strict_ownership = rootpkg->man.strict;
+    ho.autofix_budget = o->budget;
+    ho.backend_fast = o->backend_fast;
+    ho.filter = o->filter;
+    ho.mod_override = merged;
+    bool is_lib = o->lib ||
+        (rootpkg->man.kind && strcmp(rootpkg->man.kind, "lib") == 0) ||
+        ends_with(entry_file, "src/lib.heng");
+    char out_buf[4096] = "";
+    if (strcmp(cmd, "build") == 0) {
+        if (o->out) snprintf(out_buf, sizeof out_buf, "%s", o->out);
+        else {
+            char *tdir = path_join(root, "target");
+            mkdir_p(tdir);
+            snprintf(out_buf, sizeof out_buf, "%s/%s%s", tdir,
+                     rootpkg->name, is_lib ? ".a" : "");
+            free(tdir);
+        }
+        ho.out = out_buf;
+        ho.lib = is_lib;
+    }
+    /* driver re-inits diags; merge diags were clean (checked above).
+       Free merge diag vec to avoid double ownership confusion. */
+    hg_vec_free(&diags.diags);
+    rc = hg_driver_execute(&ho);
+    if (rc == 0 && strcmp(cmd, "build") == 0)
+        printf("built %s\n", out_buf);
+    resolve_free(&r);
+    free(root);
+    free(esrc);
+    /* arena holds merged AST + module strings; entry_file is inside */
+    hg_arena_free(arena);
+    return rc;
+}
+
+static void pkg_tree_print(Resolve *r, Pkg *pkg, int depth, HgHash *seen) {
+    for (int i = 0; i < pkg->man.ndeps; i++) {
+        Pkg *d = resolve_find(r, pkg->man.deps[i].name);
+        for (int q = 0; q < depth; q++) printf("  ");
+        if (!d) {
+            printf("%s (unresolved)\n", pkg->man.deps[i].name);
+            continue;
+        }
+        bool dup = hg_hash_get(seen, d->name) != NULL;
+        printf("%s %s (%s)%s\n", d->name, d->version, d->source,
+               dup ? " (*)" : "");
+        if (!dup) {
+            hg_hash_put(seen, d->name, (void *)1);
+            pkg_tree_print(r, d, depth + 1, seen);
+        }
+    }
+}
+static bool copy_tree(const char *src, const char *dst) {
+    if (!mkdir_p(dst)) return false;
+    DIR *d = opendir(src);
+    if (!d) return false;
+    struct dirent *e;
+    bool ok = true;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        if (strcmp(e->d_name, "target") == 0 ||
+            strcmp(e->d_name, "vendor") == 0)
+            continue;
+        char *s = path_join(src, e->d_name);
+        char *t = path_join(dst, e->d_name);
+        struct stat st;
+        if (stat(s, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) ok = copy_tree(s, t) && ok;
+            else {
+                size_t len;
+                char *data = hg_read_file(s, &len);
+                if (data) {
+                    FILE *f = fopen(t, "wb");
+                    if (f) { fwrite(data, 1, len, f); fclose(f); }
+                    else ok = false;
+                    free(data);
+                } else ok = false;
+            }
+        }
+        free(s); free(t);
+    }
+    closedir(d);
+    return ok;
+}
+/* edit [dependencies] in heng.toml: set or remove one entry line */
+static int pkg_edit_dep(const char *root, const char *name,
+                        const char *value /* NULL=remove */) {
+    char *path = path_join(root, "heng.toml");
+    size_t len;
+    char *src = hg_read_file(path, &len);
+    if (!src) { free(path); return 2; }
+    SBuf out = {0};
+    bool in_deps = false, done = false, saw_deps = false;
+    char *copy = xstrdup(src);
+    char *save = NULL;
+    for (char *line = strtok_r(copy, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        char tmp[2048];
+        snprintf(tmp, sizeof tmp, "%s", line);
+        char *t = toml_trim(tmp);
+        if (t[0] == '[') {
+            if (in_deps && value && !done) {
+                sb_printf(&out, "%s = %s\n", name, value);
+                done = true;
+            }
+            in_deps = strcmp(t, "[dependencies]") == 0;
+            if (in_deps) saw_deps = true;
+            sb_printf(&out, "%s\n", line);
+            continue;
+        }
+        if (in_deps) {
+            char key[256] = "";
+            sscanf(t, "%255[^= ]", key);
+            if (strcmp(key, name) == 0) {
+                if (value && !done) {
+                    sb_printf(&out, "%s = %s\n", name, value);
+                    done = true;
+                }
+                continue; /* replaced or removed */
+            }
+        }
+        sb_printf(&out, "%s\n", line);
+    }
+    if (value && !done) {
+        if (!saw_deps) sb_puts(&out, "\n[dependencies]\n");
+        sb_printf(&out, "%s = %s\n", name, value);
+    }
+    bool ok = write_file(path, out.buf ? out.buf : "");
+    free(out.buf);
+    free(copy);
+    free(src);
+    free(path);
+    return ok ? 0 : 2;
+}
+
+static int pkg_main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr,
+            "usage: heng pkg <init|add|remove|list|tree|verify|fetch|"
+            "vendor|update|build|run|test|check|lint|doc|fmt> [flags]\n"
+            "flags: [--offline] [--locked] [--manifest-path=dir] "
+            "[--backend=fast] [-o out] [--filter=substr]\n");
+        return 2;
+    }
+    const char *cmd = argv[2];
+    PkgOpts o = {0};
+    o.budget = -1;
+    const char *add_path = NULL, *add_git = NULL, *add_rev = NULL,
+               *add_version = NULL;
+    bool init_lib = false;
+    for (int i = 3; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--offline") == 0) o.offline = true;
+        else if (strcmp(a, "--locked") == 0) o.locked = true;
+        else if (starts_with(a, "--manifest-path="))
+            o.manifest_path = a + 16;
+        else if (strcmp(a, "-o") == 0 && i + 1 < argc) o.out = argv[++i];
+        else if (strcmp(a, "--backend=fast") == 0) o.backend_fast = true;
+        else if (strcmp(a, "--backend=c") == 0) o.backend_fast = false;
+        else if (strcmp(a, "--lib") == 0) { o.lib = true; init_lib = true; }
+        else if (starts_with(a, "--filter=")) o.filter = a + 9;
+        else if (strcmp(a, "--diagnostics=json") == 0) o.json = true;
+        else if (strcmp(a, "--report-autofix") == 0) o.report_autofix = true;
+        else if (starts_with(a, "--autofix-budget="))
+            o.budget = atoi(a + 17);
+        else if (starts_with(a, "--path=")) add_path = a + 7;
+        else if (starts_with(a, "--git=")) add_git = a + 6;
+        else if (starts_with(a, "--rev=")) add_rev = a + 6;
+        else if (starts_with(a, "--branch=")) add_rev = a + 9;
+        else if (starts_with(a, "--tag=")) add_rev = a + 6;
+        else if (starts_with(a, "--version=")) add_version = a + 10;
+        else if (a[0] == '-') {
+            fprintf(stderr, "heng pkg: unknown flag %s\n", a);
+            return 2;
+        } else if (o.nrest < 64) o.rest[o.nrest++] = a;
+    }
+    if (strcmp(cmd, "init") == 0) {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof cwd)) return 2;
+        const char *base = strrchr(cwd, '/');
+        base = base ? base + 1 : cwd;
+        const char *name = o.nrest ? o.rest[0] : base;
+        if (!valid_pkg_name(name)) {
+            fprintf(stderr, "heng pkg init: bad package name '%s'\n", name);
+            return 2;
+        }
+        if (file_exists("heng.toml")) {
+            fprintf(stderr, "heng pkg init: heng.toml already exists\n");
+            return 2;
+        }
+        SBuf t = {0};
+        sb_printf(&t, "[package]\nname = \"%s\"\nversion = \"0.1.0\"\n"
+                      "edition = \"0.1\"\nstrict-ownership = false\n\n"
+                      "[dependencies]\n", name);
+        bool ok = write_file("heng.toml", t.buf);
+        free(t.buf);
+        const char *entry = init_lib ? "src/lib.heng" : "src/main.heng";
+        if (!file_exists(entry)) {
+            SBuf s = {0};
+            if (init_lib)
+                sb_printf(&s, "//! %s 库。\n\npub fn greet(name: String) -> String !alloc {\n"
+                              "    \"你好，{name}！\"\n}\n", name);
+            else
+                sb_puts(&s, "import std.io;\n\nfn main() !io {\n"
+                            "    io.println(\"你好，衡！\");\n}\n");
+            ok = write_file(entry, s.buf) && ok;
+            free(s.buf);
+        }
+        printf("initialized package '%s'\n", name);
+        return ok ? 0 : 2;
+    }
+    if (strcmp(cmd, "build") == 0 || strcmp(cmd, "run") == 0 ||
+        strcmp(cmd, "test") == 0 || strcmp(cmd, "check") == 0 ||
+        strcmp(cmd, "lint") == 0 || strcmp(cmd, "doc") == 0 ||
+        strcmp(cmd, "fmt") == 0)
+        return pkg_build_like(&o, cmd);
+    if (strcmp(cmd, "add") == 0) {
+        if (!o.nrest || (!add_path && !add_git)) {
+            fprintf(stderr, "usage: heng pkg add <name> --path=dir | "
+                            "--git=url [--rev=r] [--version=req]\n");
+            return 2;
+        }
+        char *root = o.manifest_path ? xstrdup(o.manifest_path)
+                                     : find_pkg_root(NULL);
+        if (!root) {
+            fprintf(stderr, "heng pkg: no heng.toml found\n");
+            return 2;
+        }
+        SBuf v = {0};
+        sb_puts(&v, "{ ");
+        if (add_path) sb_printf(&v, "path = \"%s\"", add_path);
+        if (add_git) sb_printf(&v, "git = \"%s\"", add_git);
+        if (add_rev) sb_printf(&v, ", rev = \"%s\"", add_rev);
+        if (add_version) sb_printf(&v, ", version = \"%s\"", add_version);
+        sb_puts(&v, " }");
+        int rc = pkg_edit_dep(root, o.rest[0], v.buf);
+        free(v.buf);
+        free(root);
+        if (rc) return rc;
+        /* resolve + lock (fetches git unless offline) */
+        Resolve r;
+        char *root2 = NULL;
+        rc = pkg_resolve_or_report(&o, &r, &root2);
+        if (rc) return rc;
+        rc = pkg_lock_gate(&o, &r);
+        if (rc == 0)
+            printf("added %s; heng.lock updated\n", o.rest[0]);
+        resolve_free(&r);
+        free(root2);
+        return rc;
+    }
+    if (strcmp(cmd, "remove") == 0) {
+        if (!o.nrest) {
+            fprintf(stderr, "usage: heng pkg remove <name>\n");
+            return 2;
+        }
+        char *root = o.manifest_path ? xstrdup(o.manifest_path)
+                                     : find_pkg_root(NULL);
+        if (!root) return 2;
+        int rc = pkg_edit_dep(root, o.rest[0], NULL);
+        free(root);
+        if (rc) return rc;
+        Resolve r;
+        char *root2 = NULL;
+        rc = pkg_resolve_or_report(&o, &r, &root2);
+        if (rc) return rc;
+        rc = pkg_lock_gate(&o, &r);
+        if (rc == 0) printf("removed %s; heng.lock updated\n", o.rest[0]);
+        resolve_free(&r);
+        free(root2);
+        return rc;
+    }
+    /* remaining commands need resolution */
+    Resolve r;
+    char *root = NULL;
+    int rc = pkg_resolve_or_report(&o, &r, &root);
+    if (rc) return rc;
+    if (strcmp(cmd, "list") == 0) {
+        for (int i = 0; i < r.npkgs; i++)
+            printf("%s %s (%s) sha256:%.12s\n", r.pkgs[i].name,
+                   r.pkgs[i].version, r.pkgs[i].source, r.pkgs[i].checksum);
+    } else if (strcmp(cmd, "tree") == 0) {
+        printf("%s %s\n", r.pkgs[0].name, r.pkgs[0].version);
+        HgHash *seen = hg_hash_new();
+        pkg_tree_print(&r, &r.pkgs[0], 1, seen);
+        hg_hash_free(seen);
+    } else if (strcmp(cmd, "verify") == 0) {
+        char detail[512] = "";
+        int st = lock_check(&r, detail, sizeof detail);
+        if (st == 1) {
+            fprintf(stderr, "heng pkg verify: heng.lock missing\n");
+            rc = 1;
+        } else if (st == 2) {
+            fprintf(stderr, "heng pkg verify: %s\n", detail);
+            rc = 1;
+        } else {
+            printf("verify ok: %d packages, lock + checksums match\n",
+                   r.npkgs);
+        }
+    } else if (strcmp(cmd, "fetch") == 0) {
+        rc = pkg_lock_gate(&o, &r);
+        if (rc == 0) printf("fetched %d packages\n", r.npkgs - 1);
+    } else if (strcmp(cmd, "update") == 0) {
+        if (!lock_write(&r)) rc = 2;
+        else printf("heng.lock updated (%d packages)\n", r.npkgs);
+    } else if (strcmp(cmd, "vendor") == 0) {
+        rc = pkg_lock_gate(&o, &r);
+        for (int i = 1; i < r.npkgs && rc == 0; i++) {
+            char *vd = path_join(root, "vendor");
+            char *dst = path_join(vd, r.pkgs[i].name);
+            free(vd);
+            if (strcmp(r.pkgs[i].root, dst) != 0 &&
+                !copy_tree(r.pkgs[i].root, dst)) {
+                fprintf(stderr, "heng pkg vendor: copy %s failed\n",
+                        r.pkgs[i].name);
+                rc = 2;
+            } else {
+                printf("vendored %s %s -> vendor/%s\n", r.pkgs[i].name,
+                       r.pkgs[i].version, r.pkgs[i].name);
+            }
+            free(dst);
+        }
+        /* lock sources now resolve via vendor/ on next resolve */
+        if (rc == 0) {
+            Resolve r2;
+            memset(&r2, 0, sizeof r2);
+            r2.offline = true;
+            if (resolve_root(&r2, root)) lock_write(&r2);
+            resolve_free(&r2);
+        }
+    } else {
+        fprintf(stderr, "heng pkg: unknown command '%s'\n", cmd);
+        rc = 2;
+    }
+    resolve_free(&r);
+    free(root);
+    return rc;
+}
+
 /* ---------- dispatch ---------- */
 
 bool hg_tools_is_cmd(const char *cmd) {
     return strcmp(cmd, "lint") == 0 || strcmp(cmd, "explain") == 0 ||
-           strcmp(cmd, "new") == 0 || strcmp(cmd, "doc") == 0;
+           strcmp(cmd, "new") == 0 || strcmp(cmd, "doc") == 0 ||
+           strcmp(cmd, "pkg") == 0;
 }
 int hg_tools_main(int argc, char **argv) {
     if (strcmp(argv[1], "lint") == 0) return lint_main(argc, argv);
     if (strcmp(argv[1], "explain") == 0) return explain_main(argc, argv);
     if (strcmp(argv[1], "new") == 0) return new_main(argc, argv);
     if (strcmp(argv[1], "doc") == 0) return doc_main(argc, argv);
+    if (strcmp(argv[1], "pkg") == 0) return pkg_main(argc, argv);
     return 2;
 }

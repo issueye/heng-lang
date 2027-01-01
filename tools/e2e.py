@@ -1416,6 +1416,90 @@ fn main() !io !alloc { io.println("before"); process.exit(3); }
               os.path.exists(os.path.join(outdir, "index.md")),
               f"rc={p.returncode} err={p.stderr[:200]!r}")
 
+    # M3-c batch3: pkg (SPEC 10.2) path deps, modules, lock, vendor, git
+    with tempfile.TemporaryDirectory() as td:
+        def write(rel, text):
+            p = os.path.join(td, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as fh: fh.write(text)
+        write("base/heng.toml", '[package]\nname = "base"\nversion = "1.2.0"\nedition = "0.1"\n[dependencies]\n')
+        write("base/src/lib.heng", 'pub fn shout(s: String) -> String !alloc { "{s}!" }\n')
+        write("greeter/heng.toml", '[package]\nname = "greeter"\nversion = "0.3.1"\nedition = "0.1"\n[dependencies]\nbase = { path = "../base", version = "^1.0" }\n')
+        write("greeter/src/lib.heng",
+              'import base;\npub struct Greeter { pub name: String }\n'
+              'impl Greeter { pub fn hello(self) -> String !alloc { base.shout("hi {self.name}") } }\n'
+              'pub fn make(name: String) -> Greeter !alloc { Greeter { name: name } }\n')
+        write("app/heng.toml", '[package]\nname = "app"\nversion = "0.1.0"\nedition = "0.1"\n[dependencies]\ngreeter = { path = "../greeter" }\n')
+        write("app/src/net/http.heng", 'pub fn status() -> i64 pure { 200 }\nfn internal() -> i64 { 1 }\n')
+        write("app/src/main.heng",
+              'import std.io;\nimport greeter;\nimport net.http;\n'
+              'fn main() !io !alloc { let g = greeter.make("heng");\n'
+              '    io.println(g.hello()); io.println("{http.status()}"); }\n'
+              'test "smoke" { assert(http.status() == 200); }\n')
+        app = os.path.join(td, "app")
+        def pkg(*args):
+            return subprocess.run([HENG, "pkg"] + list(args),
+                                  capture_output=True, text=True, cwd=app,
+                                  env=ENV, timeout=120)
+        p = pkg("tree")
+        check("pkg tree transitive", p.returncode == 0 and
+              "greeter 0.3.1" in p.stdout and "base 1.2.0" in p.stdout,
+              f"out={p.stdout!r} err={p.stderr[:200]!r}")
+        p = pkg("run")
+        check("pkg run modules+deps", p.returncode == 0 and
+              p.stdout == "hi heng!\n200\n",
+              f"rc={p.returncode} out={p.stdout!r} err={p.stderr[:300]!r}")
+        check("pkg lock written", os.path.exists(os.path.join(app, "heng.lock"))
+              and "sha256:" in open(os.path.join(app, "heng.lock")).read())
+        p = pkg("test")
+        check("pkg test", p.returncode == 0 and "1 passed" in p.stdout,
+              f"out={p.stdout!r} err={p.stderr[:200]!r}")
+        p = pkg("verify")
+        check("pkg verify", p.returncode == 0, f"err={p.stderr[:200]!r}")
+        # private cross-module reference rejected
+        write("app/src/main.heng",
+              'import net.http;\nfn main() { let x = http.internal(); }\n')
+        p = pkg("check")
+        check("pkg private cross-module E0202",
+              p.returncode == 1 and "E0202" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:200]!r}")
+        write("app/src/main.heng",
+              'import std.io;\nimport greeter;\nimport net.http;\n'
+              'fn main() !io !alloc { let g = greeter.make("heng");\n'
+              '    io.println(g.hello()); io.println("{http.status()}"); }\n')
+        # vendor + offline with sources removed
+        p = pkg("vendor")
+        check("pkg vendor", p.returncode == 0 and
+              os.path.isdir(os.path.join(app, "vendor", "greeter")),
+              f"err={p.stderr[:200]!r}")
+        os.rename(os.path.join(td, "greeter"), os.path.join(td, "greeter.bak"))
+        os.rename(os.path.join(td, "base"), os.path.join(td, "base.bak"))
+        p = pkg("run", "--offline")
+        check("pkg offline vendored run", p.returncode == 0 and
+              p.stdout == "hi heng!\n200\n",
+              f"rc={p.returncode} out={p.stdout!r} err={p.stderr[:300]!r}")
+        os.rename(os.path.join(td, "greeter.bak"), os.path.join(td, "greeter"))
+        os.rename(os.path.join(td, "base.bak"), os.path.join(td, "base"))
+        # checksum drift -> verify fails, update fixes
+        with open(os.path.join(td, "base/src/lib.heng"), "a") as fh:
+            fh.write("// drift\n")
+        p = pkg("verify")
+        check("pkg verify detects drift", p.returncode == 1,
+              f"rc={p.returncode}")
+        p = pkg("update")
+        p2 = pkg("verify")
+        check("pkg update relocks", p.returncode == 0 and p2.returncode == 0,
+              f"err={p.stderr[:200]!r} {p2.stderr[:200]!r}")
+        # version-only dep rejected (no registry v1)
+        write("app2/heng.toml", '[package]\nname = "app2"\nversion = "0.1.0"\nedition = "0.1"\n[dependencies]\nfoo = "1.0"\n')
+        write("app2/src/main.heng", "fn main() {}\n")
+        p = subprocess.run([HENG, "pkg", "check"], capture_output=True,
+                           text=True, cwd=os.path.join(td, "app2"),
+                           env=ENV, timeout=60)
+        check("pkg version-only dep no registry",
+              p.returncode != 0 and "no registry" in p.stderr,
+              f"rc={p.returncode} err={p.stderr[:200]!r}")
+
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")
         return 1

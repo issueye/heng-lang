@@ -487,7 +487,21 @@ static HgNode *parse_item(Parser *p) {
     if (is_kw(p, "import") || is_ident(p, "use")) {
         advance(p);
         item = node(p, ND_IMPORT, cur(p)->span); item->flags = flags;
-        item->name = parse_path_text(p);
+        /* module path: ident (.ident)*, all segments (SPEC \u00a710.1);
+           parse_path_text only joins Capitalized/std segments */
+        {
+            char buf[512];
+            snprintf(buf, sizeof buf, "%s", advance(p)->text);
+            while (is_punct(p, ".") &&
+                   (peekn(p, 1)->kind == TK_IDENT ||
+                    peekn(p, 1)->kind == TK_KEYWORD)) {
+                advance(p);
+                strncat(buf, ".", sizeof buf - strlen(buf) - 1);
+                strncat(buf, advance(p)->text,
+                        sizeof buf - strlen(buf) - 1);
+            }
+            item->name = hg_arena_strdup(p->arena, buf);
+        }
         if (eat_kw(p, "as")) item->aux = dup(p, advance(p)->text);
         eat_punct(p, ";");
     } else if (is_kw(p, "struct")) item = parse_struct(p, flags);
