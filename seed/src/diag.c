@@ -98,19 +98,14 @@ static void print_one_human(HgDiags *d, HgDiag *g, FILE *out) {
         /* line index built once: per-diag rescan from source start made
            --report-autofix / many-error output quadratic in file size */
         if (!d->line_starts) {
-            size_t cap = 1024, n = 0;
-            const char **starts = malloc(cap * sizeof *starts);
-            if (!starts) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
-            starts[n++] = d->source;
-            for (const char *p = d->source; *p; p++) {
-                if (*p != '\n') continue;
-                if (n == cap) {
-                    cap *= 2;
-                    starts = realloc(starts, cap * sizeof *starts);
-                    if (!starts) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
-                }
-                starts[n++] = p + 1;
-            }
+            size_t n = 1;
+            for (const char *p = d->source; *p; p++) if (*p == '\n') n++;
+            const char **starts =
+                hg_arena_alloc_raw(d->arena, n * sizeof *starts);
+            size_t i = 0;
+            starts[i++] = d->source;
+            for (const char *p = d->source; *p; p++)
+                if (*p == '\n') starts[i++] = p + 1;
             d->line_starts = starts;
             d->n_line_starts = n;
         }
