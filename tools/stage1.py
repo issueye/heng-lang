@@ -43,8 +43,9 @@ def amalgamate():
     return total
 
 
-def run(args, timeout=120):
-    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=ROOT)
+def run(args, timeout=120, env=None):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                       cwd=ROOT, env=env)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -63,7 +64,11 @@ def build():
     if diag:
         print("stage1: stage0 strict check warnings:", file=sys.stderr)
         print("\n".join(diag), file=sys.stderr)
-    rc, out, err = run([STAGE0, "build", "--strict-ownership", "-o", STAGE1_BIN, STAGE1_SRC])
+    # Generated C is several MB; -O2 takes minutes on small machines.
+    # HENG_CFLAGS is appended after -O2 by the seed driver, so -O0 wins.
+    env = dict(os.environ, HENG_CFLAGS="-O0")
+    rc, out, err = run([STAGE0, "build", "--strict-ownership", "-o", STAGE1_BIN, STAGE1_SRC],
+                       timeout=600, env=env)
     if rc != 0:
         print("stage1: stage0 build FAILED", file=sys.stderr)
         print(err[-4000:], file=sys.stderr)

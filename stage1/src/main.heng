@@ -104,7 +104,8 @@ fn main() !io !alloc {
     }
 }
 
-// M2-a 批2（parser）：check 跑词法+语法；check 批次在此接全流水线。
+// 全流水线（对齐 seed driver compile_front）：
+// parse -> std 合并 -> resolve -> check -> own-core，逐段短路。
 fn run_check(file: String, src: String, json: bool, strict: bool,
              dump_ast: bool, dump_tok: bool) -> i64 {
     if dump_tok {
@@ -114,13 +115,82 @@ fn run_check(file: String, src: String, json: bool, strict: bool,
     var ast = ast_new();
     var diags = diags_new();
     let mod_id = parse_into(ast, diags, file.copy(), src.copy());
+    var want_std = false;
+    for item in ast.kids(mod_id) {
+        if ast.kind(item) == ND_IMPORT {
+            let iname = ast.name(item);
+            if iname == "std.io" || iname == "std.fs" ||
+               iname == "std.time" || iname == "std.process" {
+                want_std = true;
+            }
+        }
+    }
+    if want_std && !diags.has_errors() {
+        merge_std(ast, diags, mod_id);
+    }
     if dump_ast {
         print_ast(ast, mod_id, 0);
     }
-    if json {
-        print_diags_json(diags);
-    } else {
-        print_diags_human(diags, file, src);
+    var checker = checker_new(ast, diags, strict, file.copy());
+    if !checker.diags.has_errors() {
+        checker.resolve_module(mod_id);
+        if !checker.diags.has_errors() {
+            checker.check_module(mod_id);
+        }
+        if !checker.diags.has_errors() {
+            checker.own_analyze_module(mod_id);
+        }
     }
-    if diags.has_errors() { 1 } else { 0 }
+    if json {
+        print_diags_json(checker.diags);
+    } else {
+        print_diags_human(checker.diags, file, src);
+    }
+    if checker.diags.has_errors() { 1 } else { 0 }
+}
+
+// std Heng 层合并：候选目录与 seed 一致（HENG_LIB_DIR 无 S0 环境变量
+// API，未覆盖，见 docs/STAGE1.md）；fs/io/time/process 非 import 项
+// 置于主 module 之前。
+fn merge_std(mut ast: Ast, mut diags: Diags, mod_id: i64) {
+    let candidates = ["lib/std", "../lib/std", "seed/../lib/std"];
+    var lib_dir = "";
+    for cand in candidates {
+        let probe = "{cand}/io.heng";
+        if fs.exists(probe) {
+            lib_dir = cand;
+            break;
+        }
+    }
+    if lib_dir.is_empty() {
+        let n = ast.nodes[mod_id as usize];
+        diags.add("E0901".copy(), n.file.copy(), n.line, n.col,
+                  n.end_line, n.end_col,
+                  "找不到 std 源码层 lib/std（设置 HENG_LIB_DIR）".copy());
+        return;
+    }
+    let names = ["fs.heng", "io.heng", "time.heng", "process.heng"];
+    var merged: List<i64> = [];
+    for name in names {
+        let path = "{lib_dir}/{name}";
+        var lsrc = "";
+        var ok = true;
+        match fs.read_to_string(path.copy()) {
+            Ok(text) => { lsrc = text; }
+            Err(e) => { ok = false; }
+        }
+        if !ok {
+            continue;
+        }
+        let lmod = parse_into(ast, diags, path.copy(), lsrc.copy());
+        for item in ast.kids(lmod) {
+            if ast.kind(item) != ND_IMPORT {
+                merged.push(item);
+            }
+        }
+    }
+    for item in ast.kids(mod_id) {
+        merged.push(item);
+    }
+    ast.nodes[mod_id as usize].kids = merged;
 }

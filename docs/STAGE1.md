@@ -3,9 +3,11 @@
 以 S0 Heng 重写编译器前端 lexer/parser/check，由 stage0 编译产出，
 严格模式（`--strict-ownership`）开启。
 
-进度：批1 lexer、批2 parser 已落地（check 批次进行中）。验收：stage1 `check` examples
-全集通过，且 examples+conformance 诊断码（退出码 + error 码序列）
-与 stage0 一致（`tools/stage1.py compare`）。
+进度：批1 lexer、批2 parser、批3 check 已落地，M2-a 验收通过：
+stage1 `check` examples 全集通过，examples+conformance 共 60 例
+诊断（退出码 + error 码序列，默认与 `--strict-ownership` 两模式）
+与 stage0 逐例一致，warning 码亦一致（`tools/stage1.py compare`）；
+stage1 自检拼接源码 `build/stage1.heng`（8857 行）双模式 rc=0。
 
 ## 结构
 
@@ -35,18 +37,24 @@ seed 的 lexer.c/parser.c/check.c/own.c。std 源码层合并与 stage0
 ## 覆盖与未覆盖（明示）
 
 覆盖：词法全集、语法全集（EBNF 产生式与泛型 `<>` 消歧、旧 `[]`
-泛型 E0300、条件位 struct-lit E0300）、名称解析 E0202、类型检查
-核心（推断/兼容/泛型统一与约束 E0206/孤儿 E0207/穷尽 E0205）、
-效应（pub 标注与 io/pure E0601）、unsafe/FFI 边界（E0701/E0703/
-E0704、W0702）、所有权核心（资源 use-after-take E0501、非 Send
-跨任务/channel E0406、Span 字段 E0401、引用类型 E0403、直接自包含
-E0405、static E0402）。
+泛型 E0300、条件位 struct-lit E0300）、名称解析 E0202/E0901、类型
+检查核心（推断/兼容/泛型统一与约束 E0206/孤儿 E0207/穷尽 E0205/
+`?` E0304/非法 `as` E0303、内置方法与模块函数表、std 合并）、效应
+（pub 标注与 io/pure E0601）、unsafe/FFI 边界（E0701/E0703/E0704、
+W0702）、所有权核心（资源 use-after-take E0501、逃逸捕获 E0404、
+非 Send 跨任务/channel E0406、两 mut 同位 E0503、Span 字段 E0401、
+引用类型 E0403、直接/互自包含 E0405、static E0402；档②主要触发点
+默认 W0501、严格模式转对应错误码，含函数级 `#[strict]`）。
 
 未覆盖（M2-b own/autofix/codegen 移植时补）：
-- 自动化解报告（`--report-autofix`、autofix 记录、W0501 档②警告）
-  与严格模式档②转报错的完整场景表；stage1 check 只保证档③报错码。
-- own 全量流分析（别名/借用冲突/部分移动等档①②判定不影响
-  check 通过与否的部分）。
+- 自动化解报告（`--report-autofix`、autofix 记录与计数摘要、
+  `--autofix-budget` E0508）；档①自动修不记录，档②只报
+  W0501/严格错误码、不出报告。
+- own 全量流分析的长尾：A6 递归装箱报告、纯读求值重排标注、
+  闭包计划（capture plan/dict）生成、codegen 所需的全部标注；
+  check 诊断口径已覆盖语料与自检源码。
+- `HENG_LIB_DIR` 环境变量（S0 无环境变量 API）：std 合并只查
+  相对候选目录，异地运行时需在仓库根或其子目录执行。
 - `\u{...}`/`\xNN`（≥128）解码值近似为 `�`：stage0 无
   i64→char 转换（E0303）、Bytes.push 代码生成损坏，S0 内无
   码点构造 char 的路径；不影响诊断码，影响字符串字面量内容保真。
@@ -63,3 +71,8 @@ E0405、static E0402）。
   存储参数用 `take` 或 `.copy()`。
 - 元组返回结构体类型代码生成不完整类型：用结果结构体。
 - 字符串字面量含 `\0` 被截断：ASCII 表 1..127 + 0 特判。
+- 尾部裸 `-1`/`[]` 会被解析成二元/索引续接：用 `return -1;` 或
+  先绑定变量。
+- `Map.insert` 返回 Option，作块尾值会污染分支类型：`let _ =`。
+- 生成 C 约 4.8MB，`-O2` 编译数分钟：`tools/stage1.py build`
+  经 `HENG_CFLAGS=-O0` 构建（约 10 秒）。

@@ -180,6 +180,14 @@ impl Ast {
         self.nodes[id as usize].aux.copy()
     }
 
+    fn doc(self, id: i64) -> String {
+        self.nodes[id as usize].doc.copy()
+    }
+
+    fn ty(self, id: i64) -> String {
+        self.nodes[id as usize].ty.copy()
+    }
+
     fn flags(self, id: i64) -> i64 {
         self.nodes[id as usize].flags
     }

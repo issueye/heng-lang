@@ -14,7 +14,7 @@
 | M1-S8 | FFI/unsafe/extern/emit-header；`test` 子命令；诊断 JSON 补齐；examples/08 运行（已完成，含泛型 `<>` 整仓替换；未做项见 FFI.md） | conformance 45/45；08 输出符预期；FFI 双向 e2e |
 | M1-S9 | 速度校准：check 吞吐基准（合成语料生成器入仓+examples 放大）、hello 体积（已完成，报告见 docs/BENCH.md：mixed/examples check 与动态 hello 达量级；泛型极端密度、转译 C 冷编译、glibc 静态 hello 未达并记录原因） | 达 SPEC §13 量级或如实报告差距与原因 |
 | M1 收口 | 已完成（2027-01-01，四批本地提交）：S7 残留 RwLock/Atomic/守卫；Windows 运行时垫片（hg_os.h 双实现，win-check 语法核对为限、真机未验，见 WINDOWS.md）；std 冻结面 §12.3 逐签名补齐（STD-AUDIT）；fmt 定版（DECISIONS §13） | conformance 52/52；fmt 全语料往返幂等 |
-| M2-a stage1 骨架 | 用 S0 以 Heng 重写编译器前端（lexer/parser/check），stage0 编译产出；严格模式开 | stage1 能 check examples 全集，诊断码与 stage0 一致 |
+| M2-a stage1 骨架 ✅ | 用 S0 以 Heng 重写编译器前端（lexer/parser/check），stage0 编译产出；严格模式开 | 已验收：stage1 check examples 全集通过，examples+conformance 60 例诊断码与 stage0 默认/严格双模式一致，自检源码双模式 rc=0（docs/STAGE1.md） |
 | M2-b stage1 全量 | own/autofix/codegen-C 移植；接口文件（§10.3）+ 增量缓存（模块哈希）；bindgen 子集；`select` | stage0 编译 stage1 成功；stage1 编译 examples+conformance 全过；增量目标实测报告 |
 | M3-a fixpoint | stage1 自编译 hengc2/hengc3 字节一致（发布后端、确定性构建） | fixpoint CI 式脚本绿；conformance 全过 |
 | M3-b 快速后端 | QBE 式 SSA 直出机器码 x86-64/aarch64 + 增量链接；双后端 conformance 双跑 | 双跑一致；开发冷编译达 §13 量级或如实报告 |

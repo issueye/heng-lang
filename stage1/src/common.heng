@@ -47,6 +47,11 @@ impl Diags {
         });
     }
 
+    mut fn add_warning(self, take code: String, take file: String,
+                       line: i64, col: i64, take message: String) {
+        self.add_fix(code, file, line, col, line, col, message, "");
+    }
+
     mut fn extend(self, take other: Diags) {
         for d in other.items {
             self.items.push(d.copy());
