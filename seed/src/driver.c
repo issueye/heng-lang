@@ -356,12 +356,22 @@ int hg_driver_main(int argc, char **argv) {
         /* Poll mtime+size; rerun check on change (DESIGN \u00a79.1
            check --watch). --watch-max caps runs for scripts/tests. */
         int runs = 0, rc = 0;
-        long last_mtime = -1, last_size = -1;
+        long long last_mtime = -1;
+        long last_size = -1;
         for (;;) {
             struct stat st;
-            long mt = -1, sz = -1;
+            long long mt = -1;
+            long sz = -1;
             if (stat(o.file, &st) == 0) {
-                mt = (long)st.st_mtime;
+                /* Nanosecond mtime: second granularity misses
+                   same-second same-size edits. */
+#if defined(__APPLE__)
+                mt = (long long)st.st_mtimespec.tv_sec * 1000000000LL +
+                     st.st_mtimespec.tv_nsec;
+#else
+                mt = (long long)st.st_mtim.tv_sec * 1000000000LL +
+                     st.st_mtim.tv_nsec;
+#endif
                 sz = (long)st.st_size;
             }
             if (runs == 0 || mt != last_mtime || sz != last_size) {

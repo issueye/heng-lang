@@ -1361,11 +1361,24 @@ fn main() !io !alloc { io.println("before"); process.exit(3); }
                                  "--watch-interval-ms=50", wf],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, cwd=td, env=ENV)
-        import time as _time
-        _time.sleep(0.6)
+        # Wait for check #1 before editing: a fixed sleep races slow
+        # runner startup (edit lands before the first check, so no
+        # change is ever observed and check #2 never runs).
+        import select as _select, time as _time
+        werr = ""
+        deadline = _time.time() + 20
+        while "watch: check #1" not in werr and _time.time() < deadline:
+            r, _, _ = _select.select([proc.stderr], [], [], 0.1)
+            if r:
+                chunk = os.read(proc.stderr.fileno(), 4096).decode(
+                    "utf-8", "replace")
+                if not chunk:
+                    break
+                werr += chunk
         with open(wf, "w") as fh: fh.write("fn main() { let x = 1; }\n")
         try:
-            _, werr = proc.communicate(timeout=20)
+            _, rest = proc.communicate(timeout=20)
+            werr += rest or ""
             check("check --watch reruns on change",
                   proc.returncode == 0 and "watch: check #2" in werr,
                   f"rc={proc.returncode} err={werr[:200]!r}")
