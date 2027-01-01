@@ -68,7 +68,7 @@ hg_word hg_fast_list_is_empty(hg_word l);
 void hg_fast_list_push(hg_word *place, hg_word elem); /* takes ownership */
 hg_word hg_fast_list_elem_ptr(hg_word l, hg_word i,
                               const char *file, hg_word line, hg_word col);
-hg_word hg_fast_list_get_opt(hg_word l, hg_word i, hg_word *out); /* cloned elem */
+hg_word hg_fast_list_get_opt(hg_word l, hg_word i, hg_word *out); /* borrowed elem */
 void hg_fast_list_sort(hg_word *place, hg_word cmp_fn, hg_word ctx);
 hg_word hg_fast_list_remove_at(hg_word *place, hg_word i,
                                const char *file, hg_word line, hg_word col);
@@ -100,7 +100,8 @@ hg_word hg_fast_map_get(hg_word m, hg_word key, hg_word eq_fn, hg_word ctx,
                         hg_word val_clone_fn, hg_word clone_ctx,
                         hg_word *out); /* 1 = Some, cloned value */
 hg_word hg_fast_map_remove(hg_word *place, hg_word key, hg_word eq_fn,
-                           hg_word ctx, hg_word *out); /* 1 = Some, owned */
+                           hg_word ctx, hg_word key_drop_fn,
+                           hg_word *out); /* 1 = Some, owned */
 hg_word hg_fast_map_contains(hg_word m, hg_word key, hg_word eq_fn, hg_word ctx);
 hg_word hg_fast_set_insert(hg_word *place, hg_word elem, hg_word eq_fn,
                            hg_word ctx, hg_word drop_fn); /* 1 = changed */

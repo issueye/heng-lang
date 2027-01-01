@@ -16,7 +16,25 @@ TEST_SRC := $(wildcard seed/tests/test_*.c)
 TEST_BIN := $(patsubst seed/tests/%.c,build/tests/%,$(TEST_SRC))
 LIB_OBJ := $(filter-out build/obj/main.o,$(OBJ))
 
-all: build/heng
+all: build/heng build/fast-rt/x86_64/heng_rt.o build/fast-rt/x86_64/heng_fast_rt.o
+
+# M3-b fast-backend runtime objects: precompiled, function sections,
+# local-exec TLS; statically linked into fast executables by the SSA
+# linker (seed/src/ssa_link.c). Not linked into the compiler itself.
+FAST_RT_FLAGS := -O2 -fPIC -ffunction-sections -fdata-sections \
+	-ftls-model=local-exec -fno-asynchronous-unwind-tables \
+	-fno-unwind-tables
+build/fast-rt/x86_64/%.o: seed/runtime/%.c seed/runtime/heng_rt.h seed/runtime/heng_fast_rt.h
+	@mkdir -p build/fast-rt/x86_64
+	$(CC) $(STD) $(FAST_RT_FLAGS) -Wall -Wextra -Werror $(CPPFLAGS) -c $< -o $@
+
+# aarch64 runtime objects via clang cross-compile (cross-link verify
+# only; no qemu on this machine, see docs/FAST-BACKEND.md)
+fast-rt-aarch64: build/fast-rt/aarch64/heng_rt.o build/fast-rt/aarch64/heng_fast_rt.o
+build/fast-rt/aarch64/%.o: seed/runtime/%.c seed/runtime/heng_rt.h seed/runtime/heng_fast_rt.h
+	@mkdir -p build/fast-rt/aarch64
+	clang --target=aarch64-linux-gnu $(STD) $(FAST_RT_FLAGS) -Wall -Wextra -Werror $(CPPFLAGS) -c $< -o $@
+.PHONY: fast-rt-aarch64
 
 build/heng: $(OBJ)
 	@mkdir -p build

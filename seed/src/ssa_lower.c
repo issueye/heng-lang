@@ -1258,7 +1258,7 @@ static void gen_synth_clone_drop(FnCtx *c, const char *kind, const char *ty) {
             k_jnz(c, is, body->id);
             start_block(c, next);
             if (i == nv - 1) k_jmp(c, join->id);
-            start_block(c, body);
+            switch_block(c, body);
             int src = load_slot(c, is_clone ? 1 : res_slot);
             if (is_clone) {
                 int box = load_slot(c, res_slot);
@@ -1274,7 +1274,7 @@ static void gen_synth_clone_drop(FnCtx *c, const char *kind, const char *ty) {
                 }
             }
             k_jmp(c, join->id);
-            if (i < nv - 1) start_block(c, next);
+            if (i < nv - 1) switch_block(c, next);
         }
         start_block(c, join);
         if (is_clone) result = load_slot(c, res_slot);
@@ -1389,7 +1389,7 @@ static void gen_synth_cmp_eq(FnCtx *c, const char *kind, const char *ty) {
             k_jnz(c, is, body->id);
             start_block(c, next);
             if (i == nv - 1) k_jmp(c, done->id);
-            start_block(c, body);
+            switch_block(c, body);
             for (int f = 0; f < vars[i].nfields; f++) {
                 int aa = load_slot(c, 1), bb = load_slot(c, 2);
                 int fa = k_load(c, aa, (f + 1) * 8);
@@ -1407,7 +1407,7 @@ static void gen_synth_cmp_eq(FnCtx *c, const char *kind, const char *ty) {
                 }
             }
             k_jmp(c, done->id);
-            if (i < nv - 1) start_block(c, next);
+            if (i < nv - 1) switch_block(c, next);
         }
     } else if (strcmp(base, "SendError") == 0 || strcmp(base, "Boxed") == 0) {
         char inner[256] = "i64"; ty_arg(ty, 0, inner, sizeof inner);
@@ -1491,7 +1491,7 @@ static void gen_synth_hash(FnCtx *c, const char *ty) {
             k_jnz(c, k_bin(c, SSA_EQ, t, k_const(c, i)), body->id);
             start_block(c, next);
             if (i == nv - 1) k_jmp(c, done->id);
-            start_block(c, body);
+            switch_block(c, body);
             for (int f = 0; f < vars[i].nfields; f++) {
                 int vv = load_slot(c, 1);
                 int fv = k_load(c, vv, (f + 1) * 8);
@@ -1501,7 +1501,7 @@ static void gen_synth_hash(FnCtx *c, const char *ty) {
                                                (int[]){cur2, h}, 2));
             }
             k_jmp(c, done->id);
-            if (i < nv - 1) start_block(c, next);
+            if (i < nv - 1) switch_block(c, next);
         }
         start_block(c, done);
     } else if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
@@ -1546,10 +1546,10 @@ static void gen_synth_display(FnCtx *c, const char *kind, const char *ty) {
                     store_slot(c, res_slot, str_lit_box(c, "Equal"));
                     k_jmp(c, done->id);
                 }
-                start_block(c, body);
+                switch_block(c, body);
                 store_slot(c, res_slot, str_lit_box(c, names[i]));
                 k_jmp(c, done->id);
-                if (i < 2) start_block(c, next);
+                if (i < 2) switch_block(c, next);
             }
             start_block(c, done);
             store_slot(c, c->ret_slot, load_slot(c, res_slot));
@@ -1705,7 +1705,7 @@ static void gen_synth_display(FnCtx *c, const char *kind, const char *ty) {
                 store_slot(c, res_slot, str_lit_box(c, base));
                 k_jmp(c, done->id);
             }
-            start_block(c, body);
+            switch_block(c, body);
             if (vars[i].nfields == 0) {
                 store_slot(c, res_slot, str_lit_box(c, vars[i].name));
             } else {
@@ -1731,7 +1731,7 @@ static void gen_synth_display(FnCtx *c, const char *kind, const char *ty) {
                 store_slot(c, res_slot, cur);
             }
             k_jmp(c, done->id);
-            if (i < nv - 1) start_block(c, next);
+            if (i < nv - 1) switch_block(c, next);
         }
         start_block(c, done);
         store_slot(c, c->ret_slot, load_slot(c, res_slot));
@@ -2035,7 +2035,10 @@ static void bind_pattern(FnCtx *c, HgNode *pat, int src_slot,
     if (!pat) return;
     const char *aux = pat->aux ? pat->aux : "";
     if (strcmp(aux, "binding") == 0) {
-        if (strcmp(pat->name, "_") == 0) return;
+        if (strcmp(pat->name, "_") == 0) {
+            if (src_owned) drop_value(c, ty, load_slot(c, src_slot));
+            return;
+        }
         Binding *b = push_binding(c, pat->name, ty, 0, is_var);
         int v = load_slot(c, src_slot);
         if (!src_owned) v = clone_value(c, ty, v);
@@ -2044,8 +2047,11 @@ static void bind_pattern(FnCtx *c, HgNode *pat, int src_slot,
         return;
     }
     if (strcmp(aux, "wildcard") == 0 || strcmp(aux, "literal") == 0 ||
-        strcmp(aux, "..") == 0 || strcmp(aux, "..=") == 0)
+        strcmp(aux, "..") == 0 || strcmp(aux, "..=") == 0) {
+        if (src_owned && strcmp(aux, "wildcard") == 0)
+            drop_value(c, ty, load_slot(c, src_slot));
         return;
+    }
     if (strcmp(aux, "tuple") == 0) {
         char elems[16][256];
         int n = ty_tuple_elems(ty, elems, 16);
@@ -2163,6 +2169,19 @@ static void bind_pattern(FnCtx *c, HgNode *pat, int src_slot,
 
 /* emit test: jump to fail block when pattern does not match.
    src value word is in src_slot. Does not bind. */
+static int32_t utf8_first_cp(const char *s) {
+    const uint8_t *p = (const uint8_t *)s;
+    if (!p[0]) return -1;
+    if (p[0] < 0x80) return p[0];
+    if ((p[0] & 0xE0) == 0xC0 && p[1])
+        return ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+    if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+        return ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+    if ((p[0] & 0xF8) == 0xF0 && p[1] && p[2] && p[3])
+        return ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) |
+               ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+    return -1;
+}
 static void test_pattern(FnCtx *c, HgNode *pat, int src_slot,
                          const char *ty, SsaBlock *fail) {
     Lower *lo = c->lo;
@@ -2174,10 +2193,9 @@ static void test_pattern(FnCtx *c, HgNode *pat, int src_slot,
         strcmp(aux, "..=") == 0) {
         int v = load_slot(c, src_slot);
         if (strcmp(ty, "String") == 0 || strcmp(ty, "Bytes") == 0) {
-            /* literal text includes quotes in token text */
+            /* token text is the decoded string content */
             const char *txt = pat->name;
             size_t len = strlen(txt);
-            if (len >= 2 && txt[0] == '"') { txt++; len -= 2; }
             int lit = k_call(c, "hg_fast_string_from_parts", -1,
                              (int[]){k_addr_sym(c, str_data(lo, txt, len)),
                                      k_const(c, (int64_t)len)}, 2);
@@ -2191,20 +2209,22 @@ static void test_pattern(FnCtx *c, HgNode *pat, int src_slot,
         int64_t lit = strtoll(pat->name, NULL, 0);
         if (strcmp(pat->name, "true") == 0) lit = 1;
         if (strcmp(pat->name, "false") == 0) lit = 0;
-        if (pat->name[0] == '\'') {
-            /* char literal token text */
-            const char *p = pat->name + 1;
-            if (*p == '\\') {
-                p++;
-                lit = *p == 'n' ? '\n' : *p == 't' ? '\t' :
-                      *p == 'r' ? '\r' : *p == '0' ? 0 : *p;
-            } else {
-                lit = (unsigned char)*p;
-            }
+        if (strcmp(ty, "char") == 0) {
+            /* token text is the decoded char (UTF-8) */
+            int32_t cp = utf8_first_cp(pat->name);
+            lit = cp < 0 ? 0 : cp;
         }
         if (strcmp(aux, "literal") == 0) {
+            int64_t fbits = 0;
+            if (is_float_ty(ty)) {
+                double d = strtod(pat->name, NULL);
+                if (strcmp(ty, "f32") == 0) {
+                    float f = (float)d;
+                    uint32_t u; memcpy(&u, &f, 4); fbits = u;
+                } else memcpy(&fbits, &d, 8);
+            }
             int eq = is_float_ty(ty)
-                ? k_bin(c, SSA_FEQ, v, k_const(c, 0))
+                ? k_bin(c, SSA_FEQ, v, k_const(c, fbits))
                 : k_bin(c, SSA_EQ, v, k_const(c, lit));
             SsaBlock *ok = new_block(c);
             k_jz(c, eq, fail->id);
@@ -2392,7 +2412,8 @@ static Place place_of(FnCtx *c, HgNode *n) {
             const char *ety = idx < ne
                 ? hg_arena_strdup(lo->arena, elems[idx]) : "?";
             if (op.ok) {
-                p.addr = k_bin(c, SSA_ADD, op.addr, k_const(c, idx * 8));
+                int box = k_load(c, op.addr, 0);
+                p.addr = k_bin(c, SSA_ADD, box, k_const(c, idx * 8));
                 p.ty = ety; p.root = op.root;
                 p.owned_place = op.owned_place; p.ok = true;
                 return p;
@@ -2421,7 +2442,8 @@ static Place place_of(FnCtx *c, HgNode *n) {
             if (idx < 0) return p;
             Val v = lower_expr(c, obj, NULL);
             int data = k_call(c, "hg_shared_data", -1, (int[]){v.reg}, 1);
-            p.addr = k_bin(c, SSA_ADD, data, k_const(c, idx * 8));
+            int box = k_load(c, data, 0); /* data holds the inner word */
+            p.addr = k_bin(c, SSA_ADD, box, k_const(c, idx * 8));
             p.ty = fty; p.ok = true; p.owned_place = true;
             return p;
         }
@@ -2435,9 +2457,25 @@ static Place place_of(FnCtx *c, HgNode *n) {
             if (idx < 0) return p;
             Val v = lower_expr(c, obj, NULL);
             int data = k_call(c, "hg_guard_data", -1, (int[]){v.reg}, 1);
-            p.addr = k_bin(c, SSA_ADD, data, k_const(c, idx * 8));
+            int box = k_load(c, data, 0);
+            p.addr = k_bin(c, SSA_ADD, box, k_const(c, idx * 8));
             p.ty = fty; p.ok = true; p.owned_place = true;
             return p;
+        }
+        /* (*p).field on a repr(C) pointee: C layout, no box load */
+        if (obj->kind == ND_UNARY && strcmp(obj->name, "*") == 0) {
+            HgNode *inner = hg_node_kid(obj, 0);
+            const char *ity = inner->ty ? inner->ty : "?";
+            if (ity[0] == '*') {
+                const char *fty = "?";
+                int off = c_field_offset(lo, ity + 1, field, &fty);
+                if (off >= 0) {
+                    Place op = place_of(c, obj);
+                    p.addr = k_bin(c, SSA_ADD, op.addr, k_const(c, off));
+                    p.ty = fty; p.ok = true; p.owned_place = false;
+                    return p;
+                }
+            }
         }
         /* plain struct field */
         {
@@ -2609,8 +2647,9 @@ static void emit_return(FnCtx *c, Val v) {
             k_call(c, "hg_cell_unlock", -1, (int[]){cell}, 1);
         }
     }
+    int rv = load_slot(c, c->ret_slot);
     SsaInstr *in = emit(c, SSA_RET);
-    in->a = load_slot(c, c->ret_slot);
+    in->a = rv;
     c->terminated = true;
     (void)exitb;
 }
@@ -2783,7 +2822,8 @@ static Val lower_expr(FnCtx *c, HgNode *n, const char *expected) {
                        (int[]){load_slot(c, vslot)}, 1);
                 int data = k_call(c, "hg_shared_data", -1,
                                   (int[]){load_slot(c, vslot)}, 1);
-                int fv = k_load(c, data, idx * 8);
+                int box = k_load(c, data, 0);
+                int fv = k_load(c, box, idx * 8);
                 int cloned = clone_value(c, fty, fv);
                 int cslot = alloc_slot(c);
                 store_slot(c, cslot, cloned);
@@ -2930,7 +2970,9 @@ static Val lower_expr(FnCtx *c, HgNode *n, const char *expected) {
         Val v = lower_expr(c, operand, NULL);
         if (strcmp(n->name, "-") == 0) {
             if (is_float_ty(v.ty)) {
-                int r = emit_dst(c, SSA_FNEG, v.reg, -1, 0);
+                int r = strcmp(v.ty, "f32") == 0
+                    ? k_bin(c, SSA_XOR, v.reg, k_const(c, 0x80000000LL))
+                    : emit_dst(c, SSA_FNEG, v.reg, -1, 0);
                 discard_val(c, v);
                 return val_of(r, v.ty, false);
             }
@@ -4424,8 +4466,12 @@ static Val builtin_method(FnCtx *c, HgNode *n, HgNode *obj,
                 eq_fn_ctx(c, kt, &fn, &ctx);
                 int out_slot = alloc_slot(c);
                 int addr = k_addr_slot(c, out_slot);
+                int kdrop = needs_drop(kt)
+                    ? k_addr_sym(c, synth_sym(lo, "drop", kt))
+                    : k_const(c, 0);
                 int ok = k_call(c, "hg_fast_map_remove", -1,
-                                (int[]){rp.reg, k.reg, fn, ctx, addr}, 5);
+                                (int[]){rp.reg, k.reg, fn, ctx, kdrop,
+                                        addr}, 6);
                 discard_val(c, k);
                 finish_recv(c, rp);
                 int rslot = alloc_slot(c);
@@ -5880,6 +5926,9 @@ Val lower_closure(FnCtx *c, HgNode *n, const char *expected) {
         } else if (strcmp(caps[i].mode, "move") == 0) {
             Place p = binding_place(c, b);
             cap_word = load_place_typed(c, p);
+            /* null the source place: a move out of a borrowed capture
+               must close the original handle (channel sender timing) */
+            k_store(c, p.addr, 0, k_const(c, 0));
             if (b->kind == 0 && b->live_slot >= 0)
                 store_slot(c, b->live_slot, k_const(c, 0));
         } else if (strcmp(caps[i].mode, "shared-cell") == 0 ||
