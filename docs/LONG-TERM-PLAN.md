@@ -4,7 +4,8 @@
 > 起点：S7 完成（`aa3c562`，conformance 35/35）。本计划只排顺序与验收门，
 > 不改规范；与 SPEC 冲突时以 SPEC 为准，规范变更走 DECISIONS + edition。
 > 工作流：本地分批提交、全量 test + SAN + conformance 为每阶段合并门；
-> 不推送、不建公开仓、不对外发送，除非用户另令。
+> 推送等用户指令；每阶段检查点汇报（提交清单/HEAD、验收门结果、
+> test/SAN/conformance、未验证边界与下一阶段），由用户检查。
 
 ## 总路线（对齐 DESIGN §10 里程碑）
 
