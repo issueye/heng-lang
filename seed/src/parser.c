@@ -14,14 +14,17 @@ static HgToken *peekn(Parser *p, size_t n) {
     return p->toks[i];
 }
 static HgToken *advance(Parser *p) { HgToken *t = cur(p); if (p->pos < p->len - 1) p->pos++; return t; }
+static bool text_eq(const char *a, const char *b) {
+    return a[0] == b[0] && strcmp(a, b) == 0;
+}
 static bool is_punct(Parser *p, const char *s) {
-    HgToken *t = cur(p); return t->kind == TK_PUNCT && strcmp(t->text, s) == 0;
+    HgToken *t = cur(p); return t->kind == TK_PUNCT && text_eq(t->text, s);
 }
 static bool is_kw(Parser *p, const char *s) {
-    HgToken *t = cur(p); return t->kind == TK_KEYWORD && strcmp(t->text, s) == 0;
+    HgToken *t = cur(p); return t->kind == TK_KEYWORD && text_eq(t->text, s);
 }
 static bool is_ident(Parser *p, const char *s) {
-    HgToken *t = cur(p); return t->kind == TK_IDENT && (!s || strcmp(t->text, s) == 0);
+    HgToken *t = cur(p); return t->kind == TK_IDENT && (!s || text_eq(t->text, s));
 }
 static bool eat_punct(Parser *p, const char *s) { if (is_punct(p, s)) { advance(p); return true; } return false; }
 static bool eat_kw(Parser *p, const char *s) { if (is_kw(p, s)) { advance(p); return true; } return false; }
@@ -55,7 +58,10 @@ static void old_generic_diag(Parser *p, HgSpan span) {
                     "泛型不再使用 []（[] 只用于数组 [T; N]、索引与切片）");
 }
 static HgNode *node(Parser *p, HgNodeKind k, HgSpan span) { return hg_node_new(p->arena, k, span); }
-static char *dup(Parser *p, const char *s) { return hg_arena_strdup(p->arena, s); }
+/* Node name/aux strings are never mutated in place and token text /
+   literals outlive the module, so share instead of copying per node.
+   Stack-buffer strings must use hg_arena_strdup directly. */
+static char *dup(Parser *p, const char *s) { (void)p; return (char *)s; }
 
 /* Collect consecutive /// doc tokens; returns joined text or NULL. */
 static char *collect_doc(Parser *p) {
@@ -66,7 +72,7 @@ static char *collect_doc(Parser *p) {
         else {
             char buf[4096];
             snprintf(buf, sizeof buf, "%s\n%s", out, t->text ? t->text : "");
-            out = dup(p, buf);
+            out = hg_arena_strdup(p->arena, buf);
         }
     }
     return out;
@@ -90,7 +96,7 @@ static char *parse_path_text(Parser *p) {
         strncat(buf, ".", sizeof buf - strlen(buf) - 1);
         strncat(buf, seg->text, sizeof buf - strlen(buf) - 1);
     }
-    return dup(p, buf);
+    return hg_arena_strdup(p->arena, buf);
 }
 
 static HgNode *parse_type(Parser *p) {
@@ -281,7 +287,7 @@ static HgNode *parse_struct(Parser *p, int flags) {
         for (;;) {
             HgNode *f = node(p, ND_FIELD, cur(p)->span);
             char buf[16]; snprintf(buf, sizeof buf, "%d", idx++);
-            f->name = dup(p, buf);
+            f->name = hg_arena_strdup(p->arena, buf);
             hg_node_add(f, parse_type(p));
             hg_node_add(n, f);
             if (!eat_punct(p, ",")) break;
@@ -331,7 +337,7 @@ static HgNode *parse_enum(Parser *p, int flags) {
             for (;;) {
                 HgNode *f = node(p, ND_FIELD, cur(p)->span);
                 char buf[16]; snprintf(buf, sizeof buf, "%d", idx++);
-                f->name = dup(p, buf);
+                f->name = hg_arena_strdup(p->arena, buf);
                 hg_node_add(f, parse_type(p));
                 hg_node_add(v, f);
                 if (!eat_punct(p, ",")) break;
@@ -439,7 +445,7 @@ static HgNode *parse_attr(Parser *p) {
             strncat(buf, t->text ? t->text : "", sizeof buf - strlen(buf) - 2);
             strncat(buf, " ", sizeof buf - strlen(buf) - 1);
         }
-        n->aux = dup(p, buf);
+        n->aux = hg_arena_strdup(p->arena, buf);
     }
     expect_punct(p, "]");
     return n;
@@ -999,7 +1005,7 @@ static HgNode *parse_pattern(Parser *p) {
         HgNode *inner = parse_pattern(p);
         inner->name = dup(p, inner->name ? inner->name : "");
         char buf[64]; snprintf(buf, sizeof buf, "-%s", inner->name);
-        inner->name = dup(p, buf);
+        inner->name = hg_arena_strdup(p->arena, buf);
         return inner;
     }
     char *path = parse_path_text(p);

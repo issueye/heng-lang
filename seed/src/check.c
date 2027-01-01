@@ -10,42 +10,59 @@ static HgHash *g_impls;       /* "Trait:Type" -> impl node */
 static HgHash *g_method_impl; /* "Type.method" -> impl node */
 static HgArena *g_arena;
 
+/* sorted for binary search (root_known consults these per path node) */
 static const char *PRIMITIVES[] = {
-    "bool","i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize",
-    "f32","f64","char", NULL
+    "bool","char","f32","f64","i128","i16","i32","i64",
+    "i8","isize","u128","u16","u32","u64","u8","usize",
 };
 static const char *PRELUDE[] = {
-    "String","Bytes","List","Map","Set","Deque","Shared","SyncShared","Weak","Span",
-    "Option","Result","Ordering","Channel","BufWriter","Formatter","FmtError",
-    "Some","None","Ok","Err","Ord","Eq","Hash","Display","Debug","Iterator","Error",
-    "Sender","Receiver","Mutex","RwLock","JoinHandle","Duration","Instant","File","Chars",
-    "Scope","PanicError","SendError","CString","CStr","CBox", NULL
+    "BufWriter","Bytes","CBox","CStr","CString","Channel","Chars","Debug",
+    "Deque","Display","Duration","Eq","Err","Error","File","FmtError",
+    "Formatter","Hash","Instant","Iterator","JoinHandle","List","Map","Mutex",
+    "None","Ok","Option","Ord","Ordering","PanicError","Receiver","Result",
+    "RwLock","Scope","SendError","Sender","Set","Shared","Some","Span",
+    "String","SyncShared","Weak",
 };
-bool hg_is_primitive(const char *name) {
-    for (int i = 0; PRIMITIVES[i]; i++) if (strcmp(name, PRIMITIVES[i]) == 0) return true;
+static bool in_sorted_table(const char *const *tab, size_t n, const char *s) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = strcmp(s, tab[mid]);
+        if (c == 0) return true;
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
     return false;
 }
+bool hg_is_primitive(const char *name) {
+    return in_sorted_table(PRIMITIVES, sizeof PRIMITIVES / sizeof *PRIMITIVES, name);
+}
 bool hg_is_prelude_type(const char *name) {
-    if (hg_is_primitive(name)) return true;
-    for (int i = 0; PRELUDE[i]; i++) if (strcmp(name, PRELUDE[i]) == 0) return true;
-    return false;
+    return hg_is_primitive(name) ||
+           in_sorted_table(PRELUDE, sizeof PRELUDE / sizeof *PRELUDE, name);
 }
 HgNode *hg_decl_lookup(const char *name) {
     return g_decls ? hg_hash_get(g_decls, name) : NULL;
 }
+static void join_key(char *key, size_t cap, const char *a, char sep, const char *b) {
+    size_t n = 0;
+    for (const char *p = a; *p && n + 1 < cap; p++) key[n++] = *p;
+    if (n + 1 < cap) key[n++] = sep;
+    for (const char *p = b; *p && n + 1 < cap; p++) key[n++] = *p;
+    key[n] = 0;
+}
 HgNode *hg_method_lookup(const char *type, const char *method) {
     if (!g_methods) return NULL;
-    char key[256]; snprintf(key, sizeof key, "%s.%s", type, method);
+    char key[256]; join_key(key, sizeof key, type, '.', method);
     return hg_hash_get(g_methods, key);
 }
 HgNode *hg_method_impl_lookup(const char *type, const char *method) {
     if (!g_method_impl) return NULL;
-    char key[256]; snprintf(key, sizeof key, "%s.%s", type, method);
+    char key[256]; join_key(key, sizeof key, type, '.', method);
     return hg_hash_get(g_method_impl, key);
 }
 HgNode *hg_impl_lookup(const char *trait, const char *type) {
     if (!g_impls) return NULL;
-    char key[256]; snprintf(key, sizeof key, "%s:%s", trait, type);
+    char key[256]; join_key(key, sizeof key, trait, ':', type);
     return hg_hash_get(g_impls, key);
 }
 
@@ -106,7 +123,13 @@ void hg_type_base(const char *ty, char *buf, size_t cap) {
 }
 
 char *hg_type_string(HgArena *arena, HgNode *t) {
-    if (!t) return hg_arena_strdup(arena, "()");
+    if (!t) return (char *)"()";
+    /* plain named type: the canonical string is the name itself; share
+       it (type strings are never mutated) instead of alloc+copy */
+    if (t->kids.len == 0 && strcmp(t->name, "tuple") != 0 &&
+        strcmp(t->name, "array") != 0 && strcmp(t->name, "ptr") != 0 &&
+        strcmp(t->name, "dyn") != 0 && strcmp(t->name, "fn") != 0)
+        return t->name;
     char buf[512];
     if (strcmp(t->name, "tuple") == 0) {
         strcpy(buf, "(");
@@ -168,7 +191,7 @@ typedef struct {
 static void scope_push(Resolve *r) { r->scopes[r->depth++] = hg_hash_new(); }
 static void scope_pop(Resolve *r) { hg_hash_free(r->scopes[--r->depth]); }
 static void scope_add(Resolve *r, const char *name) {
-    if (r->depth) hg_hash_put(r->scopes[r->depth - 1], hg_arena_strdup(g_arena, name), (void *)1);
+    if (r->depth) hg_hash_put(r->scopes[r->depth - 1], name, (void *)1); /* AST/literal key */
 }
 static bool scope_has(Resolve *r, const char *name) {
     for (int i = r->depth - 1; i >= 0; i--)
@@ -588,7 +611,7 @@ static bool ty_arg_fwd(const char *ty, int idx, char *buf, size_t cap) {
 static void env_push(Check *c) { c->scopes[c->depth++] = hg_hash_new(); }
 static void env_pop(Check *c) { hg_hash_free(c->scopes[--c->depth]); }
 static void env_add(Check *c, const char *name, const char *ty) {
-    if (c->depth) hg_hash_put(c->scopes[c->depth-1], hg_arena_strdup(g_arena, name),
+    if (c->depth) hg_hash_put(c->scopes[c->depth-1], name, /* AST/literal key */
                               (void *)hg_arena_strdup(g_arena, ty));
 }
 static const char *env_get(Check *c, const char *name) {

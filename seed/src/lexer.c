@@ -2,19 +2,32 @@
 #include <ctype.h>
 #include <string.h>
 
+/* sorted for binary search (every identifier goes through here) */
 static const char *KEYWORDS[] = {
-    "fn","let","var","struct","enum","trait","impl","match","if","else","while","for","in","loop",
-    "break","continue","return","import","pub","const","static","type","unsafe","defer","dyn",
-    "mut","take","self","Self","true","false","as","extern","test", NULL
+    "Self","as","break","const","continue","defer","dyn","else",
+    "enum","extern","false","fn","for","if","impl","import",
+    "in","let","loop","match","mut","pub","return","self",
+    "static","struct","take","test","trait","true","type","unsafe",
+    "var","while",
 };
-static const char *RESERVED[] = { "async","await","yield","macro","comptime", NULL };
-bool hg_is_keyword(const char *s) {
-    for (int i = 0; KEYWORDS[i]; i++) if (strcmp(s, KEYWORDS[i]) == 0) return true;
+static const char *RESERVED[] = {
+    "async","await","comptime","macro","yield",
+};
+static bool in_sorted_table(const char *const *tab, size_t n, const char *s) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = strcmp(s, tab[mid]);
+        if (c == 0) return true;
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
     return false;
 }
+bool hg_is_keyword(const char *s) {
+    return in_sorted_table(KEYWORDS, sizeof KEYWORDS / sizeof *KEYWORDS, s);
+}
 static bool is_reserved(const char *s) {
-    for (int i = 0; RESERVED[i]; i++) if (strcmp(s, RESERVED[i]) == 0) return true;
-    return false;
+    return in_sorted_table(RESERVED, sizeof RESERVED / sizeof *RESERVED, s);
 }
 
 typedef struct {
@@ -62,8 +75,13 @@ static void validate_utf8(Lex *l) {
     }
 }
 
-static bool ident_start(int c) { return isalpha(c) || c == '_' || c >= 0x80; }
-static bool ident_cont(int c) { return isalnum(c) || c == '_' || c >= 0x80; }
+/* C locale is never changed, so ASCII ranges == isalpha/isalnum here */
+static bool ident_start(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
+}
+static bool ident_cont(int c) {
+    return ident_start(c) || (c >= '0' && c <= '9');
+}
 
 /* decode escape after backslash; appends to buf (arena-grown via vec of chars) */
 typedef struct { char *buf; size_t len, cap; HgArena *arena; } StrBuf;
@@ -261,9 +279,6 @@ HgTokens hg_lex(HgArena *arena, const char *file, const char *src, size_t len, H
     Lex l = { .arena = arena, .diags = diags, .file = file,
               .src = (const unsigned char *)src, .len = len, .line = 1, .col = 1 };
     validate_utf8(&l);
-    static const char *OPS3[] = { "<<=", ">>=", "..=", "===", "!==", NULL };
-    static const char *OPS2[] = { "->","=>","==","!=","<=",">=","&&","||","<<",">>",
-                                  "+=","-=","*=","/=","%=","&=","|=","^=","..", NULL };
     while (l.pos < l.len) {
         int c = peekc(&l);
         int line = l.line, col = l.col;
@@ -335,31 +350,81 @@ HgTokens hg_lex(HgArena *arena, const char *file, const char *src, size_t len, H
             t->text = b.buf ? b.buf : (char *)""; t->span = span_at(&l, line, col);
             continue;
         }
-        /* operators / punctuation */
-        bool matched = false;
-        for (int i = 0; OPS3[i] && !matched; i++) {
-            if (l.pos + 3 <= l.len && memcmp(src + l.pos, OPS3[i], 3) == 0) {
-                adv(&l); adv(&l); adv(&l);
-                HgToken *t = tok_new(&l, TK_PUNCT, line, col);
-                t->text = hg_arena_strdup(arena, OPS3[i]); t->span = span_at(&l, line, col);
-                matched = true;
+        /* operators / punctuation: maximal munch via first-char dispatch;
+           token text points at string literals (never mutated) */
+        {
+            int c2 = peek2(&l);
+            int c3 = l.pos + 2 < l.len ? src[l.pos + 2] : -1;
+            const char *op = NULL;
+            int oplen = 1;
+            switch (c) {
+            case '(': op = "("; break;
+            case ')': op = ")"; break;
+            case '{': op = "{"; break;
+            case '}': op = "}"; break;
+            case '[': op = "["; break;
+            case ']': op = "]"; break;
+            case ',': op = ","; break;
+            case ':': op = ":"; break;
+            case ';': op = ";"; break;
+            case '#': op = "#"; break;
+            case '?': op = "?"; break;
+            case '.':
+                if (c2 == '.' && c3 == '=') { op = "..="; oplen = 3; }
+                else if (c2 == '.') { op = ".."; oplen = 2; }
+                else op = ".";
+                break;
+            case '+': if (c2 == '=') { op = "+="; oplen = 2; } else op = "+"; break;
+            case '-':
+                if (c2 == '>') { op = "->"; oplen = 2; }
+                else if (c2 == '=') { op = "-="; oplen = 2; }
+                else op = "-";
+                break;
+            case '*': if (c2 == '=') { op = "*="; oplen = 2; } else op = "*"; break;
+            case '/': if (c2 == '=') { op = "/="; oplen = 2; } else op = "/"; break;
+            case '%': if (c2 == '=') { op = "%="; oplen = 2; } else op = "%"; break;
+            case '<':
+                if (c2 == '<' && c3 == '=') { op = "<<="; oplen = 3; }
+                else if (c2 == '<') { op = "<<"; oplen = 2; }
+                else if (c2 == '=') { op = "<="; oplen = 2; }
+                else op = "<";
+                break;
+            case '>':
+                if (c2 == '>' && c3 == '=') { op = ">>="; oplen = 3; }
+                else if (c2 == '>') { op = ">>"; oplen = 2; }
+                else if (c2 == '=') { op = ">="; oplen = 2; }
+                else op = ">";
+                break;
+            case '=':
+                if (c2 == '=' && c3 == '=') { op = "==="; oplen = 3; }
+                else if (c2 == '=') { op = "=="; oplen = 2; }
+                else if (c2 == '>') { op = "=>"; oplen = 2; }
+                else op = "=";
+                break;
+            case '!':
+                if (c2 == '=' && c3 == '=') { op = "!=="; oplen = 3; }
+                else if (c2 == '=') { op = "!="; oplen = 2; }
+                else op = "!";
+                break;
+            case '&':
+                if (c2 == '&') { op = "&&"; oplen = 2; }
+                else if (c2 == '=') { op = "&="; oplen = 2; }
+                else op = "&";
+                break;
+            case '|':
+                if (c2 == '|') { op = "||"; oplen = 2; }
+                else if (c2 == '=') { op = "|="; oplen = 2; }
+                else op = "|";
+                break;
+            case '^': if (c2 == '=') { op = "^="; oplen = 2; } else op = "^"; break;
+            default: break;
             }
-        }
-        for (int i = 0; OPS2[i] && !matched; i++) {
-            if (l.pos + 2 <= l.len && memcmp(src + l.pos, OPS2[i], 2) == 0) {
-                adv(&l); adv(&l);
+            if (op) {
+                for (int i = 0; i < oplen; i++) adv(&l);
                 HgToken *t = tok_new(&l, TK_PUNCT, line, col);
-                t->text = hg_arena_strdup(arena, OPS2[i]); t->span = span_at(&l, line, col);
-                matched = true;
+                t->text = (char *)op; t->span = span_at(&l, line, col);
+                continue;
             }
-        }
-        if (matched) continue;
-        if (strchr("(){}[],:;.?+-*/%<>=!&|^#", c)) {
-            adv(&l);
-            HgToken *t = tok_new(&l, TK_PUNCT, line, col);
-            t->text = hg_arena_strndup(arena, src + l.pos - 1, 1);
-            t->span = span_at(&l, line, col);
-            continue;
         }
         hg_diag_add(diags, "E0101", span_at(&l, line, col), "无法识别的字符");
         adv(&l);
