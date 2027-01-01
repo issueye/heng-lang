@@ -1,0 +1,12 @@
+// 接口文件 + 增量缓存（M2-b 批4，SPEC §10.3/§13）。
+// 桩：批4 实现。
+
+fn incremental_lookup(o: Opts) -> Option<i64> {
+    None
+}
+
+fn incremental_store(o: Opts, front: Front) {
+}
+
+fn write_interface_file(o: Opts, front: Front) {
+}

@@ -1,0 +1,482 @@
+// heng fmt：token 流格式化（移植 seed/src/fmt.c，M1 定版）。
+// kind: 0 word, 1 num, 2 str, 3 comment, 4 punct
+
+struct FmtTok {
+    kind: i64,
+    text: String,
+    newlines_before: i64,
+    line_comment: bool,
+}
+
+fn fmt_is_word_start(c: char) -> bool {
+    is_upper_c(c) || is_lower_c(c) || c == '_' || (c as i64) >= 128
+}
+
+fn fmt_is_word_char(c: char) -> bool {
+    fmt_is_word_start(c) || is_digit_c(c)
+}
+
+// cs[i] == '"'；返回结束下标（独占）
+fn fmt_scan_string(cs: List<char>, start: i64, hashes: i64) -> i64 {
+    var i = start + 1;
+    var brace: i64 = 0;
+    let n = cs.len() as i64;
+    while i < n {
+        let c = cs[i as usize];
+        if hashes == 0 && brace == 0 && c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '"' && brace == 0 {
+            i += 1;
+            var h: i64 = 0;
+            while h < hashes && i < n && cs[i as usize] == '#' {
+                i += 1;
+                h += 1;
+            }
+            return i;
+        }
+        if hashes == 0 && c == '{' {
+            if i + 1 < n && cs[(i + 1) as usize] == '{' && brace == 0 {
+                i += 2;
+                continue;
+            }
+            brace += 1;
+            i += 1;
+            continue;
+        }
+        if hashes == 0 && c == '}' && brace > 0 {
+            brace -= 1;
+            i += 1;
+            continue;
+        }
+        if brace > 0 && c == '"' {
+            i = fmt_scan_string(cs, i, 0);
+            continue;
+        }
+        if brace > 0 && c == '\\' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn fmt_slice(cs: List<char>, start: i64, end: i64) -> String {
+    var out = "";
+    var i = start;
+    while i < end && i < (cs.len() as i64) {
+        out.push_char(cs[i as usize]);
+        i += 1;
+    }
+    out
+}
+
+fn fmt_scan(src: String) -> List<FmtTok> {
+    let cs = src.chars().collect();
+    let n = cs.len() as i64;
+    var toks: List<FmtTok> = [];
+    var i: i64 = 0;
+    var newlines: i64 = 0;
+    let puncts = ["..=", "==", "!=", "<=", ">=", "&&", "||", "->",
+                  "=>", "<<", ">>", "+=", "-=", "*=", "/=", "%=",
+                  "..", "::", "?."];
+    while i < n {
+        let c = cs[i as usize];
+        if c == '\n' {
+            newlines += 1;
+            i += 1;
+            continue;
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1;
+            continue;
+        }
+        var kind: i64 = 4;
+        var line_comment = false;
+        let start = i;
+        if c == '/' && i + 1 < n && cs[(i + 1) as usize] == '/' {
+            var j = i;
+            while j < n && cs[j as usize] != '\n' {
+                j += 1;
+            }
+            while j > i && (cs[(j - 1) as usize] == ' ' ||
+                            cs[(j - 1) as usize] == '\t' ||
+                            cs[(j - 1) as usize] == '\r') {
+                j -= 1;
+            }
+            kind = 3;
+            line_comment = true;
+            i = j;
+        } else if c == '/' && i + 1 < n &&
+                  cs[(i + 1) as usize] == '*' {
+            var j = i + 2;
+            var depth: i64 = 1;
+            while j < n && depth > 0 {
+                if cs[j as usize] == '/' && j + 1 < n &&
+                   cs[(j + 1) as usize] == '*' {
+                    depth += 1;
+                    j += 2;
+                } else if cs[j as usize] == '*' && j + 1 < n &&
+                          cs[(j + 1) as usize] == '/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            kind = 3;
+            i = j;
+        } else if (c == 'r' || c == 'b') && i + 1 < n &&
+                  (cs[(i + 1) as usize] == '"' ||
+                   cs[(i + 1) as usize] == '#') {
+            var j = i + 1;
+            var hashes: i64 = 0;
+            while j < n && cs[j as usize] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && cs[j as usize] == '"' {
+                var h = hashes;
+                if c != 'r' {
+                    h = 0;
+                }
+                i = fmt_scan_string(cs, j, h);
+                kind = 2;
+            } else {
+                kind = 0;
+                while i < n && fmt_is_word_char(cs[i as usize]) {
+                    i += 1;
+                }
+            }
+        } else if c == '"' {
+            i = fmt_scan_string(cs, i, 0);
+            kind = 2;
+        } else if c == '\'' {
+            var j = i + 1;
+            while j < n && cs[j as usize] != '\n' {
+                if cs[j as usize] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if cs[j as usize] == '\'' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            kind = 2;
+            i = j;
+        } else if is_digit_c(c) {
+            var j = i;
+            while j < n && (fmt_is_word_char(cs[j as usize])) {
+                j += 1;
+            }
+            if j < n && cs[j as usize] == '.' && j + 1 < n &&
+               is_digit_c(cs[(j + 1) as usize]) {
+                j += 1;
+                while j < n && (is_digit_c(cs[j as usize]) ||
+                                cs[j as usize] == '_') {
+                    j += 1;
+                }
+            }
+            kind = 1;
+            i = j;
+        } else if fmt_is_word_start(c) {
+            var j = i;
+            while j < n && fmt_is_word_char(cs[j as usize]) {
+                j += 1;
+            }
+            kind = 0;
+            i = j;
+        } else {
+            var plen: i64 = 1;
+            for p in puncts {
+                let pcs = p.chars().collect();
+                let m = pcs.len() as i64;
+                if i + m <= n && fmt_slice(cs, i, i + m) == p {
+                    plen = m;
+                    break;
+                }
+            }
+            kind = 4;
+            i += plen;
+        }
+        toks.push(FmtTok { kind: kind,
+                           text: fmt_slice(cs, start, i),
+                           newlines_before: newlines,
+                           line_comment: line_comment });
+        newlines = 0;
+    }
+    toks
+}
+
+fn fmt_is_type_word(t: FmtTok) -> bool {
+    if t.kind != 0 {
+        return false;
+    }
+    let cs = t.text.chars().collect();
+    if cs.len() > 0 && is_upper_c(cs[0]) {
+        return true;
+    }
+    let prims = ["i8", "i16", "i32", "i64", "u8", "u16", "u32",
+                 "u64", "usize", "isize", "f32", "f64", "bool",
+                 "char", "str", "dyn", "fn"];
+    for p in prims {
+        if t.text == p {
+            return true;
+        }
+    }
+    false
+}
+
+fn fmt_generic_lt(toks: List<FmtTok>, idx: i64,
+                  generic_depth: i64) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let prev = toks[(idx - 1) as usize];
+    if prev.text == ">" || prev.text == ">>" {
+        return generic_depth > 0;
+    }
+    if prev.kind != 0 {
+        return false;
+    }
+    if idx + 1 >= (toks.len() as i64) {
+        return false;
+    }
+    let next = toks[(idx + 1) as usize];
+    if !fmt_is_type_word(next) && next.text != "(" {
+        return false;
+    }
+    let pcs = prev.text.chars().collect();
+    if pcs.len() > 0 && is_upper_c(pcs[0]) {
+        return true;
+    }
+    var depth: i64 = 0;
+    var j = idx;
+    while j < (toks.len() as i64) && j < idx + 64 {
+        let t = toks[j as usize];
+        if t.text == "<" {
+            depth += 1;
+        } else if t.text == ">" {
+            depth -= 1;
+            if depth == 0 {
+                return j + 1 < (toks.len() as i64) &&
+                    toks[(j + 1) as usize].text == "(";
+            }
+        } else if t.text == ">>" {
+            depth -= 2;
+            if depth <= 0 {
+                return j + 1 < (toks.len() as i64) &&
+                    toks[(j + 1) as usize].text == "(";
+            }
+        } else if t.kind == 4 && t.text != "," && t.text != "." &&
+                  t.text != "(" && t.text != ")" && t.text != "!" &&
+                  t.text != "&" && t.text != "*" && t.text != "[" &&
+                  t.text != "]" && t.text != ";" && t.text != ":" {
+            return false;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn fmt_is_binary_op(t: FmtTok) -> bool {
+    if t.kind != 4 {
+        return false;
+    }
+    let ops = ["=", "==", "!=", "<=", ">=", "&&", "||", "+", "-",
+               "*", "/", "%", "&", "|", "^", "<<", ">>", "+=", "-=",
+               "*=", "/=", "%=", "..", "..=", "=>", "->"];
+    for op in ops {
+        if t.text == op {
+            return true;
+        }
+    }
+    false
+}
+
+fn fmt_source(src: String) -> String {
+    let toks = fmt_scan(src);
+    var out = "";
+    var brace_depth: i64 = 0;
+    var paren_depth: i64 = 0;
+    var generic_depth: i64 = 0;
+    var closure_pipe_open = false;
+    var i: i64 = 0;
+    while i < (toks.len() as i64) {
+        let t = toks[i as usize];
+        var has_prev = i > 0;
+        var prev = FmtTok { kind: 4, text: "".copy(),
+                            newlines_before: 0, line_comment: false };
+        if has_prev {
+            prev = toks[(i - 1) as usize];
+        }
+        let lt_generic = t.text == "<" &&
+            fmt_generic_lt(toks, i, generic_depth);
+        let gt_generic = (t.text == ">" || t.text == ">>") &&
+            generic_depth > 0;
+        if i == 0 {
+            // no leading blank lines
+        } else if t.newlines_before > 0 ||
+                  (has_prev && prev.line_comment) {
+            var nl = t.newlines_before;
+            if has_prev && prev.line_comment && nl < 1 {
+                nl = 1;
+            }
+            if nl > 2 {
+                nl = 2;
+            }
+            var kk: i64 = 0;
+            while kk < nl {
+                out.push_str("\n");
+                kk += 1;
+            }
+            var depth = brace_depth;
+            if paren_depth > 0 {
+                depth += 1;
+            }
+            if t.text == "}}" {
+                depth = brace_depth - 1;
+                if paren_depth > 0 {
+                    depth += 1;
+                }
+            }
+            if depth < 0 {
+                depth = 0;
+            }
+            kk = 0;
+            while kk < depth * 4 {
+                out.push_str(" ");
+                kk += 1;
+            }
+        } else {
+            var space = true;
+            if t.text == "," || t.text == ";" || t.text == ")" ||
+               t.text == "]" || t.text == "." || t.text == "?." ||
+               t.text == "::" || t.text == "?" || t.text == ":" {
+                space = false;
+            } else if has_prev && (prev.text == "(" ||
+                                   prev.text == "[" ||
+                                   prev.text == "." ||
+                                   prev.text == "?." ||
+                                   prev.text == "::" ||
+                                   prev.text == "#" ||
+                                   prev.text == "!") {
+                space = false;
+            } else if lt_generic || gt_generic {
+                space = false;
+            } else if has_prev && prev.text == "<" &&
+                      generic_depth > 0 {
+                space = false;
+            } else if has_prev && (prev.text == ">" ||
+                                   prev.text == ">>") &&
+                      generic_depth > 0 {
+                space = false;
+            } else if t.text == "(" {
+                space = has_prev && prev.kind == 0 &&
+                    (prev.text == "if" || prev.text == "while" ||
+                     prev.text == "for" || prev.text == "match" ||
+                     prev.text == "return");
+                if has_prev && (prev.text == ")" || prev.text == "]" ||
+                                prev.kind == 2) {
+                    space = false;
+                }
+            } else if t.text == "[" {
+                space = !(has_prev && (prev.kind == 0 ||
+                                       prev.kind == 1 ||
+                                       prev.kind == 2 ||
+                                       prev.text == ")" ||
+                                       prev.text == "]" ||
+                                       prev.text == "#"));
+            } else if t.text == "|" {
+                space = !closure_pipe_open &&
+                    !(has_prev && (prev.text == "=" ||
+                                   prev.text == "(" ||
+                                   prev.text == "," ||
+                                   prev.text == "{{" ||
+                                   prev.text == ";" ||
+                                   prev.text == "return"));
+                if closure_pipe_open {
+                    space = false;
+                }
+            } else if has_prev && prev.text == "|" &&
+                      closure_pipe_open {
+                space = false;
+            } else if has_prev && (prev.text == "-" ||
+                                   prev.text == "*" ||
+                                   prev.text == "&") && i >= 2 &&
+                      (fmt_is_binary_op(toks[(i - 2) as usize]) ||
+                       toks[(i - 2) as usize].text == "(" ||
+                       toks[(i - 2) as usize].text == "," ||
+                       toks[(i - 2) as usize].text == "{{" ||
+                       toks[(i - 2) as usize].text == ";" ||
+                       toks[(i - 2) as usize].text == "[" ||
+                       toks[(i - 2) as usize].text == "return") {
+                space = false;
+            } else if t.text == "!" {
+                space = true;
+            } else if has_prev && fmt_is_binary_op(prev) {
+                space = true;
+            } else if fmt_is_binary_op(t) {
+                space = true;
+            }
+            if space {
+                out.push_str(" ");
+            }
+        }
+        if t.kind == 3 {
+            for c in t.text.chars().collect() {
+                if c != '\r' {
+                    out.push_char(c);
+                }
+            }
+        } else {
+            out.push_str(t.text);
+        }
+        if t.text == "{{" {
+            brace_depth += 1;
+        } else if t.text == "}}" {
+            brace_depth -= 1;
+        } else if t.text == "(" || t.text == "[" {
+            paren_depth += 1;
+        } else if t.text == ")" || t.text == "]" {
+            paren_depth -= 1;
+        }
+        if lt_generic {
+            generic_depth += 1;
+        } else if t.text == ">" && generic_depth > 0 {
+            generic_depth -= 1;
+        } else if t.text == ">>" && generic_depth > 0 {
+            generic_depth -= 2;
+            if generic_depth < 0 {
+                generic_depth = 0;
+            }
+        }
+        if t.text == "|" {
+            if closure_pipe_open {
+                closure_pipe_open = false;
+            } else if has_prev && (prev.text == "=" ||
+                                   prev.text == "(" ||
+                                   prev.text == "," ||
+                                   prev.text == "{{" ||
+                                   prev.text == ";" ||
+                                   prev.text == "return") {
+                closure_pipe_open = true;
+            }
+        }
+        if brace_depth < 0 {
+            brace_depth = 0;
+        }
+        if paren_depth < 0 {
+            paren_depth = 0;
+        }
+        i += 1;
+    }
+    if toks.len() > 0 {
+        out.push_str("\n");
+    }
+    out
+}

@@ -1,5 +1,8 @@
-// stage1 驱动（M2-a 骨架）：check / --dump-tokens / --dump-ast。
-// 退出码对齐 stage0：0 通过、1 诊断错误、2 用法/IO 错误。
+// stage1 驱动（M2-b）：check/build/run/test/fmt/bindgen。
+// 退出码对齐 stage0：0 通过、1 诊断/编译错误、2 用法/IO 错误。
+// 已知偏离（S0 无环境变量/mkstemp API，见 docs/STAGE1.md）：
+// HENG_LIB_DIR/HENG_RUNTIME_DIR/CC/HENG_CFLAGS 不读；临时文件用
+// /tmp 固定名（并行构建同一目标会冲突）。
 
 fn escape_dump(s: String) -> String {
     var out = "";
@@ -47,81 +50,145 @@ fn dump_tokens(toks: List<Token>) {
     }
 }
 
+struct Opts {
+    cmd: String,
+    file: String,
+    json: bool,
+    report_autofix: bool,
+    strict: bool,
+    budget: i64,
+    dump_ast: bool,
+    dump_tok: bool,
+    emit_c: bool,
+    out: String,
+    emit_header: String,
+    lib: bool,
+    filter: String,
+    has_filter: bool,
+    incremental: bool,
+}
+
 fn usage() {
-    io.eprintln("usage: heng1 <check> [--diagnostics=json] [--report-autofix] [--strict-ownership] [--autofix-budget=N] [--dump-ast] [--dump-tokens] <file.heng>");
+    io.eprintln("usage: heng1 <check|build|run|test|fmt|bindgen> [--diagnostics=json] [--report-autofix] [--strict-ownership] [--autofix-budget=N] [--dump-ast] [--emit-c] [--lib] [--emit-header=path] [--filter=substr] [--incremental] [-o out] <file.heng>");
+    io.eprintln("       heng1 fmt [--check] [-w|--write] <file.heng>...");
+    io.eprintln("       heng1 bindgen <header.h> [-o out.heng]");
     io.eprintln("       heng1 --version");
 }
 
 fn main() !io !alloc {
     let args = process.args();
     if args.len() >= 2 && args[1] == "--version" {
-        io.println("heng 0.1.0 (stage1 frontend, SPEC v0.1)");
+        io.println("heng 0.1.0 (stage1, SPEC v0.1)");
         return;
     }
-    var cmd = "";
-    var file = "";
-    var json = false;
-    var strict = false;
-    var report_autofix = false;
-    var budget: i64 = -1;
-    var dump_ast = false;
-    var dump_tok = false;
-    var i: i64 = 1;
-    while i < (args.len() as i64) {
-        let a = args[i as usize];
-        if a == "--diagnostics=json" {
-            json = true;
-        } else if a == "--strict-ownership" {
-            strict = true;
-        } else if a == "--report-autofix" {
-            report_autofix = true;
-        } else if str_starts_with(a, "--autofix-budget=") {
-            budget = parse_i64_text(str_after(a, 17));
-        } else if a == "--dump-ast" {
-            dump_ast = true;
-        } else if a == "--dump-tokens" {
-            dump_tok = true;
-        } else if a == "check" && cmd.is_empty() {
-            cmd = a;
-        } else if str_starts_with(a, "-") {
-            io.eprintln("heng1: unknown flag {a}");
-            usage();
-            process.exit(2);
-        } else {
-            file = a;
+    if args.len() >= 2 && args[1] == "fmt" {
+        let code = fmt_main(args);
+        if code != 0 {
+            process.exit(code);
         }
-        i += 1;
+        return;
     }
-    if cmd != "check" || file.is_empty() {
+    if args.len() >= 2 && args[1] == "bindgen" {
+        let code = bindgen_main(args);
+        if code != 0 {
+            process.exit(code);
+        }
+        return;
+    }
+    if args.len() < 3 {
         usage();
         process.exit(2);
     }
-    var src = "";
-    match fs.read_to_string(file) {
-        Ok(s) => { src = s; }
-        Err(e) => {
-            io.eprintln("heng: cannot read {file}");
+    var o = Opts {
+        cmd: args[1].copy(), file: "".copy(), json: false,
+        report_autofix: false, strict: false, budget: -1,
+        dump_ast: false, dump_tok: false, emit_c: false,
+        out: "".copy(), emit_header: "".copy(), lib: false,
+        filter: "".copy(), has_filter: false, incremental: false,
+    };
+    var i: i64 = 2;
+    while i < (args.len() as i64) {
+        let a = args[i as usize].copy();
+        if a == "--diagnostics=json" {
+            o.json = true;
+        } else if a == "--report-autofix" {
+            o.report_autofix = true;
+        } else if a == "--strict-ownership" {
+            o.strict = true;
+        } else if str_starts_with(a, "--autofix-budget=") {
+            o.budget = parse_i64_text(str_after(a, 17));
+        } else if a == "--dump-ast" {
+            o.dump_ast = true;
+        } else if a == "--dump-tokens" {
+            o.dump_tok = true;
+        } else if a == "--emit-c" {
+            o.emit_c = true;
+        } else if str_starts_with(a, "--emit-header=") {
+            o.emit_header = str_after(a, 14);
+        } else if a == "--lib" {
+            o.lib = true;
+        } else if str_starts_with(a, "--filter=") {
+            o.filter = str_after(a, 9);
+            o.has_filter = true;
+        } else if a == "--incremental" {
+            o.incremental = true;
+        } else if a == "-o" && i + 1 < (args.len() as i64) {
+            i += 1;
+            o.out = args[i as usize].copy();
+        } else if str_starts_with(a, "-") {
+            io.eprintln("heng1: unknown flag {a}");
             process.exit(2);
+        } else {
+            o.file = a;
         }
+        i += 1;
     }
-    let code = run_check(file, src, json, strict, dump_ast, dump_tok, report_autofix, budget);
+    if o.file.is_empty() {
+        usage();
+        process.exit(2);
+    }
+    let is_check = o.cmd == "check";
+    let is_build = o.cmd == "build";
+    let is_run = o.cmd == "run";
+    let is_test = o.cmd == "test";
+    if !is_check && !is_build && !is_run && !is_test {
+        usage();
+        process.exit(2);
+    }
+    let code = driver_main(o);
     if code != 0 {
         process.exit(code);
     }
 }
 
+struct Front {
+    checker: Checker,
+    mod_id: i64,
+    src: String,
+    ok: bool,
+}
+
 // 全流水线（对齐 seed driver compile_front）：
-// parse -> std 合并 -> resolve -> check -> own-core，逐段短路。
-fn run_check(file: String, src: String, json: bool, strict: bool,
-             dump_ast: bool, dump_tok: bool, report_autofix: bool,
-             budget: i64) -> i64 {
-    if dump_tok {
-        let lexed = lex_source(file.copy(), src.copy());
+// parse -> std 合并 -> resolve -> check -> own，逐段短路。
+fn compile_front(o: Opts) -> Front {
+    var src = "";
+    match fs.read_to_string(o.file.copy()) {
+        Ok(s) => { src = s; }
+        Err(e) => {
+            io.eprintln("heng: cannot read {o.file}");
+            return Front { checker: checker_new(ast_new(),
+                                                diags_new(), false,
+                                                "".copy()),
+                           mod_id: -1, src: "".copy(), ok: false };
+        }
+    }
+    if o.dump_tok {
+        let lexed = lex_source(o.file.copy(), src.copy());
         dump_tokens(lexed.toks);
     }
     var ast = ast_new();
     var diags = diags_new();
-    let mod_id = parse_into(ast, diags, file.copy(), src.copy());
+    let mod_id = parse_into(ast, diags, o.file.copy(), src.copy());
     var want_std = false;
     for item in ast.kids(mod_id) {
         if ast.kind(item) == ND_IMPORT {
@@ -135,11 +202,11 @@ fn run_check(file: String, src: String, json: bool, strict: bool,
     if want_std && !diags.has_errors() {
         merge_std(ast, diags, mod_id);
     }
-    if dump_ast {
+    if o.dump_ast {
         print_ast(ast, mod_id, 0);
     }
-    var checker = checker_new(ast, diags, strict, file.copy());
-    checker.own_budget = budget;
+    var checker = checker_new(ast, diags, o.strict, o.file.copy());
+    checker.own_budget = o.budget;
     if !checker.diags.has_errors() {
         checker.resolve_module(mod_id);
         if !checker.diags.has_errors() {
@@ -149,20 +216,300 @@ fn run_check(file: String, src: String, json: bool, strict: bool,
             checker.own_analyze_module(mod_id);
         }
     }
-    if json {
-        print_diags_json(checker.diags, report_autofix);
+    Front { checker: checker, mod_id: mod_id, src: src, ok: true }
+}
+
+fn print_diags(o: Opts, diags: Diags, src: String,
+               from: i64) -> i64 {
+    if o.json {
+        print_diags_json_from(diags, o.report_autofix, from);
     } else {
-        print_diags_human(checker.diags, file, src, report_autofix);
-        if !report_autofix {
-            let n = checker.diags.autofix_count(0);
+        print_diags_human_from(diags, o.file, src, o.report_autofix,
+                               from);
+        if !o.report_autofix && from == 0 {
+            let n = diags.autofix_count(0);
             if n > 0 {
-                let t1 = checker.diags.autofix_count(1);
-                let t2 = checker.diags.autofix_count(2);
+                let t1 = diags.autofix_count(1);
+                let t2 = diags.autofix_count(2);
                 io.eprintln("autofix: {n} 处自动修（档① {t1}，档② {t2}）；--report-autofix 查看详情");
             }
         }
     }
-    if checker.diags.has_errors() { 1 } else { 0 }
+    diags.items.len() as i64
+}
+
+fn driver_main(o: Opts) -> i64 {
+    let is_build = o.cmd == "build";
+    let is_run = o.cmd == "run";
+    let is_test = o.cmd == "test";
+    // 增量缓存（批4）：源+接口哈希未变且产物在，跳过全流水线
+    if o.incremental && is_build && !o.out.is_empty() &&
+       !o.emit_c && o.emit_header.is_empty() {
+        match incremental_lookup(o) {
+            Some(code) => { return code; }
+            None => {}
+        }
+    }
+    var front = compile_front(o);
+    if !front.ok {
+        return 2;
+    }
+    var printed = print_diags(o, front.checker.diags, front.src, 0);
+    var rc: i64 = 0;
+    if front.checker.diags.has_errors() {
+        rc = 1;
+    }
+    if rc == 0 && !o.emit_header.is_empty() {
+        var g = gen_new(front.checker, front.mod_id);
+        let hdr = g.gen_emit_header(o.emit_header);
+        front.checker = g.ck;
+        match fs.write_string(o.emit_header.copy(), hdr) {
+            Ok(_) => {}
+            Err(e) => {
+                io.eprintln("heng: cannot write header {o.emit_header}");
+                rc = 2;
+            }
+        }
+    }
+    if rc == 0 && (is_build || is_run || is_test) &&
+       !(!o.emit_header.is_empty() && is_build && o.out.is_empty() &&
+         !o.lib && !o.emit_c) {
+        var g = gen_new(front.checker, front.mod_id);
+        g.require_main = !(o.lib || is_test);
+        g.test_mode = is_test;
+        g.test_filter = o.filter.copy();
+        g.has_test_filter = o.has_filter;
+        let c_src = g.gen_codegen_c();
+        front.checker = g.ck;
+        printed = print_diags(o, front.checker.diags, front.src,
+                              printed);
+        if front.checker.diags.has_errors() || c_src.is_empty() {
+            rc = 1;
+        } else if o.emit_c {
+            io.print(c_src);
+        } else {
+            let libs = collect_link_libs(front.checker, front.mod_id);
+            var out_path = o.out.copy();
+            if is_run || is_test {
+                out_path = "".copy();
+            }
+            rc = build_native(c_src, out_path, is_run || is_test,
+                              o.lib, libs);
+            if rc == 0 && o.incremental && is_build &&
+               !o.out.is_empty() {
+                incremental_store(o, front);
+            }
+        }
+    }
+    // 接口文件（批4）：check/build 成功后写 .hengi（旁路产物）
+    if rc == 0 && (o.cmd == "check" || is_build) {
+        write_interface_file(o, front);
+    }
+    rc
+}
+
+fn collect_link_libs(ck: Checker, mod_id: i64) -> List<String> {
+    var libs: List<String> = [];
+    for item in ck.ast.kids(mod_id) {
+        var holders: List<i64> = [];
+        if ck.ast.kind(item) == ND_EXTERN_BLOCK {
+            holders.push(item);
+            for kid in ck.ast.kids(item) {
+                holders.push(kid);
+            }
+        } else if ck.ast.kind(item) == ND_FN &&
+                  (ck.ast.flags(item) & FLAG_EXTERN) != 0 {
+            holders.push(item);
+        }
+        for h in holders {
+            let attr = ck.node_attr(h, "link".copy());
+            if attr < 0 {
+                continue;
+            }
+            let lib = ck.attr_arg(attr);
+            if lib.is_empty() {
+                continue;
+            }
+            if !str_list_contains(libs, lib) {
+                libs.push(lib);
+            }
+        }
+    }
+    libs
+}
+
+fn shell_quote(path: String) -> String {
+    var out = "'";
+    for c in path.chars().collect() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push_char(c);
+        }
+    }
+    out.push_str("'");
+    out
+}
+
+fn link_lib_valid(lib: String) -> bool {
+    if lib.is_empty() {
+        return false;
+    }
+    for c in lib.chars().collect() {
+        if !is_upper_c(c) && !is_lower_c(c) && !is_digit_c(c) &&
+           c != '_' && c != '-' && c != '.' && c != '/' {
+            return false;
+        }
+    }
+    true
+}
+
+// 运行外部命令并透传输出；返回退出码
+fn run_command(cmd: String, args: List<String>) -> i64 {
+    match process.run(cmd, args) {
+        Ok(out) => {
+            if !out.out.is_empty() {
+                io.print(out.out);
+            }
+            if !out.err.is_empty() {
+                io.print(out.err);
+            }
+            out.status
+        }
+        Err(e) => {
+            io.eprintln("heng: cannot run {cmd}: {e.message}");
+            2
+        }
+    }
+}
+
+fn build_native(c_src: String, out: String, run: bool,
+                lib_mode: bool, libs: List<String>) -> i64 {
+    let candidates = ["seed/runtime", "../seed/runtime",
+                      "seed/../seed/runtime"];
+    var rt_dir = "";
+    for cand in candidates {
+        if fs.exists("{cand}/heng_rt.c") {
+            rt_dir = cand;
+            break;
+        }
+    }
+    if rt_dir.is_empty() {
+        io.eprintln("heng: runtime not found (set HENG_RUNTIME_DIR)");
+        return 2;
+    }
+    let tmpl = "/tmp/heng1-gen.c";
+    match fs.write_string(tmpl.copy(), c_src) {
+        Ok(_) => {}
+        Err(e) => {
+            io.eprintln("heng: cannot write {tmpl}");
+            return 2;
+        }
+    }
+    var exe = out.copy();
+    if run || exe.is_empty() {
+        exe = "/tmp/heng1-exe".copy();
+    }
+    var libs_str = "";
+    for lib in libs {
+        if !link_lib_valid(lib) {
+            io.eprintln("heng: invalid link lib '{lib}'");
+            return 2;
+        }
+        libs_str.push_str(" -l");
+        libs_str.push_str(lib);
+    }
+    let gc_sections = " -ffunction-sections -fdata-sections";
+    let gc_link = " -Wl,--gc-sections";
+    var cmd = "";
+    let rt_c = "{rt_dir}/heng_rt.c";
+    if lib_mode {
+        let obj1 = "/tmp/heng1-obj1.o";
+        let obj2 = "/tmp/heng1-obj2.o";
+        cmd = "cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections} -c {shell_quote(tmpl)} -o {shell_quote(obj1)} && cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections} -c {shell_quote(rt_c)} -o {shell_quote(obj2)} && ar rcs {shell_quote(exe)} {shell_quote(obj1)} {shell_quote(obj2)}";
+    } else {
+        cmd = "cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections} {shell_quote(tmpl)} {shell_quote(rt_c)} -lm -pthread{libs_str}{gc_link} -o {shell_quote(exe)}";
+    }
+    let rc = run_command("sh".copy(), ["-c", cmd]);
+    if rc != 0 {
+        io.eprintln("heng: C compiler failed");
+        return 1;
+    }
+    if !run {
+        return 0;
+    }
+    let no_args: List<String> = [];
+    run_command(exe, no_args)
+}
+
+fn fmt_main(args: List<String>) -> i64 {
+    var check = false;
+    var write = false;
+    var files: List<String> = [];
+    var i: i64 = 2;
+    while i < (args.len() as i64) {
+        let a = args[i as usize].copy();
+        if a == "--check" {
+            check = true;
+        } else if a == "-w" || a == "--write" {
+            write = true;
+        } else if str_starts_with(a, "-") {
+            io.eprintln("heng fmt: unknown flag {a}");
+            return 2;
+        } else {
+            files.push(a);
+        }
+        i += 1;
+    }
+    if files.len() == 0 {
+        usage();
+        return 2;
+    }
+    if !check && !write && files.len() > 1 {
+        io.eprintln("heng fmt: stdout mode takes one file (use -w for many)");
+        return 2;
+    }
+    var rc: i64 = 0;
+    for file in files {
+        var src = "";
+        var ok = true;
+        match fs.read_to_string(file.copy()) {
+            Ok(s) => { src = s; }
+            Err(e) => { ok = false; }
+        }
+        if !ok {
+            io.eprintln("heng: cannot read {file}");
+            return 2;
+        }
+        var ast = ast_new();
+        var diags = diags_new();
+        let _mod = parse_into(ast, diags, file.copy(), src.copy());
+        if diags.has_errors() {
+            print_diags_human(diags, file, src, false);
+            rc = 1;
+        } else {
+            let out = fmt_source(src.copy());
+            if check {
+                if out != src {
+                    io.eprintln("{file}: not formatted");
+                    rc = 1;
+                }
+            } else if write {
+                if out != src {
+                    match fs.write_string(file.copy(), out) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            io.eprintln("heng: cannot write {file}");
+                            rc = 2;
+                        }
+                    }
+                }
+            } else {
+                io.print(out);
+            }
+        }
+    }
+    rc
 }
 
 // std Heng 层合并：候选目录与 seed 一致（HENG_LIB_DIR 无 S0 环境变量

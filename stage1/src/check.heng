@@ -139,6 +139,14 @@ impl Checker {
         }
     }
 
+    fn method_impl_lookup(self, ty: String, method: String) -> i64 {
+        let key = "{ty}.{method}";
+        match self.method_impl.get(key) {
+            Some(id) => id,
+            None => -1,
+        }
+    }
+
     fn impl_lookup(self, trait_name: String, ty: String) -> i64 {
         let key = "{trait_name}:{ty}";
         match self.impls.get(key) {
@@ -1478,6 +1486,37 @@ fn unify_ty(pattern: String, actual: String,
 
 // ---------- 约束 / 期望 / 模式绑定 ----------
 impl Checker {
+    // subst 编码 "T=i64;U=String" 存调用节点 aux，供 codegen 字典
+    mut fn store_subst(self, node: i64, owner: i64,
+                       subst: Map<String, String>) {
+        var buf = "".copy();
+        for kid in self.ast.kids(owner) {
+            if self.ast.kind(kid) != ND_GENERIC {
+                continue;
+            }
+            let gname = self.ast.name(kid);
+            match subst.get(gname) {
+                Some(v) => {
+                    if !buf.is_empty() {
+                        buf.push_char(';');
+                    }
+                    buf.push_str(gname);
+                    buf.push_char('=');
+                    buf.push_str(v);
+                }
+                None => {}
+            }
+        }
+        if !buf.is_empty() {
+            let old = self.ast.aux(node);
+            if old.is_empty() {
+                self.ast.set_aux(node, buf);
+            } else {
+                self.ast.set_aux(node, "{old};{buf}");
+            }
+        }
+    }
+
     mut fn check_bounds(self, owner: i64, subst: Map<String, String>,
                         node: i64) {
         for kid in self.ast.kids(owner) {
@@ -2047,6 +2086,7 @@ impl Checker {
                                                "参数".copy());
                             i += 1;
                         }
+                        self.ast.set_aux(node, "bound={bound}");
                         return subst_self(sig.ret, obj_ty);
                     }
                 }
@@ -2262,6 +2302,7 @@ impl Checker {
                     self.diag_at("E0200".copy(), node, msg.copy());
                 }
                 self.check_bounds(decl, subst, node);
+                self.store_subst(node, decl, subst);
                 return subst_str(self.fn_ret_ty(decl), subst);
             }
             let _ = self.check_args_plain(node);
@@ -2309,8 +2350,10 @@ impl Checker {
         }
         if impl_id >= 0 {
             self.check_bounds(impl_id, subst, node);
+            self.store_subst(node, impl_id, subst);
         }
         self.check_bounds(method_fn, subst, node);
+        self.store_subst(node, method_fn, subst);
         let ret = subst_str(self.fn_ret_ty(method_fn), subst);
         if ret == "Self" {
             return recv_ty;

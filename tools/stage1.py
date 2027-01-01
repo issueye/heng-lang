@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PARTS = ["common", "lexer", "parser", "check", "main"]
+PARTS = ["common", "lexer", "parser", "check", "codegen", "fmt", "incr", "bindgen", "main"]
 STAGE0 = os.path.join(ROOT, "build", "heng")
 STAGE1_SRC = os.path.join(ROOT, "build", "stage1.heng")
 STAGE1_BIN = os.path.join(ROOT, "build", "heng1")

@@ -1,0 +1,6 @@
+// bindgen 子集（M2-b 批5，SPEC §11.3）。桩：批5 实现。
+
+fn bindgen_main(args: List<String>) -> i64 {
+    io.eprintln("heng1 bindgen: not yet implemented");
+    2
+}

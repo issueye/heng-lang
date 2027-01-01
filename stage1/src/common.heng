@@ -249,7 +249,18 @@ fn source_line(src: String, want_line: i64) -> String {
 
 fn print_diags_human(diags: Diags, main_file: String, src: String,
                      report_autofix: bool) {
+    print_diags_human_from(diags, main_file, src, report_autofix, 0);
+}
+
+fn print_diags_human_from(diags: Diags, main_file: String,
+                          src: String, report_autofix: bool,
+                          from: i64) {
+    var idx: i64 = 0;
     for d in diags.items {
+        idx += 1;
+        if idx - 1 < from {
+            continue;
+        }
         if d.severity == 2 && !report_autofix {
             continue;
         }
@@ -305,7 +316,17 @@ fn json_escape(s: String) -> String {
 }
 
 fn print_diags_json(diags: Diags, report_autofix: bool) {
+    print_diags_json_from(diags, report_autofix, 0);
+}
+
+fn print_diags_json_from(diags: Diags, report_autofix: bool,
+                         from: i64) {
+    var idx: i64 = 0;
     for d in diags.items {
+        idx += 1;
+        if idx - 1 < from {
+            continue;
+        }
         if d.severity == 2 && !report_autofix {
             continue;
         }
@@ -332,4 +353,74 @@ fn print_diags_json(diags: Diags, report_autofix: bool) {
         }
         io.eprintln("{{\"code\":\"{code}\",\"severity\":\"{sev}\",\"message\":\"{msg}\",\"span\":{{\"file\":\"{file}\",\"start\":{{\"line\":{d.line},\"col\":{d.col}}},\"end\":{{\"line\":{end_line},\"col\":{end_col}}}}},\"labels\":[],\"fixes\":[{fixes}],\"autofix\":{autofix}}}");
     }
+}
+
+// ---- codegen 追加助手（M2-b）----
+// 字符下标查找（str_find 别名）
+fn str_index_of(s: String, needle: String) -> i64 {
+    str_find(s, needle)
+}
+
+// 按字符下标切 [start, end)，越界钳制
+fn str_slice(s: String, start: i64, end: i64) -> String {
+    str_sub(s, start, end - start)
+}
+
+fn str_last_index_of(s: String, needle: String) -> i64 {
+    let a = s.chars().collect();
+    let b = needle.chars().collect();
+    if b.len() == 0 || b.len() > a.len() { return -1; }
+    var i = (a.len() as i64) - (b.len() as i64);
+    while i >= 0 {
+        var ok = true;
+        var j: i64 = 0;
+        while j < (b.len() as i64) {
+            if a[(i + j) as usize] != b[j as usize] { ok = false; }
+            j += 1;
+        }
+        if ok { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+// 按单字符分隔符切分（保留空段）
+fn str_split(s: String, sep: String) -> List<String> {
+    var out: List<String> = [];
+    let a = s.chars().collect();
+    let b = sep.chars().collect();
+    if b.len() != 1 {
+        out.push(s.copy());
+        return out;
+    }
+    var cur = "";
+    var i: i64 = 0;
+    while i < (a.len() as i64) {
+        if a[i as usize] == b[0] {
+            out.push(cur.copy());
+            cur = "";
+        } else {
+            cur.push_char(a[i as usize]);
+        }
+        i += 1;
+    }
+    out.push(cur.copy());
+    out
+}
+
+fn str_to_i64(s: String) -> i64 {
+    let a = s.chars().collect();
+    var neg = false;
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < (a.len() as i64) {
+        let c = a[i as usize];
+        if c == '-' && i == 0 {
+            neg = true;
+        } else if is_digit_c(c) {
+            v = v * 10 + ((c as i64) - 48);
+        }
+        i += 1;
+    }
+    if neg { -v } else { v }
 }
