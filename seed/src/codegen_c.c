@@ -7078,21 +7078,26 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
         fprintf(stderr, "heng: runtime not found (set HENG_RUNTIME_DIR)\n");
         return 2;
     }
-    char tmpl[] = "/tmp/heng-gen-XXXXXX.c";
-    int fd = mkstemps(tmpl, 2);
-    if (fd < 0) { perror("mkstemps"); return 2; }
-    FILE *f = fdopen(fd, "w");
+    /* Deterministic build (M3-a, docs/FIXPOINT.md): the temp *directory*
+       is random (parallel builds stay safe) but every file name inside
+       it is fixed, and -ffile-prefix-map below rewrites the paths, so
+       no random name reaches __FILE__, debug info or the ELF symtab
+       STT_FILE entry.  Previously mkstemps put a random name straight
+       into the symtab, so two builds of one program differed. */
+    char dir[] = "/tmp/heng-build-XXXXXX";
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 2; }
+    char tmpl[1024], exe_tmpl[1024], obj1[1024], obj2[1024];
+    snprintf(tmpl, sizeof tmpl, "%s/gen.c", dir);
+    snprintf(exe_tmpl, sizeof exe_tmpl, "%s/exe", dir);
+    snprintf(obj1, sizeof obj1, "%s/obj1.o", dir);
+    snprintf(obj2, sizeof obj2, "%s/obj2.o", dir);
+    FILE *f = fopen(tmpl, "w");
+    if (!f) { perror("fopen"); rmdir(dir); return 2; }
     fputs(c_src, f);
     fclose(f);
 
-    char exe_tmpl[] = "/tmp/heng-exe-XXXXXX";
     const char *exe = out;
-    if (run || !out) {
-        int efd = mkstemp(exe_tmpl);
-        if (efd < 0) { perror("mkstemp"); return 2; }
-        close(efd);
-        exe = exe_tmpl;
-    }
+    if (run || !out) exe = exe_tmpl;
     const char *cc = getenv("CC");
     if (!cc) cc = "cc";
     const char *extra = getenv("HENG_CFLAGS");
@@ -7101,10 +7106,22 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
     char *q_tmpl = shell_quote(tmpl);
     char *q_rtc = shell_quote(rt_c);
     char *q_exe = shell_quote(exe);
+    /* Path remaps: generated C and runtime get fixed logical names
+       regardless of temp dir / runtime candidate that matched. */
+    char map_gen[1200], map_rtc[1200], map_rt[1200];
+    snprintf(map_gen, sizeof map_gen, "%s=heng-gen.c", tmpl);
+    snprintf(map_rtc, sizeof map_rtc, "%s=heng_rt.c", rt_c);
+    snprintf(map_rt, sizeof map_rt, "%s=heng-runtime", rt_h_dir);
+    char *q_map_gen = shell_quote(map_gen);
+    char *q_map_rtc = shell_quote(map_rtc);
+    char *q_map_rt = shell_quote(map_rt);
     char libs[2048] = "";
     for (int i = 0; i < n_link_libs; i++) {
         if (!hg_link_lib_valid(link_libs[i])) {
             fprintf(stderr, "heng: invalid link lib '%s'\n", link_libs[i]);
+            free(q_rt); free(q_tmpl); free(q_rtc); free(q_exe);
+            free(q_map_gen); free(q_map_rtc); free(q_map_rt);
+            unlink(tmpl); rmdir(dir);
             return 2;
         }
         strncat(libs, " -l", sizeof libs - strlen(libs) - 1);
@@ -7116,27 +7133,36 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
        HENG_NO_GC_SECTIONS=1 opts out (e.g. cross CC without --gc-sections). */
     const char *gc_sections = "";
     const char *gc_link = "";
+    const char *det_link = "";
 #if defined(__ELF__)
     if (!getenv("HENG_NO_GC_SECTIONS")) {
         gc_sections = " -ffunction-sections -fdata-sections";
         gc_link = " -Wl,--gc-sections";
     }
+    /* Explicit sha1: some ld configurations default --build-id to a
+       random uuid, which alone would break byte identity. */
+    det_link = " -Wl,--build-id=sha1";
 #endif
+    /* -g0/-fno-ident after HENG_CFLAGS so a stray -g in the environment
+       cannot reintroduce path-bearing debug info / .comment. */
+    char det[4096];
+    snprintf(det, sizeof det,
+             " -g0 -fno-ident -ffile-prefix-map=%s"
+             " -ffile-prefix-map=%s -ffile-prefix-map=%s",
+             q_map_gen, q_map_rtc, q_map_rt);
     char cmd[16384];
     int rc;
     if (lib_mode) {
-        char obj1[] = "/tmp/heng-obj1-XXXXXX.o";
-        char obj2[] = "/tmp/heng-obj2-XXXXXX.o";
-        int fd1 = mkstemps(obj1, 2); if (fd1 >= 0) close(fd1);
-        int fd2 = mkstemps(obj2, 2); if (fd2 >= 0) close(fd2);
         char *q_o1 = shell_quote(obj1);
         char *q_o2 = shell_quote(obj2);
+        /* Fixed member basenames (obj1.o/obj2.o) keep the archive
+           deterministic under GNU ar's default deterministic mode. */
         snprintf(cmd, sizeof cmd,
-                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s -c %s -o %s && "
-                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s -c %s -o %s && "
+                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s%s -c %s -o %s && "
+                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s%s -c %s -o %s && "
                  "ar rcs %s %s %s",
-                 cc, q_rt, extra, gc_sections, q_tmpl, q_o1,
-                 cc, q_rt, extra, gc_sections, q_rtc, q_o2,
+                 cc, q_rt, extra, gc_sections, det, q_tmpl, q_o1,
+                 cc, q_rt, extra, gc_sections, det, q_rtc, q_o2,
                  q_exe, q_o1, q_o2);
         rc = system(cmd);
         unlink(obj1); unlink(obj2);
@@ -7148,22 +7174,25 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
 #else
         const char *pthread_flag = " -pthread";
 #endif
-        snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s %s %s -lm%s%s%s -o %s",
-                 cc, q_rt, extra, gc_sections, q_tmpl, q_rtc, pthread_flag, libs, gc_link, q_exe);
+        snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s%s %s %s -lm%s%s%s%s -o %s",
+                 cc, q_rt, extra, gc_sections, det, q_tmpl, q_rtc, pthread_flag, libs, gc_link, det_link, q_exe);
         rc = system(cmd);
     }
     free(q_rt); free(q_tmpl); free(q_rtc); free(q_exe);
+    free(q_map_gen); free(q_map_rtc); free(q_map_rt);
     unlink(tmpl);
     if (rc != 0) {
         fprintf(stderr, "heng: C compiler failed\n");
         if (run || !out) unlink(exe_tmpl);
+        rmdir(dir);
         return 1;
     }
-    if (!run) return 0;
+    if (!run) { rmdir(dir); return 0; }
     char *q_run = shell_quote(exe);
     rc = system(q_run);
     free(q_run);
     unlink(exe_tmpl);
+    rmdir(dir);
     if (WIFEXITED(rc)) return WEXITSTATUS(rc);
     if (WIFSIGNALED(rc)) return 128 + WTERMSIG(rc);
     return 1;

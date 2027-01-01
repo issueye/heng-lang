@@ -7919,8 +7919,13 @@ impl Gen {
             self.ck.ast.nodes[like as usize].col,
             self.ck.ast.nodes[like as usize].end_line,
             self.ck.ast.nodes[like as usize].end_col);
-        self.ck.ast.set_name(node, name);
-        self.ck.ast.set_ty(node, ty);
+        // name/ty 是借用参数，set_name/set_ty 是 take：必须 copy，
+        // 否则 AST 节点与调用方（如 GenCapPlan）共享同一 String buf，
+        // 两边 drop 双重释放（M3-a ASan 实测 conc-03 堆损坏；
+        // 借用实参传 take 形参未自动克隆是 codegen 既有缺口，
+        // 此处源级规避，其余合成节点处已 .copy()）。
+        self.ck.ast.set_name(node, name.copy());
+        self.ck.ast.set_ty(node, ty.copy());
         node
     }
 

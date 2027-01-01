@@ -8,7 +8,11 @@ never silently counted as pass.
 import os, re, subprocess, sys, glob, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HENG = os.path.join(ROOT, "build", "heng")
+# HENG env override lets the fixpoint gate run the suite under the
+# self-compiled hengc2 (tools/fixpoint.py); default is stage0.
+HENG = os.environ.get("HENG") or os.path.join(ROOT, "build", "heng")
+if not os.path.isabs(HENG):
+    HENG = os.path.join(ROOT, HENG)
 CASES = sorted(glob.glob(os.path.join(ROOT, "docs", "conformance", "*.heng")))
 
 # Cases whose feature stage has not landed yet: name-prefix -> reason.

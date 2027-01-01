@@ -19,7 +19,10 @@ fmt 与 stage0 逐字一致）；批4 接口文件 + 增量缓存
 验收：stage0 严格模式编译 stage1 成功（20757 行）；stage1 编译
 examples+conformance 可运行例 39 例运行输出/退出码与 stage0 一致
 （`make stage1-compare` 含 run-compare 门禁）；stage1 自编译冒烟
-（emit C -> cc -> check/run）通过，fixpoint 字节一致留 M3-a。
+（emit C -> cc -> check/run）通过。M3-a fixpoint 已完成：
+heng1 自编译 hengc2、hengc2 自编译 hengc3，生成 C 与两代二进制
+逐字节一致，conformance 在 hengc2 下全过（`make fixpoint`，
+确定性审计见 docs/FIXPOINT.md）。
 
 ## 结构
 
@@ -41,6 +44,7 @@ stage0 只编译单文件（跨模块 import 报 E0901），故模块为源码�
 ```sh
 make stage1          # 拼接 + stage0 严格检查 + 构建 build/heng1
 make stage1-compare  # stage0 vs stage1 诊断对比（examples+conformance）
+make fixpoint        # M3-a 自举字节一致 + hengc2 conformance（慢）
 ./build/heng1 check docs/examples/01-hello.heng
 ```
 
@@ -65,7 +69,9 @@ W0702）、所有权核心（资源 use-after-take E0501、逃逸捕获 E0404、
 未覆盖（M2-b 后明示）：
 - 环境变量（`HENG_LIB_DIR`/`HENG_RUNTIME_DIR`/`CC`/`HENG_CFLAGS`）
   无 S0 API 不读；临时文件固定名 `/tmp/heng1-*`，并行构建互踩；
-  子进程输出捕获后打印，stdout/stderr 交错顺序丢失。
+  子进程输出捕获后打印，stdout/stderr 交错顺序丢失（流向正确：
+  stderr 逐行转 stderr，M3-a fixpoint conformance 暴露并修复；
+  末行无换行时补换行）。
 - 增量只加速无变更重编；改函数体全量重编（docs/INCREMENTAL.md）。
 - bindgen 子集外：函数指针/位域/union/变参/宏展开，跳过并注释。
 - select 为 100us 轮询（无 condvar fan-in），无超时变体；
@@ -83,6 +89,11 @@ W0702）、所有权核心（资源 use-after-take E0501、逃逸捕获 E0404、
   码点构造 char 的路径；不影响诊断码，影响字符串字面量内容保真。
 - 诊断 labels/fixes 的机器可读 edits（JSON 中 labels 为空、
   fixes 仅标题）；人类格式含 span/源码行/修复建议文本。
+- 借用参数/字段直接传 `take` 形参时 codegen 未自动克隆，接收方
+  存储后与调用方共享 buf、双重释放（M3-a ASan 实测
+  `synth_path` 合成节点触发 conc-03 堆损坏，已源级 `.copy()`
+  规避；codegen 根治留后续阶段，写 stage1 时同类传参须显式
+  `.copy()`）。
 
 ## stage0 限制（写 stage1 时实测，代码中已规避）
 
@@ -96,5 +107,5 @@ W0702）、所有权核心（资源 use-after-take E0501、逃逸捕获 E0404、
 - 尾部裸 `-1`/`[]` 会被解析成二元/索引续接：用 `return -1;` 或
   先绑定变量。
 - `Map.insert` 返回 Option，作块尾值会污染分支类型：`let _ =`。
-- 生成 C 约 4.8MB，`-O2` 编译数分钟：`tools/stage1.py build`
+- 全量 stage1 生成 C 约 14MB，`-O2` 编译数分钟：`tools/stage1.py build`
   经 `HENG_CFLAGS=-O0` 构建（约 10 秒）。

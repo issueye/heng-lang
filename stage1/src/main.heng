@@ -365,6 +365,26 @@ fn link_lib_valid(lib: String) -> bool {
     true
 }
 
+// 子进程 stderr 逐行转到本进程 stderr。冻结 std 面只有
+// io.eprintln 无 io.eprint（SPEC §12.3），故按行转发：末行无换行
+// 时补一个换行。原实现把 stderr 打到 stdout，cc 警告污染程序
+// stdout、panic 信息错流，M3-a fixpoint 的 hengc2 conformance
+// 暴露（6 例失败）；stdout/stderr 交错顺序仍丢失（捕获后打印）。
+fn eprint_text(s: String) {
+    var line = "";
+    for c in s.chars().collect() {
+        if c == '\n' {
+            io.eprintln(line);
+            line = "";
+        } else {
+            line.push_char(c);
+        }
+    }
+    if !line.is_empty() {
+        io.eprintln(line);
+    }
+}
+
 // 运行外部命令并透传输出；返回退出码
 fn run_command(cmd: String, args: List<String>) -> i64 {
     match process.run(cmd, args) {
@@ -373,7 +393,7 @@ fn run_command(cmd: String, args: List<String>) -> i64 {
                 io.print(out.out);
             }
             if !out.err.is_empty() {
-                io.print(out.err);
+                eprint_text(out.err);
             }
             out.status
         }
@@ -421,15 +441,23 @@ fn build_native(c_src: String, out: String, run: bool,
         libs_str.push_str(lib);
     }
     let gc_sections = " -ffunction-sections -fdata-sections";
-    let gc_link = " -Wl,--gc-sections";
+    // 确定性构建（M3-a，docs/FIXPOINT.md）：固定临时名之外再加
+    // -g0/-fno-ident/路径重映射与显式 build-id=sha1（部分 ld 默认
+    // uuid 随机），使同一程序两次 build 字节一致。临时名固定带来的
+    // 并行构建互踩是既有已知限制（S0 无 mkdtemp API）。
+    let gc_link = " -Wl,--gc-sections -Wl,--build-id=sha1";
     var cmd = "";
     let rt_c = "{rt_dir}/heng_rt.c";
+    let map_gen = shell_quote("{tmpl}=heng-gen.c");
+    let map_rtc = shell_quote("{rt_c}=heng_rt.c");
+    let map_rt = shell_quote("{rt_dir}=heng-runtime");
+    let det = " -g0 -fno-ident -ffile-prefix-map={map_gen} -ffile-prefix-map={map_rtc} -ffile-prefix-map={map_rt}";
     if lib_mode {
         let obj1 = "/tmp/heng1-obj1.o";
         let obj2 = "/tmp/heng1-obj2.o";
-        cmd = "cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections} -c {shell_quote(tmpl)} -o {shell_quote(obj1)} && cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections} -c {shell_quote(rt_c)} -o {shell_quote(obj2)} && ar rcs {shell_quote(exe)} {shell_quote(obj1)} {shell_quote(obj2)}";
+        cmd = "cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(tmpl)} -o {shell_quote(obj1)} && cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(rt_c)} -o {shell_quote(obj2)} && ar rcs {shell_quote(exe)} {shell_quote(obj1)} {shell_quote(obj2)}";
     } else {
-        cmd = "cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections} {shell_quote(tmpl)} {shell_quote(rt_c)} -lm -pthread{libs_str}{gc_link} -o {shell_quote(exe)}";
+        cmd = "cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} {shell_quote(tmpl)} {shell_quote(rt_c)} -lm -pthread{libs_str}{gc_link} -o {shell_quote(exe)}";
     }
     let rc = run_command("sh".copy(), ["-c", cmd]);
     if rc != 0 {

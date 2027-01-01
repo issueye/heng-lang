@@ -60,4 +60,11 @@ stage1: build/heng
 stage1-compare: stage1
 	python3 tools/stage1.py compare
 
-.PHONY: stage1 stage1-compare
+# M3-a fixpoint: heng1 self-compiles to hengc2, hengc2 to hengc3;
+# generated C and binaries must be byte-identical, then conformance
+# runs under hengc2 (docs/FIXPOINT.md). Slow: two cc runs over
+# the full generated C.
+fixpoint: stage1
+	python3 tools/fixpoint.py
+
+.PHONY: stage1 stage1-compare fixpoint
