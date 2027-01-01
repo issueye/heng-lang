@@ -9,6 +9,12 @@ HENG = os.path.join(ROOT, "build", "heng")
 ENV = dict(os.environ,
            HENG_RUNTIME_DIR=os.path.join(ROOT, "seed", "runtime"),
            HENG_LIB_DIR=os.path.join(ROOT, "lib", "std"))
+# LeakSanitizer is Linux-only in practice: on macOS (Apple clang ASan)
+# detect_leaks=1 aborts every ASan binary at startup ("detect_leaks is
+# not supported on this platform", rc=134). Leak gate stays on Linux;
+# macOS still runs ASan/UBSan proper.
+ASAN_OPTIONS = "detect_leaks=1" if sys.platform.startswith("linux") \
+    else "detect_leaks=0"
 
 failures = []
 
@@ -106,12 +112,12 @@ def main():
     for fname, want in examples:
         with tempfile.TemporaryDirectory() as cwd:
             env = dict(ENV, HENG_CFLAGS="-fsanitize=address,undefined -g",
-                       ASAN_OPTIONS="detect_leaks=1")
+                       ASAN_OPTIONS=ASAN_OPTIONS)
             p = subprocess.run([HENG, "run", os.path.join(ROOT, "docs", "examples", fname)],
                                capture_output=True, text=True, cwd=cwd, env=env, timeout=120)
             check(f"example {fname} generated ASan",
                   p.returncode == 0 and p.stdout == want and "Sanitizer" not in p.stderr,
-                  f"rc={p.returncode} err={p.stderr[:400]!r}")
+                  f"rc={p.returncode} err={p.stderr[-400:]!r}")
 
     # S8 batch1: std method surface for examples/08 + match/mut-fn fixes
     expect_run("s8 chars collect + char methods", """
@@ -634,12 +640,12 @@ fn main() !io !alloc {
             with open(path, "w", encoding="utf-8") as f:
                 f.write(src)
             env = dict(ENV, HENG_CFLAGS="-fsanitize=address,undefined -g",
-                       ASAN_OPTIONS="detect_leaks=1")
+                       ASAN_OPTIONS=ASAN_OPTIONS)
             p = subprocess.run([HENG, "run", path], capture_output=True, text=True,
                                cwd=cwd, env=env, timeout=120)
             check(name, p.returncode == 0 and p.stdout == want_stdout
                   and "Sanitizer" not in p.stderr,
-                  f"rc={p.returncode} out={p.stdout!r} err={p.stderr[:400]!r}")
+                  f"rc={p.returncode} out={p.stdout!r} err={p.stderr[-400:]!r}")
 
     expect_report("closure borrow capture mutates outer", """
 import std.io;
