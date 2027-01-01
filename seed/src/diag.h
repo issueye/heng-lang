@@ -29,6 +29,8 @@ typedef struct {
     const char *source;  /* for snippet rendering */
     const char *main_file; /* spans in other files get no snippet */
     int error_count;
+    const char **line_starts; /* lazy snippet index into source, or NULL */
+    size_t n_line_starts;
 } HgDiags;
 
 void hg_diags_init(HgDiags *d, HgArena *arena, const char *source);

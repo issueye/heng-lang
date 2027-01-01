@@ -72,25 +72,25 @@ typedef struct {
     HgCodegenOpts opts;
 } Gen;
 
+static void emit_reserve(Gen *g, size_t extra) {
+    if (g->len + extra + 1 <= g->cap) return;
+    g->cap = (g->len + extra + 1) * 2 + 4096;
+    g->buf = realloc(g->buf, g->cap);
+    if (!g->buf) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
+}
 static void emit(Gen *g, const char *fmt, ...) {
+    emit_reserve(g, 256);
     va_list ap; va_start(ap, fmt);
     va_list aq; va_copy(aq, ap);
-    int need = vsnprintf(NULL, 0, fmt, aq);
-    va_end(aq);
-    if (need < 0) { va_end(ap); return; }
-    char *tmp = malloc((size_t)need + 1);
-    if (!tmp) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
-    vsnprintf(tmp, (size_t)need + 1, fmt, ap);
+    int need = vsnprintf(g->buf + g->len, g->cap - g->len, fmt, ap);
     va_end(ap);
-    size_t n = (size_t)need;
-    if (g->len + n + 1 > g->cap) {
-        g->cap = (g->len + n + 1) * 2 + 4096;
-        g->buf = realloc(g->buf, g->cap);
-        if (!g->buf) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
+    if (need < 0) { va_end(aq); return; }
+    if ((size_t)need >= g->cap - g->len) {
+        emit_reserve(g, (size_t)need);
+        vsnprintf(g->buf + g->len, g->cap - g->len, fmt, aq);
     }
-    memcpy(g->buf + g->len, tmp, n + 1);
-    g->len += n;
-    free(tmp);
+    va_end(aq);
+    g->len += (size_t)need;
 }
 static char *arena_printf(Gen *g, const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -98,12 +98,9 @@ static char *arena_printf(Gen *g, const char *fmt, ...) {
     int need = vsnprintf(NULL, 0, fmt, aq);
     va_end(aq);
     if (need < 0) { va_end(ap); return hg_arena_strdup(g->arena, ""); }
-    char *tmp = malloc((size_t)need + 1);
-    if (!tmp) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
-    vsnprintf(tmp, (size_t)need + 1, fmt, ap);
+    char *out = hg_arena_alloc_raw(g->arena, (size_t)need + 1);
+    vsnprintf(out, (size_t)need + 1, fmt, ap);
     va_end(ap);
-    char *out = hg_arena_strdup(g->arena, tmp);
-    free(tmp);
     return out;
 }
 static void unsupported(Gen *g, HgNode *n, const char *what) {
@@ -120,6 +117,10 @@ static char *mangle(Gen *g, const char *ty) {
 }
 static void emit_line(Gen *g, HgNode *n) {
     if (!n || !n->span.file) return;
+    if (!strchr(n->span.file, '"') && !strchr(n->span.file, '\\')) {
+        emit(g, "\n#line %d \"%s\"\n", n->span.line, n->span.file);
+        return;
+    }
     emit(g, "\n#line %d \"", n->span.line);
     for (const char *p = n->span.file; *p; p++) {
         if (*p == '"' || *p == '\\') emit(g, "\\");
@@ -6294,6 +6295,18 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
         strncat(libs, " -l", sizeof libs - strlen(libs) - 1);
         strncat(libs, link_libs[i], sizeof libs - strlen(libs) - 1);
     }
+    /* Dead-section elimination: generated C + runtime carry dict/thunk
+       boilerplate for every type seen; without this hello is ~125KiB
+       stripped, with it ~19KiB (S9, docs/BENCH.md).  ELF/GNU-ld only;
+       HENG_NO_GC_SECTIONS=1 opts out (e.g. cross CC without --gc-sections). */
+    const char *gc_sections = "";
+    const char *gc_link = "";
+#if defined(__ELF__)
+    if (!getenv("HENG_NO_GC_SECTIONS")) {
+        gc_sections = " -ffunction-sections -fdata-sections";
+        gc_link = " -Wl,--gc-sections";
+    }
+#endif
     char cmd[16384];
     int rc;
     if (lib_mode) {
@@ -6304,18 +6317,18 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
         char *q_o1 = shell_quote(obj1);
         char *q_o2 = shell_quote(obj2);
         snprintf(cmd, sizeof cmd,
-                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s -c %s -o %s && "
-                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s -c %s -o %s && "
+                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s -c %s -o %s && "
+                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s -c %s -o %s && "
                  "ar rcs %s %s %s",
-                 cc, q_rt, extra, q_tmpl, q_o1,
-                 cc, q_rt, extra, q_rtc, q_o2,
+                 cc, q_rt, extra, gc_sections, q_tmpl, q_o1,
+                 cc, q_rt, extra, gc_sections, q_rtc, q_o2,
                  q_exe, q_o1, q_o2);
         rc = system(cmd);
         unlink(obj1); unlink(obj2);
         free(q_o1); free(q_o2);
     } else {
-        snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s %s %s -lm -pthread%s -o %s",
-                 cc, q_rt, extra, q_tmpl, q_rtc, libs, q_exe);
+        snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s %s %s -lm -pthread%s%s -o %s",
+                 cc, q_rt, extra, gc_sections, q_tmpl, q_rtc, libs, gc_link, q_exe);
         rc = system(cmd);
     }
     free(q_rt); free(q_tmpl); free(q_rtc); free(q_exe);

@@ -95,8 +95,28 @@ static void print_one_human(HgDiags *d, HgDiag *g, FILE *out) {
     /* snippet only when the span belongs to the main source file */
     if (d->source && g->span.line > 0 && g->span.file &&
         (!d->main_file || strcmp(d->main_file, g->span.file) == 0)) {
-        const char *p = d->source;
-        for (int ln = 1; ln < g->span.line && *p; p++) if (*p == '\n') ln++;
+        /* line index built once: per-diag rescan from source start made
+           --report-autofix / many-error output quadratic in file size */
+        if (!d->line_starts) {
+            size_t cap = 1024, n = 0;
+            const char **starts = malloc(cap * sizeof *starts);
+            if (!starts) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
+            starts[n++] = d->source;
+            for (const char *p = d->source; *p; p++) {
+                if (*p != '\n') continue;
+                if (n == cap) {
+                    cap *= 2;
+                    starts = realloc(starts, cap * sizeof *starts);
+                    if (!starts) { fprintf(stderr, "heng: out of memory\n"); exit(1); }
+                }
+                starts[n++] = p + 1;
+            }
+            d->line_starts = starts;
+            d->n_line_starts = n;
+        }
+        const char *p = (size_t)g->span.line <= d->n_line_starts
+                            ? d->line_starts[g->span.line - 1]
+                            : d->source + strlen(d->source);
         const char *e = strchr(p, '\n');
         fprintf(out, "   | %.*s\n", e ? (int)(e - p) : (int)strlen(p), p);
         fprintf(out, "   | %*s^\n", g->span.col > 0 ? g->span.col - 1 : 0, "");
