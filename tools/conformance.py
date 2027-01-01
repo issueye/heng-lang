@@ -98,7 +98,7 @@ def check_autofix_three_piece(path, meta, update):
     # piece 1: pass + report contains expected rule/kind/tier
     rc, out, err = run_cmd([HENG, "run", "--report-autofix", path])
     if rc != 0:
-        fails.append(f"{name} [pass]: rc={rc} err={err.strip()[:200]!r}")
+        fails.append(f"{name} [pass]: rc={rc} err={err.strip()[-600:]!r}")
     else:
         if f" {kind} tier{tier}" not in err:
             fails.append(f"{name} [pass]: want autofix {kind} tier{tier}, "
@@ -132,12 +132,12 @@ def check_autofix_three_piece(path, meta, update):
         code = STRICT_CODE.get(rule or "", "E0500")
         if rc == 0 or f"error[{code}]" not in err:
             fails.append(f"{name} [strict]: tier2 must fail with {code}, "
-                         f"got rc={rc} err={err.strip()[:200]!r}")
+                         f"got rc={rc} err={err.strip()[-600:]!r}")
     else:
         if rc != 0:
             fails.append(f"{name} [strict]: tier1 stays automatic under "
                          f"strict mode (SPEC §7.1), got rc={rc} "
-                         f"err={err.strip()[:200]!r}")
+                         f"err={err.strip()[-600:]!r}")
     return fails
 
 
@@ -171,7 +171,7 @@ def main():
                 if rc == 0 and out.strip() == want:
                     passed += 1
                 else:
-                    failed += 1; failures.append(f"{name}: want stdout {want!r}, got rc={rc} out={out.strip()!r} err={err.strip()[:200]!r}")
+                    failed += 1; failures.append(f"{name}: want stdout {want!r}, got rc={rc} out={out.strip()!r} err={err.strip()[-600:]!r}")
             elif case == "run-exit":
                 want_rc = int(re.search(r"exit:\s*(\d+)", expect).group(1))
                 want_err = expect.split("stderr:", 1)[1].strip() if "stderr:" in expect else None
@@ -179,21 +179,21 @@ def main():
                 if rc == want_rc and (want_err is None or want_err in err):
                     passed += 1
                 else:
-                    failed += 1; failures.append(f"{name}: want exit {want_rc} stderr {want_err!r}, got rc={rc} err={err.strip()[:200]!r}")
+                    failed += 1; failures.append(f"{name}: want exit {want_rc} stderr {want_err!r}, got rc={rc} err={err.strip()[-600:]!r}")
             elif case == "test":
                 want = expect.split("stdout:", 1)[1].strip()
                 rc, out, err = run_cmd([HENG, "test", path])
                 if rc == 0 and want in out:
                     passed += 1
                 else:
-                    failed += 1; failures.append(f"{name}: want test stdout {want!r}, got rc={rc} out={out.strip()!r} err={err.strip()[:200]!r}")
+                    failed += 1; failures.append(f"{name}: want test stdout {want!r}, got rc={rc} out={out.strip()!r} err={err.strip()[-600:]!r}")
             elif case == "run-panic":
                 want = expect.split("panic:", 1)[1].strip()
                 rc, out, err = run_cmd([HENG, "run", path])
                 if rc == 101 and f"panic: {want}" in err and "-->" in err:
                     passed += 1
                 else:
-                    failed += 1; failures.append(f"{name}: want panic {want!r} rc=101, got rc={rc} err={err.strip()[:200]!r}")
+                    failed += 1; failures.append(f"{name}: want panic {want!r} rc=101, got rc={rc} err={err.strip()[-600:]!r}")
             elif case == "autofix":
                 rule_m = re.search(r"(A\d+)", meta.get("spec", ""))
                 if rule_m:

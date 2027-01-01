@@ -2501,16 +2501,20 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
                 const char *elem_c = c_type(g, elem);
                 emit(g, "({ HgList __rxs = ");
                 gen_expr(g, hg_node_kid(n, 1), NULL);
+                /* hg_mem_alloc/hg_mem_free, not malloc/free: generated C
+                   deliberately omits <stdlib.h> (user extern conflicts),
+                   and implicit declarations are errors on gcc>=14/clang */
                 emit(g, "; size_t __n = hg_list_len(__rxs); "
-                        "void **__hs = malloc((__n ? __n : 1) * sizeof(void*)); "
+                        "void **__hs = hg_mem_alloc(__n ? __n : 1, sizeof(void*), __FILE__, __LINE__, 0); "
                         "for (size_t __i = 0; __i < __n; __i++) "
                         "__hs[__i] = *(void**)hg_list_get_unchecked(__rxs, __i); "
-                        "void *__box = malloc(sizeof(%s)); "
+                        "void *__box = hg_mem_alloc(1, sizeof(%s), __FILE__, __LINE__, 0); "
                         "int64_t __idx = hg_chan_select_any(__hs, __n, __box); "
-                        "free(__hs); hg_list_drop(__rxs); "
+                        "hg_mem_free(__hs); hg_list_drop(__rxs); "
                         "%s __r; __r.tag = __idx < 0 ? 0 : 1; "
                         "if (__idx >= 0) { %s __t; __t.v0 = __idx; "
-                        "__t.v1 = *(%s*)__box; free(__box); __r.val = __t; } "
+                        "__t.v1 = *(%s*)__box; __r.val = __t; } "
+                        "hg_mem_free(__box); "
                         "__r; })", elem_c, opt_c, tup_c, elem_c);
                 return;
             }
@@ -7285,8 +7289,8 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
         /* Fixed member basenames (obj1.o/obj2.o) keep the archive
            deterministic under GNU ar's default deterministic mode. */
         snprintf(cmd, sizeof cmd,
-                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s%s -c %s -o %s && "
-                 "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s%s -c %s -o %s && "
+                 "%s -std=c11 -O2 -Wall -Werror=implicit-function-declaration -Wno-builtin-declaration-mismatch -I%s %s%s%s -c %s -o %s && "
+                 "%s -std=c11 -O2 -Wall -Werror=implicit-function-declaration -Wno-builtin-declaration-mismatch -I%s %s%s%s -c %s -o %s && "
                  "ar rcs %s %s %s",
                  cc, q_rt, extra, gc_sections, det, q_tmpl, q_o1,
                  cc, q_rt, extra, gc_sections, det, q_rtc, q_o2,
@@ -7301,7 +7305,7 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
 #else
         const char *pthread_flag = " -pthread";
 #endif
-        snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s%s %s %s -lm%s%s%s%s -o %s",
+        snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -Werror=implicit-function-declaration -Wno-builtin-declaration-mismatch -I%s %s%s%s %s %s -lm%s%s%s%s -o %s",
                  cc, q_rt, extra, gc_sections, det, q_tmpl, q_rtc, pthread_flag, libs, gc_link, det_link, q_exe);
         rc = system(cmd);
     }
