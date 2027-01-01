@@ -364,3 +364,27 @@ void hg_elem_clone_join(void *elem);
 void hg_elem_drop_join(void *elem);
 void hg_elem_clone_scope(void *elem);
 void hg_elem_drop_scope(void *elem);
+
+/* ---- S8 FFI / unsafe (SPEC §11) ---- */
+/* mem.alloc/free: uninitialized allocation; alloc(0) returns NULL;
+   free(NULL) is a no-op. Overflow / OOM panics. */
+void *hg_mem_alloc(size_t count, size_t elem_size, const char *file, int line, int col);
+void hg_mem_free(void *p);
+/* get_unchecked: no bounds check (caller guarantees, unsafe only). */
+void *hg_list_get_unchecked(HgList list, size_t i);
+void *hg_span_get_unchecked(HgSpan span, size_t i);
+/* CString/CStr share HgString layout. from_string returns false (and
+   leaves *out untouched) when the string contains an interior NUL. */
+bool hg_cstring_from_string(HgString s, HgString *out);
+HgString hg_cstr_from_ptr(const uint8_t *p); /* copies up to NUL; NULL -> empty */
+uint8_t *hg_cstring_as_ptr(HgString s);
+/* CBox[T]: owns a C pointer + deleter; refcounted handle (void*).
+   Drop of the last reference calls deleter(ptr) exactly once. */
+void *hg_cbox_new(void *ptr, void (*deleter)(void *));
+void *hg_cbox_clone(void *box);
+void hg_cbox_drop(void *box);
+void *hg_cbox_as_ptr(void *box);
+void hg_elem_clone_cbox(void *elem);
+void hg_elem_drop_cbox(void *elem);
+/* Panic must not unwind across FFI: print captured panic and abort. */
+void hg_ffi_panic_abort(void);

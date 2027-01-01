@@ -449,7 +449,8 @@ static HgNode *parse_item(Parser *p) {
         expect_punct(p, "=");
         hg_node_add(item, parse_type(p));
         eat_punct(p, ";");
-    } else if (is_kw(p, "extern") && peekn(p, 1)->kind == TK_STRING) {
+    } else if (is_kw(p, "extern") && peekn(p, 1)->kind == TK_STRING &&
+               peekn(p, 2)->kind == TK_PUNCT && strcmp(peekn(p, 2)->text, "{") == 0) {
         advance(p);
         item = node(p, ND_EXTERN_BLOCK, cur(p)->span);
         item->aux = dup(p, cur(p)->text ? cur(p)->text : ""); advance(p);

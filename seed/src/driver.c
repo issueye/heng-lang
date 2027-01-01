@@ -18,13 +18,17 @@ typedef struct {
     bool dump_ast;
     bool emit_c;      /* build: print generated C to stdout instead of compiling */
     const char *out;  /* -o path for build */
+    const char *emit_header; /* S8: --emit-header=path */
+    bool lib;         /* S8: --lib static archive, no main required */
+    const char *filter; /* S8: test --filter=substr */
 } Opts;
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: heng <check|build|run> [--diagnostics=json] [--report-autofix] "
+        "usage: heng <check|build|run|test> [--diagnostics=json] [--report-autofix] "
         "[--strict-ownership] [--autofix-budget=N] "
-        "[--dump-ast] [--emit-c] [-o out] <file.heng>\n"
+        "[--dump-ast] [--emit-c] [--lib] [--emit-header=path] "
+        "[--filter=substr] [-o out] <file.heng>\n"
         "       heng --version\n");
 }
 
@@ -118,6 +122,9 @@ int hg_driver_main(int argc, char **argv) {
             o.autofix_budget = atoi(argv[i] + 17);
         else if (strcmp(argv[i], "--dump-ast") == 0) o.dump_ast = true;
         else if (strcmp(argv[i], "--emit-c") == 0) o.emit_c = true;
+        else if (strncmp(argv[i], "--emit-header=", 14) == 0) o.emit_header = argv[i] + 14;
+        else if (strcmp(argv[i], "--lib") == 0) o.lib = true;
+        else if (strncmp(argv[i], "--filter=", 9) == 0) o.filter = argv[i] + 9;
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) o.out = argv[++i];
         else if (argv[i][0] == '-') { fprintf(stderr, "heng: unknown flag %s\n", argv[i]); return 2; }
         else o.file = argv[i];
@@ -126,7 +133,8 @@ int hg_driver_main(int argc, char **argv) {
     bool is_check = strcmp(o.cmd, "check") == 0;
     bool is_build = strcmp(o.cmd, "build") == 0;
     bool is_run = strcmp(o.cmd, "run") == 0;
-    if (!is_check && !is_build && !is_run) { usage(); return 2; }
+    bool is_test = strcmp(o.cmd, "test") == 0;
+    if (!is_check && !is_build && !is_run && !is_test) { usage(); return 2; }
 
     HgArena *arena = hg_arena_new();
     HgDiags diags; char *src = NULL;
@@ -135,13 +143,55 @@ int hg_driver_main(int argc, char **argv) {
     size_t printed = print_diags(&o, &diags, 0);
     int rc = hg_diags_has_errors(&diags) ? 1 : 0;
 
-    if (rc == 0 && (is_build || is_run)) {
-        char *c_src = hg_codegen_c(arena, mod, &diags);
+    if (rc == 0 && o.emit_header) {
+        char *hdr = hg_emit_header(arena, mod, &diags, o.emit_header);
+        FILE *hf = fopen(o.emit_header, "w");
+        if (!hf) {
+            fprintf(stderr, "heng: cannot write header %s\n", o.emit_header);
+            rc = 2;
+        } else {
+            fputs(hdr, hf);
+            fclose(hf);
+        }
+    }
+    if (rc == 0 && (is_build || is_run || is_test) &&
+        !(o.emit_header && is_build && !o.out && !o.lib && !o.emit_c)) {
+        HgCodegenOpts copts = { .require_main = !(o.lib || is_test),
+                                .test_mode = is_test,
+                                .test_filter = o.filter };
+        char *c_src = hg_codegen_c_opts(arena, mod, &diags, &copts);
         print_diags(&o, &diags, printed);
         if (hg_diags_has_errors(&diags) || !c_src) rc = 1;
         else if (o.emit_c) { fputs(c_src, stdout); }
         else {
-            rc = hg_build_native(o.file, c_src, is_run ? NULL : o.out, is_run);
+            /* collect #[link] libs from extern blocks / declarations */
+            const char *libs[64]; int nlibs = 0;
+            for (size_t i = 0; i < mod->kids.len && nlibs < 64; i++) {
+                HgNode *item = hg_node_kid(mod, i);
+                HgNode *holders[65]; int nh = 0;
+                if (item->kind == ND_EXTERN_BLOCK) {
+                    holders[nh++] = item;
+                    for (size_t j = 0; j < item->kids.len && nh < 65; j++)
+                        holders[nh++] = hg_node_kid(item, j);
+                } else if (item->kind == ND_FN &&
+                           (item->flags & HG_FLAG_EXTERN)) {
+                    holders[nh++] = item;
+                }
+                for (int h = 0; h < nh && nlibs < 64; h++) {
+                    HgNode *a = hg_node_attr(holders[h], "link");
+                    if (!a) continue;
+                    const char *lib = hg_attr_arg(arena, a);
+                    if (!lib) continue;
+                    bool dup = false;
+                    for (int q = 0; q < nlibs; q++)
+                        if (strcmp(libs[q], lib) == 0) dup = true;
+                    if (!dup) libs[nlibs++] = lib;
+                }
+            }
+            rc = hg_build_native_opts(o.file, c_src,
+                                      (is_run || is_test) ? NULL : o.out,
+                                      is_run || is_test, o.lib,
+                                      libs, nlibs);
         }
     }
     hg_vec_free(&diags.diags);

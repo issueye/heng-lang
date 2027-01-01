@@ -21,6 +21,10 @@ def run_src(src, cwd, extra_env=None):
                        cwd=cwd, env=env, timeout=60)
     return p.returncode, p.stdout, p.stderr
 
+def run_heng(args):
+    return subprocess.run([HENG] + args, capture_output=True, text=True,
+                          timeout=60)
+
 def check(name, cond, detail=""):
     if cond:
         print(f"  ok {name}")
@@ -892,6 +896,115 @@ fn main() !io !alloc {
     io.println("unreachable");
 }
 """, "child boom", "sibling ran\n")
+
+    # S8 FFI: Heng calls C (#[link], CString, CBox, mem, get_unchecked)
+    expect_run("S8 heng calls C", """
+import std.io;
+#[link("m")]
+extern "C" {
+    fn sqrt(x: f64) -> f64;
+    fn puts(s: *u8) -> i32;
+    fn strlen(s: *u8) -> usize;
+    fn free(p: *());
+}
+fn free_shim(p: *i64) { unsafe { free(p as *()); } }
+fn main() !io !alloc {
+    unsafe {
+        io.println("{sqrt(144.0)}");
+        let cs = CString.from_string("hello ffi").unwrap();
+        puts(cs.as_ptr());
+        io.println("{strlen(cs.as_ptr())}");
+        let back = CStr.from_ptr(cs.as_ptr());
+        io.println(back.to_string());
+        let p: *i64 = mem.alloc[i64](2);
+        *p = 40;
+        p[1] = 2;
+        io.println("{*p + p[1]}");
+        let box = CBox.from_ptr(p, free_shim);
+        io.println("{box.get()}");
+        let xs = [10, 20, 30];
+        io.println("{xs.get_unchecked(1)}");
+    }
+}
+""", "12.0\nhello ffi\n9\nhello ffi\n42\n40\n20\n")
+    # S8 FFI: C calls Heng via --lib + --emit-header; panic aborts at boundary
+    with tempfile.TemporaryDirectory() as td:
+        lib_src = os.path.join(td, "lib.heng")
+        with open(lib_src, "w") as f:
+            f.write("""
+#[repr(C)]
+pub struct Point { x: i32, y: i32 }
+pub extern "C" fn point_sum(p: Point) -> i32 pure { p.x + p.y }
+pub extern "C" fn scale(v: i32, f: fn(i32) -> i32) -> i32 pure { f(v) * 2 }
+pub extern "C" fn boom() -> i32 pure { panic("boom"); }
+""")
+        archive = os.path.join(td, "libpoint.a")
+        header = os.path.join(td, "point.h")
+        p = run_heng(["build", "--lib", "-o", archive,
+                      f"--emit-header={header}", lib_src])
+        hdr = open(header).read() if os.path.exists(header) else ""
+        check("S8 emit-header + lib", p.returncode == 0 and
+              "int32_t point_sum(Point v_p);" in hdr and
+              "typedef struct Point" in hdr and os.path.exists(archive),
+              f"rc={p.returncode} err={p.stderr[:300]!r} hdr={hdr[:300]!r}")
+        main_c = os.path.join(td, "main.c")
+        with open(main_c, "w") as f:
+            f.write('#include "point.h"\n#include <stdio.h>\n'
+                    'static int32_t inc(int32_t v) { return v + 1; }\n'
+                    'int main(void) { Point p = {20, 22};\n'
+                    '  printf("%d %d\\n", point_sum(p), scale(20, inc));\n'
+                    '  return 0; }\n')
+        app = os.path.join(td, "app")
+        cc = os.environ.get("CC", "cc")
+        p = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            main_c, archive, "-lm", "-pthread", "-o", app],
+                           capture_output=True, text=True)
+        out = subprocess.run([app], capture_output=True, text=True) \
+            if p.returncode == 0 else None
+        check("S8 C calls heng", out is not None and out.returncode == 0 and
+              out.stdout == "42 42\n",
+              f"cc_rc={p.returncode} cc_err={p.stderr[:300]!r} "
+              f"out={out.stdout if out else None!r}")
+        boom_c = os.path.join(td, "boom.c")
+        with open(boom_c, "w") as f:
+            f.write('#include "point.h"\nint main(void) { return boom(); }\n')
+        boom = os.path.join(td, "boom")
+        p = subprocess.run([cc, "-std=c11", "-Wall", boom_c, archive,
+                            "-lm", "-pthread", "-o", boom],
+                           capture_output=True, text=True)
+        out = subprocess.run([boom], capture_output=True, text=True) \
+            if p.returncode == 0 else None
+        check("S8 panic across FFI aborts", out is not None and
+              out.returncode != 0 and "panic across FFI" in out.stderr,
+              f"rc={out.returncode if out else None} "
+              f"err={out.stderr[:300] if out else p.stderr[:300]!r}")
+    # S8 test subcommand: pass/fail continuation, filter, no tests
+    with tempfile.TemporaryDirectory() as td:
+        tsrc = os.path.join(td, "t.heng")
+        with open(tsrc, "w") as f:
+            f.write('fn add(a: i64, b: i64) -> i64 pure { a + b }\n'
+                    'test "adds" { assert(add(2, 3) == 5); }\n'
+                    'test "fails" { assert(add(2, 2) == 5); }\n'
+                    'test "after" { assert(add(1, 1) == 2); }\n')
+        p = run_heng(["test", tsrc])
+        check("S8 test runs all, exit 1 on failure", p.returncode == 1 and
+              "test adds... ok" in p.stdout and
+              "test fails... FAILED" in p.stdout and
+              "test after... ok" in p.stdout and
+              "3 tests: 2 passed, 1 failed" in p.stdout,
+              f"rc={p.returncode} out={p.stdout!r} err={p.stderr[:200]!r}")
+        p = run_heng(["test", "--filter=adds", tsrc])
+        check("S8 test filter", p.returncode == 0 and
+              "1 tests: 1 passed, 0 failed" in p.stdout,
+              f"rc={p.returncode} out={p.stdout!r}")
+        nsrc = os.path.join(td, "none.heng")
+        with open(nsrc, "w") as f:
+            f.write("fn main() {}\n")
+        p = run_heng(["test", nsrc])
+        check("S8 test no tests", p.returncode == 0 and
+              "0 tests: 0 passed, 0 failed" in p.stdout,
+              f"rc={p.returncode} out={p.stdout!r}")
+
 
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")

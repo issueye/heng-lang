@@ -1807,3 +1807,71 @@ void hg_elem_clone_join(void *elem) { *(void **)elem = hg_join_clone(*(void **)e
 void hg_elem_drop_join(void *elem) { hg_join_drop(*(void **)elem); }
 void hg_elem_clone_scope(void *elem) { *(void **)elem = hg_scope_clone(*(void **)elem); }
 void hg_elem_drop_scope(void *elem) { hg_scope_drop(*(void **)elem); }
+
+/* ---- S8 FFI / unsafe (SPEC §11) ---- */
+void *hg_mem_alloc(size_t count, size_t elem_size, const char *file, int line, int col) {
+    if (count == 0 || elem_size == 0) return NULL;
+    if (count > SIZE_MAX / elem_size)
+        hg_panic_at(file, line, col, "mem.alloc size overflow");
+    void *p = malloc(count * elem_size);
+    if (!p) hg_panic_at(file, line, col, "mem.alloc out of memory");
+    return p;
+}
+void hg_mem_free(void *p) { free(p); }
+void *hg_list_get_unchecked(HgList list, size_t i) { return list.items[i]; }
+void *hg_span_get_unchecked(HgSpan span, size_t i) {
+    return (char *)span.data + i * span.elem_size;
+}
+bool hg_cstring_from_string(HgString s, HgString *out) {
+    if (s.len && memchr(s.data, '\0', s.len)) return false;
+    *out = hg_string_clone(s);
+    return true;
+}
+HgString hg_cstr_from_ptr(const uint8_t *p) {
+    if (!p) return hg_string_new();
+    return hg_string_from_cstr((const char *)p);
+}
+uint8_t *hg_cstring_as_ptr(HgString s) {
+    /* buffer is NUL-terminated; mutating through this pointer is the
+       caller's unsafe responsibility (COW aliases would observe it) */
+    return (uint8_t *)(s.data ? s.data : "");
+}
+typedef struct {
+    _Atomic size_t rc;
+    void *ptr;
+    void (*deleter)(void *);
+} HgCBox;
+void *hg_cbox_new(void *ptr, void (*deleter)(void *)) {
+    HgCBox *b = malloc(sizeof *b);
+    if (!b) hg_panic("CBox out of memory");
+    atomic_init(&b->rc, 1);
+    b->ptr = ptr;
+    b->deleter = deleter;
+    return b;
+}
+void *hg_cbox_clone(void *box) {
+    if (box) atomic_fetch_add_explicit(&((HgCBox *)box)->rc, 1, memory_order_seq_cst);
+    return box;
+}
+void hg_cbox_drop(void *box) {
+    if (!box) return;
+    HgCBox *b = box;
+    if (atomic_fetch_sub_explicit(&b->rc, 1, memory_order_seq_cst) == 1) {
+        if (b->deleter) b->deleter(b->ptr);
+        free(b);
+    }
+}
+void *hg_cbox_as_ptr(void *box) { return box ? ((HgCBox *)box)->ptr : NULL; }
+void hg_elem_clone_cbox(void *elem) { *(void **)elem = hg_cbox_clone(*(void **)elem); }
+void hg_elem_drop_cbox(void *elem) { hg_cbox_drop(*(void **)elem); }
+void hg_ffi_panic_abort(void) {
+    HgPanicInfo info;
+    if (hg_panic_capture(&info))
+        fprintf(stderr, "panic: %s\n  --> %s:%d:%d\n"
+                        "heng: panic across FFI boundary, aborting\n",
+                info.msg, info.file, info.line, info.col);
+    else
+        fprintf(stderr, "heng: panic across FFI boundary, aborting\n");
+    fflush(stderr);
+    abort();
+}
