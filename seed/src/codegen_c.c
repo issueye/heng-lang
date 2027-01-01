@@ -4745,7 +4745,7 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
                 emit(g, "  hg_rwlock_rdlock(lo); hg_rwlock_rdlock(hi);\n");
                 emit(g, "  bool r = hg_eq_%s(*(%s *)hg_rwlock_data(a), *(%s *)hg_rwlock_data(b));\n",
                      mangle(g, repr_ty(g, e)), c_type(g, e), c_type(g, e));
-                emit(g, "  hg_rwlock_unlock(hi); hg_rwlock_unlock(lo); return r;\n");
+                emit(g, "  hg_rwlock_unlock(hi, false); hg_rwlock_unlock(lo, false); return r;\n");
             } else if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
                        strcmp(base, "AtomicBool") == 0) {
                 const char *sfx = strcmp(base, "AtomicI64") == 0 ? "i64"
@@ -4955,7 +4955,7 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
                 emit(g, "  hg_rwlock_rdlock(a);\n");
                 emit(g, "  HgString r = hg_debug_%s(*(%s *)hg_rwlock_data(a));\n",
                      mangle(g, repr_ty(g, e)), c_type(g, e));
-                emit(g, "  hg_rwlock_unlock(a); return r;\n");
+                emit(g, "  hg_rwlock_unlock(a, false); return r;\n");
             } else if (strcmp(base, "Boxed") == 0) {
                 char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
                 emit(g, "  return hg_debug_%s(*(%s *)a);\n",
@@ -5608,6 +5608,7 @@ static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty,
         : kind == 1 ? "hg_rwlock_rdlock" : kind == 2 ? "hg_rwlock_wrlock" : NULL;
     const char *unlock_h = kind == 0 ? "hg_mutex_unlock"
         : kind <= 2 ? "hg_rwlock_unlock" : NULL;
+    const char *unlock_arg = kind == 1 ? ", false" : kind == 2 ? ", true" : "";
     bool writeback = kind == 0 || kind == 2 || kind == 3;
     HgNode *closure = hg_node_kid(n, 1);
     Temp mt = new_temp(g, "Box", true); /* lock handle */
@@ -5631,7 +5632,7 @@ static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty,
     char *lock_guard = NULL;
     if (lock_h) {
         lock_guard = register_cleanup(g, arena_printf(g,
-            "%s(%s); %s(%s);", unlock_h, mt.name, drop_h, mt.name));
+            "%s(%s%s); %s(%s);", unlock_h, mt.name, unlock_arg, drop_h, mt.name));
         emit(g, "%s(%s); %s = 1; %s = 0; ", lock_h, mt.name, lock_guard, mt_guard);
     }
     Temp vt = new_temp(g, elem, true);
@@ -5664,7 +5665,7 @@ static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty,
     } else {
         temp_drop_now(g, vt, elem);
     }
-    if (lock_h) emit(g, "%s(%s); %s = 0; ", unlock_h, mt.name, lock_guard);
+    if (lock_h) emit(g, "%s(%s%s); %s = 0; ", unlock_h, mt.name, unlock_arg, lock_guard);
     else emit(g, "%s = 0; ", mt_guard);
     emit(g, "%s(%s); ", drop_h, mt.name);
     emit(g, "%s; })", is_void ? "0" : r.name);
@@ -6613,8 +6614,14 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
         unlink(obj1); unlink(obj2);
         free(q_o1); free(q_o2);
     } else {
-        snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s %s %s -lm -pthread%s%s -o %s",
-                 cc, q_rt, extra, gc_sections, q_tmpl, q_rtc, libs, gc_link, q_exe);
+        /* Windows runtime uses Win32 sync (hg_os.h): no -pthread there */
+#if defined(_WIN32)
+        const char *pthread_flag = "";
+#else
+        const char *pthread_flag = " -pthread";
+#endif
+        snprintf(cmd, sizeof cmd, "%s -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -I%s %s%s %s %s -lm%s%s%s -o %s",
+                 cc, q_rt, extra, gc_sections, q_tmpl, q_rtc, pthread_flag, libs, gc_link, q_exe);
         rc = system(cmd);
     }
     free(q_rt); free(q_tmpl); free(q_rtc); free(q_exe);

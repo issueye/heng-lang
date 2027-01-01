@@ -39,6 +39,11 @@ test: build/heng $(TEST_BIN)
 conformance: build/heng
 	python3 tools/conformance.py
 
+# Windows runtime branch syntax/type check vs stub Win32 decls
+# (no cross toolchain here; see docs/WINDOWS.md for unverified scope)
+win-check:
+	python3 tools/win_syntax_check.py
+
 # SPEC §13.2 speed calibration (docs/BENCH.md); --quick via BENCH_ARGS
 bench: build/heng
 	python3 tools/bench.py $(BENCH_ARGS)
@@ -46,4 +51,4 @@ bench: build/heng
 clean:
 	rm -rf build
 
-.PHONY: all test conformance bench clean
+.PHONY: all test conformance bench clean win-check

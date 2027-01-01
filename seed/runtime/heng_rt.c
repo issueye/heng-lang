@@ -5,7 +5,12 @@
 #include <string.h>
 #include <errno.h>
 #include <math.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
+#include "hg_os.h"
 
 /* ---------------- panic / unwinding ---------------- */
 static _Thread_local HgPanicFrame *g_panic_top;
@@ -740,7 +745,6 @@ void hg_list_sort_boxed(HgList *l) {
    Garbage data is dropped exactly once (marked first, so nested drops of
    garbage handles are no-ops); a box with live Weak handles stays as a
    zombie so upgrade() returns NULL instead of dangling. */
-#include <pthread.h>
 #include <stdatomic.h>
 
 typedef struct HgSharedBox {
@@ -750,7 +754,7 @@ typedef struct HgSharedBox {
     size_t elem_size;
     HgDropFn drop_elem;
     HgTraceFn trace_elem;
-    pthread_mutex_t mutex;         /* data lock for SyncShared access */
+    HgMutex mutex;         /* data lock for SyncShared access */
     struct HgSharedBox *reg_next, *reg_prev;
     size_t internal;               /* collector scratch: internal in-edges */
     int mark;                      /* collector scratch: 0 ?, 1 live, 2 garbage */
@@ -758,29 +762,29 @@ typedef struct HgSharedBox {
     _Alignas(16) unsigned char data[];
 } HgSharedBox;
 
-static pthread_mutex_t g_shared_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static HgMutex g_shared_reg_mu = HG_MUTEX_INIT;
 static HgSharedBox *g_shared_reg;
 static bool g_cycle_collection = true;
 static bool g_collecting;
 static size_t g_drops_since_collect;
-static pthread_mutex_t g_collect_mu = PTHREAD_MUTEX_INITIALIZER;
+static HgMutex g_collect_mu = HG_MUTEX_INIT;
 static _Atomic size_t g_active_tasks; /* S7: collector defers while tasks run */
 
 static void shared_reg_add(HgSharedBox *b) {
-    pthread_mutex_lock(&g_shared_reg_mu);
+    hg_os_mutex_lock(&g_shared_reg_mu);
     b->reg_prev = NULL;
     b->reg_next = g_shared_reg;
     if (g_shared_reg) g_shared_reg->reg_prev = b;
     g_shared_reg = b;
-    pthread_mutex_unlock(&g_shared_reg_mu);
+    hg_os_mutex_unlock(&g_shared_reg_mu);
 }
 static void shared_reg_remove(HgSharedBox *b) {
-    pthread_mutex_lock(&g_shared_reg_mu);
+    hg_os_mutex_lock(&g_shared_reg_mu);
     if (b->reg_prev) b->reg_prev->reg_next = b->reg_next;
     else if (g_shared_reg == b) g_shared_reg = b->reg_next;
     if (b->reg_next) b->reg_next->reg_prev = b->reg_prev;
     b->reg_next = b->reg_prev = NULL;
-    pthread_mutex_unlock(&g_shared_reg_mu);
+    hg_os_mutex_unlock(&g_shared_reg_mu);
 }
 
 void *hg_shared_new_traced(const void *elem, size_t elem_size,
@@ -792,7 +796,7 @@ void *hg_shared_new_traced(const void *elem, size_t elem_size,
     b->elem_size = elem_size;
     b->drop_elem = drop_elem;
     b->trace_elem = trace_elem;
-    pthread_mutex_init(&b->mutex, NULL);
+    hg_os_mutex_init(&b->mutex);
     b->reg_next = b->reg_prev = NULL;
     b->internal = 0;
     b->mark = 0;
@@ -833,8 +837,8 @@ void *hg_shared_upgrade_sync(void *p) {
     if (p) atomic_store_explicit(&((HgSharedBox *)p)->sync, 1, memory_order_seq_cst);
     return p;
 }
-void hg_shared_lock(void *p) { if (p) pthread_mutex_lock(&((HgSharedBox *)p)->mutex); }
-void hg_shared_unlock(void *p) { if (p) pthread_mutex_unlock(&((HgSharedBox *)p)->mutex); }
+void hg_shared_lock(void *p) { if (p) hg_os_mutex_lock(&((HgSharedBox *)p)->mutex); }
+void hg_shared_unlock(void *p) { if (p) hg_os_mutex_unlock(&((HgSharedBox *)p)->mutex); }
 
 /* Deferred destruction queue: dropping a deep Shared chain (or a garbage
    cycle) enqueues nested boxes instead of recursing on the C stack. */
@@ -844,7 +848,7 @@ static _Thread_local bool g_drop_processing;
 
 static void shared_free_box(HgSharedBox *b) {
     shared_reg_remove(b);
-    pthread_mutex_destroy(&b->mutex);
+    hg_os_mutex_destroy(&b->mutex);
     free(b);
 }
 static void shared_destroy_data(HgSharedBox *b) {
@@ -988,15 +992,15 @@ void hg_shared_collect_cycles(void) {
        Shared graphs concurrently, defer (cycles leak until a later pass,
        never UB). Serialize concurrent passes. */
     if (atomic_load_explicit(&g_active_tasks, memory_order_seq_cst) > 0) return;
-    if (pthread_mutex_trylock(&g_collect_mu) != 0) return;
-    if (g_collecting) { pthread_mutex_unlock(&g_collect_mu); return; }
+    if (!hg_os_mutex_trylock(&g_collect_mu)) return;
+    if (g_collecting) { hg_os_mutex_unlock(&g_collect_mu); return; }
     /* Snapshot the registry; trace callbacks are pure enumerations. */
     BoxVec boxes = { NULL, 0, 0 };
-    pthread_mutex_lock(&g_shared_reg_mu);
+    hg_os_mutex_lock(&g_shared_reg_mu);
     for (HgSharedBox *b = g_shared_reg; b; b = b->reg_next)
         if (!b->data_dropped) boxvec_push(&boxes, b);
-    pthread_mutex_unlock(&g_shared_reg_mu);
-    if (boxes.len == 0) { free(boxes.items); pthread_mutex_unlock(&g_collect_mu); return; }
+    hg_os_mutex_unlock(&g_shared_reg_mu);
+    if (boxes.len == 0) { free(boxes.items); hg_os_mutex_unlock(&g_collect_mu); return; }
 
     g_collecting = true;
     for (size_t i = 0; i < boxes.len; i++) {
@@ -1043,11 +1047,11 @@ void hg_shared_collect_cycles(void) {
     shared_process_drop_queue();
     /* Zombies whose weak handles are gone were freed in the queue pass;
        clear garbage marks on survivors so later drops behave normally. */
-    pthread_mutex_lock(&g_shared_reg_mu);
+    hg_os_mutex_lock(&g_shared_reg_mu);
     for (HgSharedBox *b = g_shared_reg; b; b = b->reg_next)
         if (b->mark == 2 && b->data_dropped) b->mark = 0;
-    pthread_mutex_unlock(&g_shared_reg_mu);
-    pthread_mutex_unlock(&g_collect_mu);
+    hg_os_mutex_unlock(&g_shared_reg_mu);
+    hg_os_mutex_unlock(&g_collect_mu);
 }
 
 /* ---------------- Mutex<T> ---------------- */
@@ -1056,7 +1060,7 @@ typedef struct {
     size_t elem_size;
     HgDropFn drop_elem;
     HgTraceFn trace_elem;
-    pthread_mutex_t mutex;
+    HgMutex mutex;
     _Alignas(16) unsigned char data[];
 } HgMutexBox;
 void *hg_mutex_new_typed(const void *elem, size_t elem_size,
@@ -1066,7 +1070,7 @@ void *hg_mutex_new_typed(const void *elem, size_t elem_size,
     b->elem_size = elem_size;
     b->drop_elem = drop_elem;
     b->trace_elem = trace_elem;
-    pthread_mutex_init(&b->mutex, NULL);
+    hg_os_mutex_init(&b->mutex);
     if (elem_size) memcpy(b->data, elem, elem_size);
     return b;
 }
@@ -1079,13 +1083,13 @@ void hg_mutex_drop(void *p) {
     HgMutexBox *b = p;
     if (atomic_fetch_sub_explicit(&b->rc, 1, memory_order_seq_cst) == 1) {
         if (b->drop_elem) b->drop_elem(b->data);
-        pthread_mutex_destroy(&b->mutex);
+        hg_os_mutex_destroy(&b->mutex);
         free(b);
     }
 }
 void *hg_mutex_data(void *p) { return p ? ((HgMutexBox *)p)->data : NULL; }
-void hg_mutex_lock(void *p) { if (p) pthread_mutex_lock(&((HgMutexBox *)p)->mutex); }
-void hg_mutex_unlock(void *p) { if (p) pthread_mutex_unlock(&((HgMutexBox *)p)->mutex); }
+void hg_mutex_lock(void *p) { if (p) hg_os_mutex_lock(&((HgMutexBox *)p)->mutex); }
+void hg_mutex_unlock(void *p) { if (p) hg_os_mutex_unlock(&((HgMutexBox *)p)->mutex); }
 void hg_mutex_trace(void *p, HgTraceVisit visit, void *ctx) {
     HgMutexBox *b = p;
     if (b && b->trace_elem) b->trace_elem(b->data, visit, ctx);
@@ -1097,7 +1101,7 @@ typedef struct {
     size_t elem_size;
     HgDropFn drop_elem;
     HgTraceFn trace_elem;
-    pthread_rwlock_t rwlock;
+    HgRwLock rwlock;
     _Alignas(16) unsigned char data[];
 } HgRwLockBox;
 void *hg_rwlock_new_typed(const void *elem, size_t elem_size,
@@ -1107,7 +1111,7 @@ void *hg_rwlock_new_typed(const void *elem, size_t elem_size,
     b->elem_size = elem_size;
     b->drop_elem = drop_elem;
     b->trace_elem = trace_elem;
-    pthread_rwlock_init(&b->rwlock, NULL);
+    hg_os_rw_init(&b->rwlock);
     if (elem_size) memcpy(b->data, elem, elem_size);
     return b;
 }
@@ -1120,14 +1124,18 @@ void hg_rwlock_drop(void *p) {
     HgRwLockBox *b = p;
     if (atomic_fetch_sub_explicit(&b->rc, 1, memory_order_seq_cst) == 1) {
         if (b->drop_elem) b->drop_elem(b->data);
-        pthread_rwlock_destroy(&b->rwlock);
+        hg_os_rw_destroy(&b->rwlock);
         free(b);
     }
 }
 void *hg_rwlock_data(void *p) { return p ? ((HgRwLockBox *)p)->data : NULL; }
-void hg_rwlock_rdlock(void *p) { if (p) pthread_rwlock_rdlock(&((HgRwLockBox *)p)->rwlock); }
-void hg_rwlock_wrlock(void *p) { if (p) pthread_rwlock_wrlock(&((HgRwLockBox *)p)->rwlock); }
-void hg_rwlock_unlock(void *p) { if (p) pthread_rwlock_unlock(&((HgRwLockBox *)p)->rwlock); }
+void hg_rwlock_rdlock(void *p) { if (p) hg_os_rw_rdlock(&((HgRwLockBox *)p)->rwlock); }
+void hg_rwlock_wrlock(void *p) { if (p) hg_os_rw_wrlock(&((HgRwLockBox *)p)->rwlock); }
+void hg_rwlock_unlock(void *p, bool write) {
+    if (!p) return;
+    if (write) hg_os_rw_unlock_write(&((HgRwLockBox *)p)->rwlock);
+    else hg_os_rw_unlock_read(&((HgRwLockBox *)p)->rwlock);
+}
 void hg_rwlock_trace(void *p, HgTraceVisit visit, void *ctx) {
     HgRwLockBox *b = p;
     if (b && b->trace_elem) b->trace_elem(b->data, visit, ctx);
@@ -1170,7 +1178,7 @@ void hg_guard_drop(void *p) {
     HgGuard *g = p;
     if (atomic_fetch_sub_explicit(&g->rc, 1, memory_order_seq_cst) != 1) return;
     if (g->kind == 0) { hg_mutex_unlock(g->box); hg_mutex_drop(g->box); }
-    else { hg_rwlock_unlock(g->box); hg_rwlock_drop(g->box); }
+    else { hg_rwlock_unlock(g->box, g->kind == 2); hg_rwlock_drop(g->box); }
     free(g);
 }
 void *hg_guard_data(void *p) {
@@ -1363,7 +1371,7 @@ typedef struct {
     HgDropFn drop_elem;
     HgTraceFn trace_elem;
     bool with_mutex;
-    pthread_mutex_t mutex;
+    HgMutex mutex;
     _Alignas(16) unsigned char data[];
 } HgCell;
 void *hg_cell_new_typed(const void *elem, size_t elem_size,
@@ -1374,7 +1382,7 @@ void *hg_cell_new_typed(const void *elem, size_t elem_size,
     c->drop_elem = drop_elem;
     c->trace_elem = trace_elem;
     c->with_mutex = with_mutex;
-    pthread_mutex_init(&c->mutex, NULL);
+    hg_os_mutex_init(&c->mutex);
     if (elem_size) memcpy(c->data, elem, elem_size);
     return c;
 }
@@ -1387,18 +1395,18 @@ void hg_cell_release(void *p) {
     HgCell *c = p;
     if (atomic_fetch_sub_explicit(&c->rc, 1, memory_order_seq_cst) == 1) {
         if (c->drop_elem) c->drop_elem(c->data);
-        pthread_mutex_destroy(&c->mutex);
+        hg_os_mutex_destroy(&c->mutex);
         free(c);
     }
 }
 void *hg_cell_data(void *p) { return p ? ((HgCell *)p)->data : NULL; }
 void hg_cell_lock(void *p) {
     HgCell *c = p;
-    if (c && c->with_mutex) pthread_mutex_lock(&c->mutex);
+    if (c && c->with_mutex) hg_os_mutex_lock(&c->mutex);
 }
 void hg_cell_unlock(void *p) {
     HgCell *c = p;
-    if (c && c->with_mutex) pthread_mutex_unlock(&c->mutex);
+    if (c && c->with_mutex) hg_os_mutex_unlock(&c->mutex);
 }
 void hg_cell_trace(void *p, HgTraceVisit visit, void *ctx) {
     HgCell *c = p;
@@ -1524,11 +1532,20 @@ static bool set_err(HgString *err_msg, int64_t *err_code) {
     return false;
 }
 bool hg_rt_read_line(HgString *out, HgString *err_msg, int64_t *err_code) {
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n = getline(&line, &cap, stdin);
-    if (n < 0) {
-        free(line);
+    /* portable getline: fgets chunks (getline is POSIX-only) */
+    HgString s = hg_string_new();
+    char chunk[1024];
+    bool any = false;
+    while (fgets(chunk, sizeof chunk, stdin)) {
+        any = true;
+        size_t n = strlen(chunk);
+        bool eol = n > 0 && chunk[n - 1] == '\n';
+        while (n > 0 && (chunk[n - 1] == '\n' || chunk[n - 1] == '\r')) n--;
+        hg_string_push_str(&s, (HgString){ chunk, n, NULL });
+        if (eol) break;
+    }
+    if (!any) {
+        hg_string_drop(s);
         if (feof(stdin)) {
             *err_code = 0;
             *err_msg = hg_string_from_cstr("end of input");
@@ -1536,9 +1553,7 @@ bool hg_rt_read_line(HgString *out, HgString *err_msg, int64_t *err_code) {
         }
         return set_err(err_msg, err_code);
     }
-    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
-    *out = hg_string_from_parts(line, (size_t)n);
-    free(line);
+    *out = s;
     return true;
 }
 
@@ -1546,7 +1561,7 @@ bool hg_rt_read_line(HgString *out, HgString *err_msg, int64_t *err_code) {
 #define HG_MAX_FILES 256
 typedef struct { FILE *fp; size_t rc; } HgFileSlot;
 static HgFileSlot g_files[HG_MAX_FILES];
-static pthread_mutex_t g_files_mu = PTHREAD_MUTEX_INITIALIZER;
+static HgMutex g_files_mu = HG_MUTEX_INIT;
 static FILE *file_of(int64_t handle) {
     if (handle <= 0 || handle > HG_MAX_FILES) return NULL;
     return g_files[handle - 1].fp;
@@ -1555,17 +1570,17 @@ bool hg_rt_file_open(HgString path, bool create, int64_t *out_handle,
                      HgString *err_msg, int64_t *err_code) {
     FILE *fp = fopen(path.data, create ? "wb" : "rb");
     if (!fp) return set_err(err_msg, err_code);
-    pthread_mutex_lock(&g_files_mu);
+    hg_os_mutex_lock(&g_files_mu);
     for (int i = 0; i < HG_MAX_FILES; i++) {
         if (!g_files[i].fp && g_files[i].rc == 0) {
             g_files[i].fp = fp;
             g_files[i].rc = 1;
             *out_handle = i + 1;
-            pthread_mutex_unlock(&g_files_mu);
+            hg_os_mutex_unlock(&g_files_mu);
             return true;
         }
     }
-    pthread_mutex_unlock(&g_files_mu);
+    hg_os_mutex_unlock(&g_files_mu);
     fclose(fp);
     *err_code = 0;
     *err_msg = hg_string_from_cstr("too many open files");
@@ -1615,7 +1630,11 @@ bool hg_rt_file_sync(int64_t handle, HgString *err_msg, int64_t *err_code) {
         return false;
     }
     if (fflush(fp) != 0) return set_err(err_msg, err_code);
+#if defined(_WIN32)
+    if (_commit(_fileno(fp)) != 0) return set_err(err_msg, err_code);
+#else
     if (fsync(fileno(fp)) != 0) return set_err(err_msg, err_code);
+#endif
     return true;
 }
 bool hg_rt_file_close(int64_t handle, HgString *err_msg, int64_t *err_code) {
@@ -1626,20 +1645,20 @@ bool hg_rt_file_close(int64_t handle, HgString *err_msg, int64_t *err_code) {
     return true;
 }
 int64_t hg_rt_file_clone(int64_t handle) {
-    pthread_mutex_lock(&g_files_mu);
+    hg_os_mutex_lock(&g_files_mu);
     if (handle > 0 && handle <= HG_MAX_FILES && g_files[handle - 1].rc > 0)
         g_files[handle - 1].rc++;
-    pthread_mutex_unlock(&g_files_mu);
+    hg_os_mutex_unlock(&g_files_mu);
     return handle;
 }
 bool hg_rt_file_release(int64_t handle, HgString *err_msg, int64_t *err_code) {
     if (handle <= 0 || handle > HG_MAX_FILES) return true;
-    pthread_mutex_lock(&g_files_mu);
+    hg_os_mutex_lock(&g_files_mu);
     HgFileSlot *slot = &g_files[handle - 1];
     if (slot->rc > 0) slot->rc--;
     FILE *fp = NULL;
     if (slot->rc == 0 && slot->fp) { fp = slot->fp; slot->fp = NULL; }
-    pthread_mutex_unlock(&g_files_mu);
+    hg_os_mutex_unlock(&g_files_mu);
     if (fp && fclose(fp) != 0) return set_err(err_msg, err_code);
     return true;
 }
@@ -1662,7 +1681,11 @@ bool hg_rt_fs_write_string(HgString path, HgString data,
     return ok;
 }
 bool hg_rt_fs_exists(HgString path) {
+#if defined(_WIN32)
+    return _access(path.data, 0) == 0;
+#else
     return access(path.data, F_OK) == 0;
+#endif
 }
 
 static int dyn_elem_cmp(const void *a, const void *b) {
@@ -1709,16 +1732,16 @@ uint64_t hg_hash_mix(uint64_t h, uint64_t x) {
 /* ---------------- concurrency: task / scope / channel (S7) ---------------- */
 typedef struct HgTask {
     _Atomic size_t rc;
-    pthread_t thread;
+    HgThread thread;
     bool started;
-    bool joined;          /* pthread_join already performed (under mu) */
+    bool joined;          /* join/detach already performed (under mu) */
     bool done;
     bool panicked;
     void *result_box;     /* owned closure result Box or NULL */
     HgPanicInfo info;
     HgClosure closure;    /* owned until thread consumes it */
-    pthread_mutex_t mu;
-    pthread_cond_t cond;
+    HgMutex mu;
+    HgCond cond;
 } HgTask;
 
 static void task_release_ref(HgTask *t) {
@@ -1726,8 +1749,8 @@ static void task_release_ref(HgTask *t) {
     /* Last reference: thread must be finished (join/drop paths ensure the
        worker holds its own reference until it stores the result). */
     if (t->result_box) hg_box_release(t->result_box);
-    pthread_mutex_destroy(&t->mu);
-    pthread_cond_destroy(&t->cond);
+    hg_os_mutex_destroy(&t->mu);
+    hg_os_cond_destroy(&t->cond);
     free(t);
 }
 static void *task_main(void *arg) {
@@ -1747,13 +1770,13 @@ static void *task_main(void *arg) {
     }
     hg_panic_pop(&frame);
     hg_closure_drop(c);
-    pthread_mutex_lock(&t->mu);
+    hg_os_mutex_lock(&t->mu);
     t->result_box = (void *)result;
     t->panicked = panicked;
     t->info = info;
     t->done = true;
-    pthread_cond_broadcast(&t->cond);
-    pthread_mutex_unlock(&t->mu);
+    hg_os_cond_broadcast(&t->cond);
+    hg_os_mutex_unlock(&t->mu);
     atomic_fetch_sub_explicit(&g_active_tasks, 1, memory_order_seq_cst);
     task_release_ref(t); /* worker reference */
     return NULL;
@@ -1763,14 +1786,14 @@ void *hg_task_spawn(HgClosure closure) {
     memset(t, 0, sizeof *t);
     atomic_init(&t->rc, 2); /* handle + worker */
     t->closure = closure;
-    pthread_mutex_init(&t->mu, NULL);
-    pthread_cond_init(&t->cond, NULL);
+    hg_os_mutex_init(&t->mu);
+    hg_os_cond_init(&t->cond);
     atomic_fetch_add_explicit(&g_active_tasks, 1, memory_order_seq_cst);
-    if (pthread_create(&t->thread, NULL, task_main, t) != 0) {
+    if (!hg_os_thread_create(&t->thread, task_main, t)) {
         atomic_fetch_sub_explicit(&g_active_tasks, 1, memory_order_seq_cst);
         hg_closure_drop(closure);
-        pthread_mutex_destroy(&t->mu);
-        pthread_cond_destroy(&t->cond);
+        hg_os_mutex_destroy(&t->mu);
+        hg_os_cond_destroy(&t->cond);
         free(t);
         hg_panic("task.spawn: cannot create thread");
     }
@@ -1786,46 +1809,46 @@ void hg_join_drop(void *p) {
     HgTask *t = p;
     /* Detach semantics: dropping a handle never blocks; the worker keeps
        its reference and the result is dropped with the last reference. */
-    pthread_mutex_lock(&t->mu);
+    hg_os_mutex_lock(&t->mu);
     if (t->started && !t->joined) {
-        pthread_detach(t->thread);
+        hg_os_thread_detach(t->thread);
         t->joined = true;
     }
-    pthread_mutex_unlock(&t->mu);
+    hg_os_mutex_unlock(&t->mu);
     task_release_ref(t);
 }
 bool hg_join_wait(void *p, void **result_box, HgPanicInfo *info) {
     HgTask *t = p;
     if (result_box) *result_box = NULL;
-    pthread_mutex_lock(&t->mu);
+    hg_os_mutex_lock(&t->mu);
     bool need_join = t->started && !t->joined;
     if (need_join) t->joined = true;
-    pthread_t th = t->thread;
-    pthread_mutex_unlock(&t->mu);
-    if (need_join) pthread_join(th, NULL);
-    pthread_mutex_lock(&t->mu);
-    while (!t->done) pthread_cond_wait(&t->cond, &t->mu);
+    HgThread th = t->thread;
+    hg_os_mutex_unlock(&t->mu);
+    if (need_join) hg_os_thread_join(th);
+    hg_os_mutex_lock(&t->mu);
+    while (!t->done) hg_os_cond_wait(&t->cond, &t->mu);
     bool ok = !t->panicked;
     if (ok && result_box) {
         *result_box = t->result_box;
         t->result_box = NULL;
     }
     if (!ok && info) *info = t->info;
-    pthread_mutex_unlock(&t->mu);
+    hg_os_mutex_unlock(&t->mu);
     task_release_ref(t); /* consumes the caller's handle reference */
     return ok;
 }
 
 typedef struct HgScope {
     _Atomic size_t rc;
-    pthread_mutex_t mu;
+    HgMutex mu;
     HgTask **tasks;
     size_t len, cap;
 } HgScope;
 void *hg_scope_new(void) {
     HgScope *s = xmalloc(sizeof *s);
     atomic_init(&s->rc, 1);
-    pthread_mutex_init(&s->mu, NULL);
+    hg_os_mutex_init(&s->mu);
     s->tasks = NULL; s->len = s->cap = 0;
     return s;
 }
@@ -1839,32 +1862,32 @@ void hg_scope_drop(void *p) {
     if (atomic_fetch_sub_explicit(&s->rc, 1, memory_order_seq_cst) != 1) return;
     for (size_t i = 0; i < s->len; i++) hg_join_drop(s->tasks[i]);
     free(s->tasks);
-    pthread_mutex_destroy(&s->mu);
+    hg_os_mutex_destroy(&s->mu);
     free(s);
 }
 void *hg_scope_spawn(void *scope, HgClosure closure) {
     HgScope *s = scope;
     void *handle = hg_task_spawn(closure);
-    pthread_mutex_lock(&s->mu);
+    hg_os_mutex_lock(&s->mu);
     if (s->len == s->cap) {
         s->cap = s->cap ? s->cap * 2 : 8;
         s->tasks = xrealloc(s->tasks, s->cap * sizeof *s->tasks);
     }
     s->tasks[s->len++] = hg_join_clone(handle); /* scope keeps its own ref */
-    pthread_mutex_unlock(&s->mu);
+    hg_os_mutex_unlock(&s->mu);
     return handle;
 }
 bool hg_scope_join_all(void *scope, HgPanicInfo *info) {
     HgScope *s = scope;
     bool ok = true;
     for (;;) {
-        pthread_mutex_lock(&s->mu);
+        hg_os_mutex_lock(&s->mu);
         HgTask *t = s->len ? s->tasks[0] : NULL;
         if (t) {
             memmove(&s->tasks[0], &s->tasks[1], (s->len - 1) * sizeof *s->tasks);
             s->len--;
         }
-        pthread_mutex_unlock(&s->mu);
+        hg_os_mutex_unlock(&s->mu);
         if (!t) break;
         void *box = NULL;
         HgPanicInfo one;
@@ -1891,9 +1914,9 @@ typedef struct HgChan {
     size_t senders;
     size_t receivers;
     bool receiver_gone;
-    pthread_mutex_t mu;
-    pthread_cond_t not_empty;
-    pthread_cond_t not_full;
+    HgMutex mu;
+    HgCond not_empty;
+    HgCond not_full;
 } HgChan;
 static void chan_release_ref(HgChan *ch) {
     if (atomic_fetch_sub_explicit(&ch->rc, 1, memory_order_seq_cst) != 1) return;
@@ -1903,9 +1926,9 @@ static void chan_release_ref(HgChan *ch) {
         free(slot);
     }
     free(ch->queue);
-    pthread_mutex_destroy(&ch->mu);
-    pthread_cond_destroy(&ch->not_empty);
-    pthread_cond_destroy(&ch->not_full);
+    hg_os_mutex_destroy(&ch->mu);
+    hg_os_cond_destroy(&ch->not_empty);
+    hg_os_cond_destroy(&ch->not_full);
     free(ch);
 }
 void hg_channel_new(size_t elem_size, HgDropFn drop_elem, size_t capacity,
@@ -1918,9 +1941,9 @@ void hg_channel_new(size_t elem_size, HgDropFn drop_elem, size_t capacity,
     ch->capacity = capacity;
     ch->senders = 1;
     ch->receivers = 1;
-    pthread_mutex_init(&ch->mu, NULL);
-    pthread_cond_init(&ch->not_empty, NULL);
-    pthread_cond_init(&ch->not_full, NULL);
+    hg_os_mutex_init(&ch->mu);
+    hg_os_cond_init(&ch->not_empty);
+    hg_os_cond_init(&ch->not_full);
     *out_sender = ch;
     *out_receiver = ch;
 }
@@ -1928,38 +1951,38 @@ void *hg_sender_clone(void *p) {
     HgChan *ch = p;
     if (!ch) return NULL;
     atomic_fetch_add_explicit(&ch->rc, 1, memory_order_seq_cst);
-    pthread_mutex_lock(&ch->mu);
+    hg_os_mutex_lock(&ch->mu);
     ch->senders++;
-    pthread_mutex_unlock(&ch->mu);
+    hg_os_mutex_unlock(&ch->mu);
     return ch;
 }
 void hg_sender_drop(void *p) {
     HgChan *ch = p;
     if (!ch) return;
-    pthread_mutex_lock(&ch->mu);
+    hg_os_mutex_lock(&ch->mu);
     if (ch->senders > 0) ch->senders--;
-    if (ch->senders == 0) pthread_cond_broadcast(&ch->not_empty);
-    pthread_mutex_unlock(&ch->mu);
+    if (ch->senders == 0) hg_os_cond_broadcast(&ch->not_empty);
+    hg_os_mutex_unlock(&ch->mu);
     chan_release_ref(ch);
 }
 void *hg_receiver_clone(void *p) {
     HgChan *ch = p;
     if (!ch) return NULL;
     atomic_fetch_add_explicit(&ch->rc, 1, memory_order_seq_cst);
-    pthread_mutex_lock(&ch->mu);
+    hg_os_mutex_lock(&ch->mu);
     ch->receivers++;
-    pthread_mutex_unlock(&ch->mu);
+    hg_os_mutex_unlock(&ch->mu);
     return ch;
 }
 void hg_receiver_drop(void *p) {
     HgChan *ch = p;
     if (!ch) return;
-    pthread_mutex_lock(&ch->mu);
+    hg_os_mutex_lock(&ch->mu);
     if (ch->receivers > 0) ch->receivers--;
     if (ch->receivers == 0) ch->receiver_gone = true;
-    pthread_cond_broadcast(&ch->not_full);
-    pthread_cond_broadcast(&ch->not_empty);
-    pthread_mutex_unlock(&ch->mu);
+    hg_os_cond_broadcast(&ch->not_full);
+    hg_os_cond_broadcast(&ch->not_empty);
+    hg_os_mutex_unlock(&ch->mu);
     chan_release_ref(ch);
 }
 static bool chan_push_locked(HgChan *ch, const void *elem) {
@@ -1975,27 +1998,27 @@ static bool chan_push_locked(HgChan *ch, const void *elem) {
     if (ch->elem_size) memcpy(slot, elem, ch->elem_size);
     ch->queue[(ch->qhead + ch->qlen) % ch->qcap] = slot;
     ch->qlen++;
-    pthread_cond_signal(&ch->not_empty);
+    hg_os_cond_signal(&ch->not_empty);
     return true;
 }
 bool hg_channel_send(void *sender, const void *elem) {
     HgChan *ch = sender;
-    pthread_mutex_lock(&ch->mu);
+    hg_os_mutex_lock(&ch->mu);
     while (!ch->receiver_gone && ch->capacity > 0 && ch->qlen >= ch->capacity)
-        pthread_cond_wait(&ch->not_full, &ch->mu);
+        hg_os_cond_wait(&ch->not_full, &ch->mu);
     bool ok = !ch->receiver_gone;
     if (ok) chan_push_locked(ch, elem);
-    pthread_mutex_unlock(&ch->mu);
+    hg_os_mutex_unlock(&ch->mu);
     return ok;
 }
 bool hg_channel_try_send(void *sender, const void *elem, int *state) {
     HgChan *ch = sender;
-    pthread_mutex_lock(&ch->mu);
+    hg_os_mutex_lock(&ch->mu);
     bool ok = false;
     if (ch->receiver_gone) *state = 2;
     else if (ch->capacity > 0 && ch->qlen >= ch->capacity) *state = 1;
     else { chan_push_locked(ch, elem); *state = 0; ok = true; }
-    pthread_mutex_unlock(&ch->mu);
+    hg_os_mutex_unlock(&ch->mu);
     return ok;
 }
 static bool chan_pop_locked(HgChan *ch, void *out) {
@@ -2005,24 +2028,24 @@ static bool chan_pop_locked(HgChan *ch, void *out) {
     ch->qlen--;
     if (ch->elem_size) memcpy(out, slot, ch->elem_size);
     free(slot);
-    pthread_cond_signal(&ch->not_full);
+    hg_os_cond_signal(&ch->not_full);
     return true;
 }
 bool hg_channel_recv(void *receiver, void *out) {
     HgChan *ch = receiver;
-    pthread_mutex_lock(&ch->mu);
+    hg_os_mutex_lock(&ch->mu);
     while (ch->qlen == 0 && ch->senders > 0 && !ch->receiver_gone)
-        pthread_cond_wait(&ch->not_empty, &ch->mu);
+        hg_os_cond_wait(&ch->not_empty, &ch->mu);
     bool ok = chan_pop_locked(ch, out);
-    pthread_mutex_unlock(&ch->mu);
+    hg_os_mutex_unlock(&ch->mu);
     return ok;
 }
 bool hg_channel_try_recv(void *receiver, void *out, int *state) {
     HgChan *ch = receiver;
-    pthread_mutex_lock(&ch->mu);
+    hg_os_mutex_lock(&ch->mu);
     bool ok = chan_pop_locked(ch, out);
     *state = ok ? 0 : (ch->senders == 0 ? 2 : 1);
-    pthread_mutex_unlock(&ch->mu);
+    hg_os_mutex_unlock(&ch->mu);
     return ok;
 }
 void hg_elem_clone_sender(void *elem) { *(void **)elem = hg_sender_clone(*(void **)elem); }

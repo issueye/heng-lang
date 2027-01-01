@@ -213,7 +213,7 @@ void *hg_weak_upgrade(void *p);          /* strong retain or NULL if dead */
 void hg_shared_collect_cycles(void);     /* trial-deletion pass (also automatic) */
 void hg_shared_set_cycle_collection(bool enabled); /* SPEC §6.7: default on */
 
-/* ---- Mutex<T> (S6): unique-owner box with a pthread mutex ---- */
+/* ---- Mutex<T> (S6): unique-owner box with an OS mutex (hg_os.h) ---- */
 void *hg_mutex_new_typed(const void *elem, size_t elem_size,
                          HgDropFn drop_elem, HgTraceFn trace_elem);
 void *hg_mutex_clone(void *p);           /* internal retain (container COW) */
@@ -236,7 +236,7 @@ void hg_rwlock_drop(void *p);
 void *hg_rwlock_data(void *p);
 void hg_rwlock_rdlock(void *p);
 void hg_rwlock_wrlock(void *p);
-void hg_rwlock_unlock(void *p);
+void hg_rwlock_unlock(void *p, bool write); /* write: exclusive release */
 void hg_rwlock_trace(void *p, HgTraceVisit visit, void *ctx);
 void *hg_mutex_lock_guard(void *p);      /* locks, retains box -> MutexGuard */
 void *hg_rwlock_read_guard(void *p);     /* rdlocks, retains box */
