@@ -1575,6 +1575,72 @@ fn main() !io !alloc { io.println("before"); process.exit(3); }
               p.returncode != 0 and "E0902" in p.stderr,
               f"rc={p.returncode} err={p.stderr[:200]!r}")
 
+    # M3-c batch5: LSP diagnostics/definition/hover/symbols/rename
+    import json as _json
+    proc = subprocess.Popen([HENG, "lsp"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, env=ENV)
+    def lsp_send(obj):
+        body = _json.dumps(obj).encode()
+        proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        proc.stdin.flush()
+    def lsp_recv():
+        headers = {}
+        while True:
+            line = proc.stdout.readline()
+            if line in (b"\r\n", b"\n"):
+                break
+            k, v = line.decode().split(":", 1)
+            headers[k.strip()] = v.strip()
+        return _json.loads(proc.stdout.read(int(headers["Content-Length"])))
+    try:
+        lsp_send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"capabilities": {"general":
+                             {"positionEncodings": ["utf-16"]}}}})
+        init = lsp_recv()["result"]["capabilities"]
+        src = ("import std.io;\n/// 打招呼\n"
+               "pub fn greet(name: String) -> String !alloc "
+               "{ return \"hi \" + name; }\n"
+               "fn main() !io !alloc {\n"
+               "    let msg = greet(\"世界\");\n"
+               "    let bad: i64 = \"oops\";\n"
+               "    io.println(\"{msg}\");\n}\n")
+        uri = "file:///tmp/lsp_e2e.heng"
+        lsp_send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+                  "params": {"textDocument": {"uri": uri,
+                             "languageId": "heng", "version": 1,
+                             "text": src}}})
+        diags = lsp_recv()["params"]["diagnostics"]
+        lsp_send({"jsonrpc": "2.0", "id": 2,
+                  "method": "textDocument/definition",
+                  "params": {"textDocument": {"uri": uri},
+                             "position": {"line": 4, "character": 15}}})
+        definition = lsp_recv()["result"]
+        lsp_send({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+                  "params": {"textDocument": {"uri": uri},
+                             "position": {"line": 4, "character": 15}}})
+        hover = lsp_recv()["result"]["contents"]["value"]
+        lsp_send({"jsonrpc": "2.0", "id": 4,
+                  "method": "textDocument/documentSymbol",
+                  "params": {"textDocument": {"uri": uri}}})
+        symbols = [x["name"] for x in lsp_recv()["result"]]
+        lsp_send({"jsonrpc": "2.0", "id": 5, "method": "shutdown",
+                  "params": None})
+        lsp_recv()
+        lsp_send({"jsonrpc": "2.0", "method": "exit"})
+        rc = proc.wait(timeout=30)
+        check("lsp diagnostics/definition/hover/symbols",
+              init["definitionProvider"] is True
+              and any(d["code"] == "E0200" and
+                      d["range"]["start"]["line"] == 5 for d in diags)
+              and definition["range"]["start"] == {"line": 2, "character": 7}
+              and "pub fn greet" in hover and "打招呼" in hover
+              and symbols == ["greet", "main"] and rc == 0,
+              f"diags={diags!r} def={definition!r} hover={hover!r} "
+              f"symbols={symbols!r} rc={rc}")
+    except Exception as exc:  # noqa: BLE001
+        proc.kill()
+        check("lsp diagnostics/definition/hover/symbols", False, repr(exc))
+
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")
         return 1

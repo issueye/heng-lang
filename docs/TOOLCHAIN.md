@@ -15,7 +15,7 @@
 | `new <name> [--lib] [--path=dir]` | 脚手架 heng.toml + src/main.heng（或 lib.heng）+ .gitignore；重名拒绝 |
 | `pkg <init/add/remove/list/tree/verify/fetch/vendor/update/build/run/test/check/lint/doc/fmt>` | 见下 |
 | `bindgen <header.h> [-o out] [-I dir] [-DNAME[=v]] [--allowlist=n] [--blocklist=n] [--link=lib] [--follow-system]` | 见下 |
-| `lsp` | 批5 |
+| `lsp`（stdio JSON-RPC） | 见下 |
 | `explain [CODE]` | 诊断码/A1–A10 自动化解场景说明；无参列全部 |
 
 ## lint
@@ -106,7 +106,19 @@ E0701）、`!unsafe` 效应标注、FFI 安全判定展开 type alias 与
 E0902（改用 C 后端）。stage1 bindgen 仍为 M2-b 子集、且不识
 变参/extern static 语法（滞后一版）。
 
-## 未验证边界（批1–4）
+## lsp
+
+stdio JSON-RPC（Content-Length framing）。能力：initialize
+（positionEncoding 协商 utf-32/utf-16，中文行按 UTF-16 单元
+换算）、didOpen/didChange（full sync）/didClose/didSave →
+publishDiagnostics（全流水线诊断，含 std 合并过滤）、
+definition（顶层/参数/let/字段声明）、hover（签名+doc）、
+references、rename（文件内 token 级，跳过字符串/注释）、
+documentSymbol、completion（关键字+声明+局部）、formatting
+（fmt 全文）。未做：增量 sync、跨文件/包级跳转、semantic
+tokens、code action（诊断 fixes 未映射）、workspace symbol。
+
+## 未验证边界（批1–5）
 
 - lint 未用判定为名字引用扫描：同名遮蔽/方法名巧合可误判；
   效应审计只看声明标注，不做调用图推断。

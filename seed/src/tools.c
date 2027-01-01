@@ -4355,12 +4355,805 @@ static int bindgen_main(int argc, char **argv) {
     return rc;
 }
 
+
+/* ---------- lsp (stdio JSON-RPC) ---------- */
+/* Minimal JSON value parser (objects/arrays/strings/numbers/bool/null)
+   sufficient for LSP requests; responses built with SBuf. */
+typedef struct JVal JVal;
+struct JVal {
+    int kind; /* 0 null 1 bool 2 num 3 str 4 arr 5 obj */
+    bool b;
+    double num;
+    char *str;
+    JVal **items;
+    char **keys;
+    int n, cap;
+};
+static JVal *jnew(int kind) {
+    JVal *v = calloc(1, sizeof *v);
+    v->kind = kind;
+    return v;
+}
+static void jfree(JVal *v) {
+    if (!v) return;
+    free(v->str);
+    for (int i = 0; i < v->n; i++) {
+        jfree(v->items[i]);
+        if (v->keys) free(v->keys[i]);
+    }
+    free(v->items);
+    free(v->keys);
+    free(v);
+}
+typedef struct { const char *p; } JParse;
+static void jskip(JParse *j) {
+    while (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r')
+        j->p++;
+}
+static JVal *jparse_val(JParse *j);
+static char *jparse_str_raw(JParse *j) {
+    if (*j->p != '"') return xstrdup("");
+    j->p++;
+    SBuf b = {0};
+    while (*j->p && *j->p != '"') {
+        if (*j->p == '\\' && j->p[1]) {
+            j->p++;
+            char c = *j->p++;
+            switch (c) {
+            case 'n': sb_putc(&b, '\n'); break;
+            case 't': sb_putc(&b, '\t'); break;
+            case 'r': sb_putc(&b, '\r'); break;
+            case 'b': sb_putc(&b, '\b'); break;
+            case 'f': sb_putc(&b, '\f'); break;
+            case 'u': {
+                unsigned cp = 0;
+                for (int i = 0; i < 4 && isxdigit((unsigned char)*j->p); i++) {
+                    cp = cp * 16 + (isdigit((unsigned char)*j->p)
+                                        ? *j->p - '0'
+                                        : (tolower((unsigned char)*j->p) - 'a' + 10));
+                    j->p++;
+                }
+                if (cp >= 0xD800 && cp <= 0xDBFF && j->p[0] == '\\' &&
+                    j->p[1] == 'u') {
+                    j->p += 2;
+                    unsigned lo = 0;
+                    for (int i = 0; i < 4 && isxdigit((unsigned char)*j->p); i++) {
+                        lo = lo * 16 + (isdigit((unsigned char)*j->p)
+                                            ? *j->p - '0'
+                                            : (tolower((unsigned char)*j->p) - 'a' + 10));
+                        j->p++;
+                    }
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                }
+                char utf[8];
+                int n = 0;
+                if (cp < 0x80) utf[n++] = (char)cp;
+                else if (cp < 0x800) {
+                    utf[n++] = (char)(0xC0 | (cp >> 6));
+                    utf[n++] = (char)(0x80 | (cp & 63));
+                } else if (cp < 0x10000) {
+                    utf[n++] = (char)(0xE0 | (cp >> 12));
+                    utf[n++] = (char)(0x80 | ((cp >> 6) & 63));
+                    utf[n++] = (char)(0x80 | (cp & 63));
+                } else {
+                    utf[n++] = (char)(0xF0 | (cp >> 18));
+                    utf[n++] = (char)(0x80 | ((cp >> 12) & 63));
+                    utf[n++] = (char)(0x80 | ((cp >> 6) & 63));
+                    utf[n++] = (char)(0x80 | (cp & 63));
+                }
+                sb_putn(&b, utf, n);
+                break;
+            }
+            default: sb_putc(&b, c); break;
+            }
+        } else {
+            sb_putc(&b, *j->p++);
+        }
+    }
+    if (*j->p == '"') j->p++;
+    if (!b.buf) return xstrdup("");
+    return b.buf;
+}
+static void jpush(JVal *v, char *key, JVal *item) {
+    if (v->n == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 8;
+        v->items = realloc(v->items, v->cap * sizeof *v->items);
+        v->keys = realloc(v->keys, v->cap * sizeof *v->keys);
+    }
+    v->keys[v->n] = key;
+    v->items[v->n] = item;
+    v->n++;
+}
+static JVal *jparse_val(JParse *j) {
+    jskip(j);
+    char c = *j->p;
+    if (c == '{') {
+        j->p++;
+        JVal *v = jnew(5);
+        jskip(j);
+        if (*j->p == '}') { j->p++; return v; }
+        for (;;) {
+            jskip(j);
+            char *key = jparse_str_raw(j);
+            jskip(j);
+            if (*j->p == ':') j->p++;
+            jpush(v, key, jparse_val(j));
+            jskip(j);
+            if (*j->p == ',') { j->p++; continue; }
+            if (*j->p == '}') j->p++;
+            break;
+        }
+        return v;
+    }
+    if (c == '[') {
+        j->p++;
+        JVal *v = jnew(4);
+        jskip(j);
+        if (*j->p == ']') { j->p++; return v; }
+        for (;;) {
+            jpush(v, NULL, jparse_val(j));
+            jskip(j);
+            if (*j->p == ',') { j->p++; continue; }
+            if (*j->p == ']') j->p++;
+            break;
+        }
+        return v;
+    }
+    if (c == '"') {
+        JVal *v = jnew(3);
+        v->str = jparse_str_raw(j);
+        return v;
+    }
+    if (strncmp(j->p, "true", 4) == 0) {
+        j->p += 4;
+        JVal *v = jnew(1);
+        v->b = true;
+        return v;
+    }
+    if (strncmp(j->p, "false", 5) == 0) {
+        j->p += 5;
+        return jnew(1);
+    }
+    if (strncmp(j->p, "null", 4) == 0) {
+        j->p += 4;
+        return jnew(0);
+    }
+    char *end;
+    double d = strtod(j->p, &end);
+    if (end != j->p) {
+        j->p = end;
+        JVal *v = jnew(2);
+        v->num = d;
+        return v;
+    }
+    if (*j->p) j->p++;
+    return jnew(0);
+}
+static JVal *jget(JVal *v, const char *key) {
+    if (!v || v->kind != 5) return NULL;
+    for (int i = 0; i < v->n; i++)
+        if (v->keys[i] && strcmp(v->keys[i], key) == 0) return v->items[i];
+    return NULL;
+}
+static const char *jstr(JVal *v, const char *key) {
+    JVal *x = jget(v, key);
+    return x && x->kind == 3 ? x->str : NULL;
+}
+static int jint(JVal *v, const char *key, int dflt) {
+    JVal *x = jget(v, key);
+    return x && x->kind == 2 ? (int)x->num : dflt;
+}
+
+/* documents */
+typedef struct {
+    char *uri;
+    char *path;
+    char *text;
+} LspDoc;
+static LspDoc lsp_docs[64];
+static int lsp_ndocs;
+static bool lsp_utf32; /* negotiated position encoding */
+
+static char *uri_to_path(const char *uri) {
+    const char *p = uri;
+    if (starts_with(p, "file://")) {
+        p += 7;
+        if (*p != '/') { /* host part */
+            const char *slash = strchr(p, '/');
+            p = slash ? slash : p;
+        }
+    }
+    SBuf b = {0};
+    for (; *p; p++) {
+        if (*p == '%' && isxdigit((unsigned char)p[1]) &&
+            isxdigit((unsigned char)p[2])) {
+            char hex[3] = {p[1], p[2], 0};
+            sb_putc(&b, (char)strtol(hex, NULL, 16));
+            p += 2;
+        } else sb_putc(&b, *p);
+    }
+    return b.buf ? b.buf : xstrdup("");
+}
+static LspDoc *lsp_doc_get(const char *uri) {
+    for (int i = 0; i < lsp_ndocs; i++)
+        if (strcmp(lsp_docs[i].uri, uri) == 0) return &lsp_docs[i];
+    return NULL;
+}
+static LspDoc *lsp_doc_open(const char *uri, const char *text) {
+    LspDoc *d = lsp_doc_get(uri);
+    if (!d) {
+        if (lsp_ndocs >= 64) return NULL;
+        d = &lsp_docs[lsp_ndocs++];
+        d->uri = xstrdup(uri);
+        d->path = uri_to_path(uri);
+        d->text = NULL;
+    }
+    free(d->text);
+    d->text = xstrdup(text ? text : "");
+    return d;
+}
+
+/* position conversion: lexer col is 1-based codepoint; LSP default
+   UTF-16 code units, or UTF-32 (= codepoints) when negotiated. */
+static const char *lsp_line_start(const char *text, int line0) {
+    const char *p = text;
+    for (int i = 0; i < line0 && *p; i++) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) return p + strlen(p);
+        p = nl + 1;
+    }
+    return p;
+}
+static int utf8_cp_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+/* codepoint col (1-based) -> LSP character (0-based) */
+static int lsp_char_from_cp(const char *text, int line1, int col1) {
+    if (lsp_utf32) return col1 - 1;
+    const char *p = lsp_line_start(text, line1 - 1);
+    int units = 0;
+    for (int cp = 1; cp < col1 && *p && *p != '\n'; cp++) {
+        int len = utf8_cp_len((unsigned char)*p);
+        units += len == 4 ? 2 : 1;
+        p += len;
+    }
+    return units;
+}
+/* LSP character (0-based) -> codepoint col (1-based) */
+static int lsp_cp_from_char(const char *text, int line0, int ch) {
+    if (lsp_utf32) return ch + 1;
+    const char *p = lsp_line_start(text, line0);
+    int units = 0, cp = 1;
+    while (*p && *p != '\n' && units < ch) {
+        int len = utf8_cp_len((unsigned char)*p);
+        units += len == 4 ? 2 : 1;
+        p += len;
+        cp++;
+    }
+    return cp;
+}
+
+static void lsp_send(const char *json) {
+    fprintf(stdout, "Content-Length: %zu\r\n\r\n%s", strlen(json), json);
+    fflush(stdout);
+}
+static void lsp_respond_id(SBuf *b, JVal *id) {
+    sb_puts(b, "{\"jsonrpc\":\"2.0\",\"id\":");
+    if (!id || id->kind == 0) sb_puts(b, "null");
+    else if (id->kind == 2) sb_printf(b, "%lld", (long long)id->num);
+    else if (id->kind == 3) {
+        sb_putc(b, '"');
+        json_escape_sb(b, id->str);
+        sb_putc(b, '"');
+    } else sb_puts(b, "null");
+}
+static void lsp_result(JVal *id, const char *result_json) {
+    SBuf b = {0};
+    lsp_respond_id(&b, id);
+    sb_printf(&b, ",\"result\":%s}", result_json);
+    lsp_send(b.buf);
+    free(b.buf);
+}
+static void lsp_error(JVal *id, int code, const char *msg) {
+    SBuf b = {0};
+    lsp_respond_id(&b, id);
+    sb_printf(&b, ",\"error\":{\"code\":%d,\"message\":\"", code);
+    json_escape_sb(&b, msg);
+    sb_puts(&b, "\"}}");
+    lsp_send(b.buf);
+    free(b.buf);
+}
+static void lsp_range_json(SBuf *b, const char *text, HgSpan sp) {
+    int el = sp.end_line > 0 ? sp.end_line : sp.line;
+    int ec = sp.end_col > 0 ? sp.end_col : sp.col + 1;
+    sb_printf(b,
+              "{\"start\":{\"line\":%d,\"character\":%d},"
+              "\"end\":{\"line\":%d,\"character\":%d}}",
+              sp.line - 1, lsp_char_from_cp(text, sp.line, sp.col),
+              el - 1, lsp_char_from_cp(text, el, ec));
+}
+
+static void lsp_publish_diags(LspDoc *doc) {
+    HgArena *arena = hg_arena_new();
+    HgDiags diags;
+    HgOpts o = {0};
+    o.cmd = "check";
+    o.file = doc->path;
+    o.src_override = doc->text;
+    char *src = NULL;
+    HgNode *mod = hg_compile_front(arena, &o, &diags, &src);
+    (void)mod;
+    SBuf b = {0};
+    sb_puts(&b, "{\"jsonrpc\":\"2.0\",\"method\":"
+                "\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"");
+    json_escape_sb(&b, doc->uri);
+    sb_puts(&b, "\",\"diagnostics\":[");
+    bool first = true;
+    for (size_t i = 0; i < diags.diags.len; i++) {
+        HgDiag *d = diags.diags.items[i];
+        if (d->span.file && strcmp(d->span.file, doc->path) != 0) continue;
+        if (!first) sb_putc(&b, ',');
+        first = false;
+        sb_puts(&b, "{\"range\":");
+        lsp_range_json(&b, doc->text, d->span);
+        sb_printf(&b, ",\"severity\":%d,\"code\":\"%s\",\"source\":\"heng\","
+                      "\"message\":\"",
+                  d->severity == 0 ? 1 : d->severity == 1 ? 2 : 3, d->code);
+        json_escape_sb(&b, d->message);
+        sb_puts(&b, "\"}");
+    }
+    sb_puts(&b, "]}}");
+    lsp_send(b.buf);
+    free(b.buf);
+    hg_arena_free(arena);
+}
+
+/* word at position (codepoint line1/col1) from doc text */
+static bool lsp_word_at(LspDoc *doc, int line1, int col1, char *out,
+                        size_t cap, HgSpan *span_out) {
+    const char *p = lsp_line_start(doc->text, line1 - 1);
+    /* advance to col1 codepoints */
+    const char *q = p;
+    for (int cp = 1; cp < col1 && *q && *q != '\n'; cp++)
+        q += utf8_cp_len((unsigned char)*q);
+    /* if cursor just past word end, step back */
+    if (!(*q && (isalnum((unsigned char)*q) || *q == '_')) && q > p) {
+        const char *r = q - 1;
+        while (r > p && ((unsigned char)*r & 0xC0) == 0x80) r--;
+        if (isalnum((unsigned char)*r) || *r == '_') q = r;
+    }
+    if (!(*q && (isalpha((unsigned char)*q) || *q == '_'))) return false;
+    const char *start = q;
+    int start_col = col1;
+    while (start > p) {
+        const char *r = start - 1;
+        if (!(isalnum((unsigned char)*r) || *r == '_')) break;
+        start = r;
+        start_col--;
+    }
+    const char *end = q;
+    while (*end && (isalnum((unsigned char)*end) || *end == '_')) end++;
+    size_t n = (size_t)(end - start);
+    if (n == 0 || n >= cap) return false;
+    memcpy(out, start, n);
+    out[n] = 0;
+    if (span_out) {
+        span_out->file = doc->path;
+        span_out->line = line1;
+        span_out->col = start_col;
+        span_out->end_line = line1;
+        span_out->end_col = start_col + (int)n;
+    }
+    return true;
+}
+
+/* find declaration nodes (top-level + params + lets) by name */
+typedef struct {
+    HgNode *nodes[256];
+    HgNode *parents[256];
+    int n;
+} LspDecls;
+static void lsp_collect_decls(HgNode *n, HgNode *parent, const char *name,
+                              LspDecls *out, int depth) {
+    if (!n || depth > 64 || out->n >= 256) return;
+    bool is_decl =
+        n->kind == ND_FN || n->kind == ND_STRUCT || n->kind == ND_ENUM ||
+        n->kind == ND_TRAIT || n->kind == ND_CONST || n->kind == ND_STATIC ||
+        n->kind == ND_TYPE_ALIAS || n->kind == ND_PARAM ||
+        n->kind == ND_LET || n->kind == ND_FIELD || n->kind == ND_TEST ||
+        n->kind == ND_IMPORT;
+    if (is_decl && n->name && (!name || strcmp(n->name, name) == 0)) {
+        out->nodes[out->n] = n;
+        out->parents[out->n] = parent;
+        out->n++;
+    }
+    for (size_t i = 0; i < n->kids.len; i++)
+        lsp_collect_decls(hg_node_kid(n, i), n, name, out, depth + 1);
+}
+/* parse-only module for navigation (no std merge: positions stay local) */
+static HgNode *lsp_parse(HgArena *arena, LspDoc *doc) {
+    HgDiags diags;
+    hg_diags_init(&diags, arena, doc->text);
+    diags.main_file = doc->path;
+    return hg_parse(arena, doc->path, doc->text, strlen(doc->text), &diags);
+}
+static void lsp_location_json(SBuf *b, LspDoc *doc, HgSpan sp) {
+    sb_puts(b, "{\"uri\":\"");
+    json_escape_sb(b, doc->uri);
+    sb_puts(b, "\",\"range\":");
+    lsp_range_json(b, doc->text, sp);
+    sb_putc(b, '}');
+}
+
+static void lsp_handle(JVal *req, bool *shutdown, bool *exit_loop,
+                       int *exit_code) {
+    const char *method = jstr(req, "method");
+    JVal *id = jget(req, "id");
+    JVal *params = jget(req, "params");
+    if (!method) return;
+    if (strcmp(method, "initialize") == 0) {
+        /* negotiate utf-32 when offered */
+        JVal *caps = jget(params, "capabilities");
+        JVal *general = jget(caps, "general");
+        JVal *encs = jget(general, "positionEncodings");
+        if (encs && encs->kind == 4)
+            for (int i = 0; i < encs->n; i++)
+                if (encs->items[i]->kind == 3 &&
+                    strcmp(encs->items[i]->str, "utf-32") == 0)
+                    lsp_utf32 = true;
+        SBuf b = {0};
+        sb_printf(&b,
+                  "{\"capabilities\":{\"positionEncoding\":\"%s\","
+                  "\"textDocumentSync\":1,\"definitionProvider\":true,"
+                  "\"referencesProvider\":true,\"hoverProvider\":true,"
+                  "\"documentSymbolProvider\":true,"
+                  "\"completionProvider\":{},"
+                  "\"documentFormattingProvider\":true,"
+                  "\"renameProvider\":true},"
+                  "\"serverInfo\":{\"name\":\"heng-lsp\",\"version\":\"0.4.0\"}}",
+                  lsp_utf32 ? "utf-32" : "utf-16");
+        lsp_result(id, b.buf);
+        free(b.buf);
+        return;
+    }
+    if (strcmp(method, "initialized") == 0) return;
+    if (strcmp(method, "shutdown") == 0) {
+        *shutdown = true;
+        lsp_result(id, "null");
+        return;
+    }
+    if (strcmp(method, "exit") == 0) {
+        *exit_loop = true;
+        *exit_code = *shutdown ? 0 : 1;
+        return;
+    }
+    if (strcmp(method, "$/cancelRequest") == 0) return;
+
+    JVal *td = jget(params, "textDocument");
+    const char *uri = jstr(td, "uri");
+    if (strcmp(method, "textDocument/didOpen") == 0) {
+        LspDoc *d = lsp_doc_open(uri ? uri : "", jstr(td, "text"));
+        if (d) lsp_publish_diags(d);
+        return;
+    }
+    if (strcmp(method, "textDocument/didChange") == 0) {
+        JVal *changes = jget(params, "contentChanges");
+        const char *text = NULL;
+        if (changes && changes->kind == 4 && changes->n > 0)
+            text = jstr(changes->items[changes->n - 1], "text");
+        LspDoc *d = lsp_doc_open(uri ? uri : "", text ? text : "");
+        if (d) lsp_publish_diags(d);
+        return;
+    }
+    if (strcmp(method, "textDocument/didClose") == 0) {
+        SBuf b = {0};
+        sb_puts(&b, "{\"jsonrpc\":\"2.0\",\"method\":"
+                    "\"textDocument/publishDiagnostics\",\"params\":"
+                    "{\"uri\":\"");
+        json_escape_sb(&b, uri ? uri : "");
+        sb_puts(&b, "\",\"diagnostics\":[]}}");
+        lsp_send(b.buf);
+        free(b.buf);
+        return;
+    }
+    if (strcmp(method, "textDocument/didSave") == 0) {
+        LspDoc *d = uri ? lsp_doc_get(uri) : NULL;
+        if (d) lsp_publish_diags(d);
+        return;
+    }
+
+    /* requests needing a document */
+    LspDoc *doc = uri ? lsp_doc_get(uri) : NULL;
+    if (!doc && uri) {
+        char *path = uri_to_path(uri);
+        size_t len;
+        char *text = hg_read_file(path, &len);
+        free(path);
+        if (text) {
+            doc = lsp_doc_open(uri, text);
+            free(text);
+        }
+    }
+    if (!doc) {
+        if (id) lsp_error(id, -32602, "document not open");
+        return;
+    }
+    JVal *pos = jget(params, "position");
+    int line0 = jint(pos, "line", 0);
+    int ch = jint(pos, "character", 0);
+    int line1 = line0 + 1;
+    int col1 = lsp_cp_from_char(doc->text, line0, ch);
+
+    if (strcmp(method, "textDocument/definition") == 0 ||
+        strcmp(method, "textDocument/hover") == 0) {
+        char word[256];
+        HgSpan wsp;
+        if (!lsp_word_at(doc, line1, col1, word, sizeof word, &wsp)) {
+            lsp_result(id, "null");
+            return;
+        }
+        HgArena *arena = hg_arena_new();
+        HgNode *mod = lsp_parse(arena, doc);
+        LspDecls decls = {0};
+        lsp_collect_decls(mod, NULL, word, &decls, 0);
+        /* prefer a declaration that is not the word itself */
+        HgNode *best = NULL, *best_parent = NULL;
+        for (int i = 0; i < decls.n; i++) {
+            HgNode *n = decls.nodes[i];
+            if (n->span.line == wsp.line && n->span.col <= wsp.col &&
+                wsp.col < n->span.col + (int)strlen(word) + 8 &&
+                decls.n > 1)
+                continue;
+            best = n;
+            best_parent = decls.parents[i];
+            break;
+        }
+        if (!best && decls.n) {
+            best = decls.nodes[0];
+            best_parent = decls.parents[0];
+        }
+        if (!best) {
+            lsp_result(id, "null");
+            hg_arena_free(arena);
+            return;
+        }
+        if (strcmp(method, "textDocument/definition") == 0) {
+            SBuf b = {0};
+            HgSpan sp = best->span;
+            /* narrow to the name when it appears on the decl line */
+            const char *ls = lsp_line_start(doc->text, sp.line - 1);
+            const char *hit = strstr(ls, word);
+            if (hit && hit - ls < 200) {
+                int c = 1;
+                for (const char *p = ls; p < hit; p += utf8_cp_len((unsigned char)*p))
+                    c++;
+                sp.col = c;
+                sp.end_line = sp.line;
+                sp.end_col = c + (int)strlen(word);
+            }
+            lsp_location_json(&b, doc, sp);
+            lsp_result(id, b.buf);
+            free(b.buf);
+        } else {
+            SBuf b = {0};
+            sb_puts(&b, "{\"contents\":{\"kind\":\"markdown\",\"value\":\"");
+            SBuf md = {0};
+            sb_puts(&md, "```heng\n");
+            sb_puts(&md, hg_sig_render(arena, best,
+                                       best_parent ? best_parent->name : NULL));
+            sb_puts(&md, "\n```");
+            if (best->doc) {
+                sb_puts(&md, "\n\n");
+                sb_puts(&md, best->doc);
+            }
+            json_escape_sb(&b, md.buf);
+            free(md.buf);
+            sb_puts(&b, "\"},\"range\":");
+            lsp_range_json(&b, doc->text, wsp);
+            sb_putc(&b, '}');
+            lsp_result(id, b.buf);
+            free(b.buf);
+        }
+        hg_arena_free(arena);
+        return;
+    }
+    if (strcmp(method, "textDocument/references") == 0 ||
+        strcmp(method, "textDocument/rename") == 0) {
+        char word[256];
+        if (!lsp_word_at(doc, line1, col1, word, sizeof word, NULL)) {
+            lsp_result(id, strcmp(method, "textDocument/rename") == 0
+                               ? "null" : "[]");
+            return;
+        }
+        const char *new_name = jstr(params, "newName");
+        /* token scan: identifiers equal to word, skipping strings and
+           line comments (approximation documented in TOOLCHAIN.md) */
+        HgArena *arena = hg_arena_new();
+        HgDiags diags;
+        hg_diags_init(&diags, arena, doc->text);
+        HgTokens toks = hg_lex(arena, doc->path, doc->text,
+                               strlen(doc->text), &diags);
+        SBuf b = {0};
+        bool rename = strcmp(method, "textDocument/rename") == 0;
+        if (rename) {
+            sb_puts(&b, "{\"changes\":{\"");
+            json_escape_sb(&b, doc->uri);
+            sb_puts(&b, "\":[");
+        } else sb_putc(&b, '[');
+        bool first = true;
+        for (size_t i = 0; i < toks.toks.len; i++) {
+            HgToken *t = toks.toks.items[i];
+            if (t->kind != TK_IDENT || !t->text ||
+                strcmp(t->text, word) != 0)
+                continue;
+            if (!first) sb_putc(&b, ',');
+            first = false;
+            if (rename) {
+                sb_puts(&b, "{\"range\":");
+                lsp_range_json(&b, doc->text, t->span);
+                sb_puts(&b, ",\"newText\":\"");
+                json_escape_sb(&b, new_name ? new_name : word);
+                sb_puts(&b, "\"}");
+            } else {
+                lsp_location_json(&b, doc, t->span);
+            }
+        }
+        if (rename) sb_puts(&b, "]}}");
+        else sb_putc(&b, ']');
+        lsp_result(id, b.buf);
+        free(b.buf);
+        hg_arena_free(arena);
+        return;
+    }
+    if (strcmp(method, "textDocument/documentSymbol") == 0) {
+        HgArena *arena = hg_arena_new();
+        HgNode *mod = lsp_parse(arena, doc);
+        SBuf b = {0};
+        sb_putc(&b, '[');
+        bool first = true;
+        for (size_t i = 0; i < mod->kids.len; i++) {
+            HgNode *n = hg_node_kid(mod, i);
+            if (!n->name) continue;
+            int kind = 0;
+            switch (n->kind) {
+            case ND_FN: kind = 12; break;
+            case ND_STRUCT: kind = 23; break;
+            case ND_ENUM: kind = 10; break;
+            case ND_TRAIT: kind = 11; break;
+            case ND_CONST: kind = 14; break;
+            case ND_STATIC: kind = 13; break;
+            case ND_TYPE_ALIAS: kind = 5; break;
+            case ND_TEST: kind = 12; break;
+            case ND_IMPL: kind = 5; break;
+            default: continue;
+            }
+            if (!first) sb_putc(&b, ',');
+            first = false;
+            sb_puts(&b, "{\"name\":\"");
+            json_escape_sb(&b, n->name);
+            sb_printf(&b, "\",\"kind\":%d,\"range\":", kind);
+            lsp_range_json(&b, doc->text, n->span);
+            sb_puts(&b, ",\"selectionRange\":");
+            lsp_range_json(&b, doc->text, n->span);
+            sb_putc(&b, '}');
+        }
+        sb_putc(&b, ']');
+        lsp_result(id, b.buf);
+        free(b.buf);
+        hg_arena_free(arena);
+        return;
+    }
+    if (strcmp(method, "textDocument/completion") == 0) {
+        HgArena *arena = hg_arena_new();
+        HgNode *mod = lsp_parse(arena, doc);
+        LspDecls decls = {0};
+        lsp_collect_decls(mod, NULL, NULL, &decls, 0);
+        SBuf b = {0};
+        sb_putc(&b, '[');
+        bool first = true;
+        static const char *kws[] = {
+            "fn", "let", "mut", "if", "else", "match", "for", "while",
+            "return", "struct", "enum", "trait", "impl", "pub", "import",
+            "unsafe", "test", "const", "static", "type", "true", "false",
+            "self", "in", "as", "break", "continue", NULL};
+        for (int i = 0; kws[i]; i++) {
+            if (!first) sb_putc(&b, ',');
+            first = false;
+            sb_printf(&b, "{\"label\":\"%s\",\"kind\":14}", kws[i]);
+        }
+        for (int i = 0; i < decls.n; i++) {
+            HgNode *n = decls.nodes[i];
+            if (!n->name) continue;
+            bool dup = false;
+            for (int j = 0; j < i; j++)
+                if (decls.nodes[j]->name &&
+                    strcmp(decls.nodes[j]->name, n->name) == 0)
+                    dup = true;
+            if (dup) continue;
+            if (!first) sb_putc(&b, ',');
+            first = false;
+            int kind = n->kind == ND_FN || n->kind == ND_TEST ? 3
+                       : n->kind == ND_STRUCT || n->kind == ND_ENUM ||
+                                 n->kind == ND_TRAIT || n->kind == ND_TYPE_ALIAS
+                           ? 7
+                           : 6;
+            sb_puts(&b, "{\"label\":\"");
+            json_escape_sb(&b, n->name);
+            sb_printf(&b, "\",\"kind\":%d,\"detail\":\"", kind);
+            json_escape_sb(&b, hg_sig_render(arena, n, NULL));
+            sb_puts(&b, "\"}");
+        }
+        sb_putc(&b, ']');
+        lsp_result(id, b.buf);
+        free(b.buf);
+        hg_arena_free(arena);
+        return;
+    }
+    if (strcmp(method, "textDocument/formatting") == 0) {
+        char *formatted = hg_fmt_source(doc->text, strlen(doc->text));
+        if (!formatted || strcmp(formatted, doc->text) == 0) {
+            lsp_result(id, "[]");
+            free(formatted);
+            return;
+        }
+        int lines = 1;
+        for (const char *p = doc->text; *p; p++)
+            if (*p == '\n') lines++;
+        SBuf b = {0};
+        sb_printf(&b,
+                  "[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                  "\"end\":{\"line\":%d,\"character\":0}},\"newText\":\"",
+                  lines);
+        json_escape_sb(&b, formatted);
+        sb_puts(&b, "\"}]");
+        lsp_result(id, b.buf);
+        free(b.buf);
+        free(formatted);
+        return;
+    }
+    if (id) lsp_error(id, -32601, "method not supported by heng lsp");
+}
+
+static int lsp_main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    bool shutdown = false, exit_loop = false;
+    int exit_code = 0;
+    while (!exit_loop) {
+        /* read headers */
+        long content_length = -1;
+        char line[1024];
+        bool got_any = false;
+        while (fgets(line, sizeof line, stdin)) {
+            got_any = true;
+            if (strcmp(line, "\r\n") == 0 || strcmp(line, "\n") == 0) break;
+            if (starts_with(line, "Content-Length:"))
+                content_length = strtol(line + 15, NULL, 10);
+        }
+        if (!got_any || content_length < 0) break;
+        char *body = malloc(content_length + 1);
+        size_t read_n = fread(body, 1, content_length, stdin);
+        body[read_n] = 0;
+        JParse jp = {body};
+        JVal *req = jparse_val(&jp);
+        lsp_handle(req, &shutdown, &exit_loop, &exit_code);
+        jfree(req);
+        free(body);
+    }
+    return exit_code;
+}
+
 /* ---------- dispatch ---------- */
 
 bool hg_tools_is_cmd(const char *cmd) {
     return strcmp(cmd, "lint") == 0 || strcmp(cmd, "explain") == 0 ||
            strcmp(cmd, "new") == 0 || strcmp(cmd, "doc") == 0 ||
-           strcmp(cmd, "pkg") == 0 || strcmp(cmd, "bindgen") == 0;
+           strcmp(cmd, "pkg") == 0 || strcmp(cmd, "bindgen") == 0 ||
+           strcmp(cmd, "lsp") == 0;
 }
 int hg_tools_main(int argc, char **argv) {
     if (strcmp(argv[1], "lint") == 0) return lint_main(argc, argv);
@@ -4369,5 +5162,6 @@ int hg_tools_main(int argc, char **argv) {
     if (strcmp(argv[1], "doc") == 0) return doc_main(argc, argv);
     if (strcmp(argv[1], "pkg") == 0) return pkg_main(argc, argv);
     if (strcmp(argv[1], "bindgen") == 0) return bindgen_main(argc, argv);
+    if (strcmp(argv[1], "lsp") == 0) return lsp_main(argc, argv);
     return 2;
 }
