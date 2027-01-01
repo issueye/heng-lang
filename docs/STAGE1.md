@@ -3,7 +3,7 @@
 以 S0 Heng 重写编译器前端 lexer/parser/check，由 stage0 编译产出，
 严格模式（`--strict-ownership`）开启。
 
-进度：批1 lexer 已落地（parser/check 批次进行中）。验收：stage1 `check` examples
+进度：批1 lexer、批2 parser 已落地（check 批次进行中）。验收：stage1 `check` examples
 全集通过，且 examples+conformance 诊断码（退出码 + error 码序列）
 与 stage0 一致（`tools/stage1.py compare`）。
 

@@ -1,0 +1,47 @@
+#[derive(Eq, Ord)]
+pub struct Pair<T: Ord + Clone> { pub(crate) first: T, second: [i64; 4] }
+enum Shape<T> {
+    Circle { radius: f64 },
+    Pair(T, T),
+    Unit = 3,
+}
+trait Named: Display {
+    type Item: Clone;
+    fn name(self) -> String;
+    fn shout(self) -> String { self.name() }
+}
+impl<T: Ord> Pair<T> {
+    fn new(first: T) -> Pair<T> { Pair { first: first, second: [0; 4] } }
+    mut fn bump(self) { self.second[0] += 1; }
+}
+const MAX: i64 = 1 + 2 * 3;
+static COUNT: Mutex<i64> = Mutex.new(0);
+type Scores = Map<String, List<i64>>;
+extern "C" {
+    #[link("m")]
+    fn sqrt(x: f64) -> f64;
+}
+pub extern "C" fn twice(x: i32) -> i32 pure { x * 2 }
+fn ops(a: i64, b: i64) -> i64 {
+    var x = -a + b << 2 & 3 | 4 ^ 5;
+    x = x % 7 / 2;
+    let ok = a < b && a != b || a === b;
+    let r = 0..=10;
+    let t = (1, "s", true);
+    let v = t.0;
+    if let Some(n) = Some(a) { x += n; } else if ok { x -= 1; }
+    while x > 100 { x -= 10; }
+    for i in r { x += i; }
+    loop { break; }
+    let f = |mut n: i64| n + x;
+    let g = || x;
+    defer f(1);
+    match Shape.Unit {
+        Shape.Circle { radius, .. } => { x += radius as i64; }
+        Shape.Pair(p, q) if p == q => { x += 1; }
+        _ => {}
+    }
+    unsafe { let p: *i64 = mem.alloc<i64>(1); *p = x; mem.free(p); }
+    x
+}
+test "ops" { assert(ops(1, 2) > 0); }

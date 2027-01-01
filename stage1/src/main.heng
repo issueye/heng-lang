@@ -104,14 +104,18 @@ fn main() !io !alloc {
     }
 }
 
-// M2-a 批1（lexer）：check 暂只跑词法；parser/check 批次在此接全流水线。
+// M2-a 批2（parser）：check 跑词法+语法；check 批次在此接全流水线。
 fn run_check(file: String, src: String, json: bool, strict: bool,
              dump_ast: bool, dump_tok: bool) -> i64 {
-    let result = lex_source(file, src);
-    let toks = result.toks;
-    let diags = result.diags;
     if dump_tok {
-        dump_tokens(toks);
+        let lexed = lex_source(file.copy(), src.copy());
+        dump_tokens(lexed.toks);
+    }
+    var ast = ast_new();
+    var diags = diags_new();
+    let mod_id = parse_into(ast, diags, file.copy(), src.copy());
+    if dump_ast {
+        print_ast(ast, mod_id, 0);
     }
     if json {
         print_diags_json(diags);

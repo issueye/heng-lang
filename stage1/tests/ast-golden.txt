@@ -1,0 +1,420 @@
+(module stage1/tests/ast-golden.heng
+  (struct Pair
+    (generic T
+      (type Ord)
+      (type Clone)
+    )
+    (field first
+      (type T)
+    )
+    (field second
+      (type array
+        (type i64)
+        (int 4)
+      )
+    )
+    (attr derive :Eq , Ord )
+  )
+  (enum Shape
+    (generic T)
+    (variant Circle :named
+      (field radius
+        (type f64)
+      )
+    )
+    (variant Pair :tuple
+      (field 0
+        (type T)
+      )
+      (field 1
+        (type T)
+      )
+    )
+    (variant Unit :3)
+  )
+  (trait Named
+    (type Display)
+    (type-alias Item
+      (type Clone)
+    )
+    (fn name
+      (param self)
+      (type String :return)
+    )
+    (fn shout
+      (param self)
+      (type String :return)
+      (block
+        (expr-stmt
+          (call
+            (field-access name
+              (path self)
+            )
+          )
+        )
+      )
+    )
+  )
+  (impl
+    (generic T
+      (type Ord)
+    )
+    (type Pair :target
+      (type T)
+    )
+    (fn new
+      (param first
+        (type T)
+      )
+      (type Pair :return
+        (type T)
+      )
+      (block
+        (expr-stmt
+          (struct-lit Pair
+            (field-init first
+              (path first)
+            )
+            (field-init second
+              (list-lit :repeat
+                (int 0)
+                (int 4)
+              )
+            )
+          )
+        )
+      )
+    )
+    (fn bump
+      (param self)
+      (block
+        (assign +=
+          (index
+            (field-access second
+              (path self)
+            )
+            (int 0)
+          )
+          (int 1)
+        )
+      )
+    )
+  )
+  (const MAX
+    (type i64)
+    (binary +
+      (int 1)
+      (binary *
+        (int 2)
+        (int 3)
+      )
+    )
+  )
+  (static COUNT
+    (type Mutex
+      (type i64)
+    )
+    (call
+      (field-access new
+        (path Mutex)
+      )
+      (int 0)
+    )
+  )
+  (type-alias Scores
+    (type Map
+      (type String)
+      (type List
+        (type i64)
+      )
+    )
+  )
+  (extern-block :C
+    (fn sqrt
+      (param x
+        (type f64)
+      )
+      (type f64 :return)
+      (attr link :m )
+    )
+  )
+  (fn twice :C
+    (param x
+      (type i32)
+    )
+    (type i32 :return)
+    (effect pure)
+    (block
+      (expr-stmt
+        (binary *
+          (path x)
+          (int 2)
+        )
+      )
+    )
+  )
+  (fn ops
+    (param a
+      (type i64)
+    )
+    (param b
+      (type i64)
+    )
+    (type i64 :return)
+    (block
+      (let
+        (pattern x :binding)
+        (binary |
+          (binary &
+            (binary <<
+              (binary +
+                (unary -
+                  (path a)
+                )
+                (path b)
+              )
+              (int 2)
+            )
+            (int 3)
+          )
+          (binary ^
+            (int 4)
+            (int 5)
+          )
+        )
+      )
+      (assign =
+        (path x)
+        (binary /
+          (binary %
+            (path x)
+            (int 7)
+          )
+          (int 2)
+        )
+      )
+      (let
+        (pattern ok :binding)
+        (binary ||
+          (binary &&
+            (binary <
+              (path a)
+              (path b)
+            )
+            (binary !=
+              (path a)
+              (path b)
+            )
+          )
+          (binary ===
+            (path a)
+            (path b)
+          )
+        )
+      )
+      (let
+        (pattern r :binding)
+        (range ..=
+          (int 0)
+          (int 10)
+        )
+      )
+      (let
+        (pattern t :binding)
+        (tuple-lit
+          (int 1)
+          (string
+            (str-part s)
+          )
+          (bool true)
+        )
+      )
+      (let
+        (pattern v :binding)
+        (field-access 0
+          (path t)
+        )
+      )
+      (expr-stmt
+        (if
+          (let
+            (pattern Some :variant
+              (pattern n :binding)
+            )
+            (call
+              (path Some)
+              (path a)
+            )
+          )
+          (block
+            (assign +=
+              (path x)
+              (path n)
+            )
+          )
+          (if
+            (path ok)
+            (block
+              (assign -=
+                (path x)
+                (int 1)
+              )
+            )
+          )
+        )
+      )
+      (expr-stmt
+        (while
+          (binary >
+            (path x)
+            (int 100)
+          )
+          (block
+            (assign -=
+              (path x)
+              (int 10)
+            )
+          )
+        )
+      )
+      (expr-stmt
+        (for
+          (pattern i :binding)
+          (path r)
+          (block
+            (assign +=
+              (path x)
+              (path i)
+            )
+          )
+        )
+      )
+      (expr-stmt
+        (loop
+          (block
+            (expr-stmt
+              (break)
+            )
+          )
+        )
+      )
+      (let
+        (pattern f :binding)
+        (closure
+          (param n
+            (type i64)
+          )
+          (binary +
+            (path n)
+            (path x)
+          )
+        )
+      )
+      (let
+        (pattern g :binding)
+        (closure
+          (path x)
+        )
+      )
+      (defer
+        (call
+          (path f)
+          (int 1)
+        )
+      )
+      (expr-stmt
+        (match
+          (path Shape.Unit)
+          (match-arm
+            (pattern Shape.Circle :struct
+              (pattern radius :field)
+              (pattern ..)
+            )
+            (block
+              (assign +=
+                (path x)
+                (as
+                  (path radius)
+                  (type i64)
+                )
+              )
+            )
+          )
+          (match-arm
+            (pattern Shape.Pair :variant
+              (pattern p :binding)
+              (pattern q :binding)
+            )
+            (binary == :guard
+              (path p)
+              (path q)
+            )
+            (block
+              (assign +=
+                (path x)
+                (int 1)
+              )
+            )
+          )
+          (match-arm
+            (pattern _ :wildcard)
+            (block)
+          )
+        )
+      )
+      (expr-stmt
+        (unsafe
+          (block
+            (let
+              (pattern p :binding)
+              (type ptr
+                (type i64)
+              )
+              (call
+                (field-access alloc
+                  (path mem)
+                  (type i64)
+                )
+                (int 1)
+              )
+            )
+            (assign =
+              (unary *
+                (path p)
+              )
+              (path x)
+            )
+            (expr-stmt
+              (call
+                (field-access free
+                  (path mem)
+                )
+                (path p)
+              )
+            )
+          )
+        )
+      )
+      (expr-stmt
+        (path x)
+      )
+    )
+  )
+  (test ops
+    (block
+      (expr-stmt
+        (call
+          (path assert)
+          (binary >
+            (call
+              (path ops)
+              (int 1)
+              (int 2)
+            )
+            (int 0)
+          )
+        )
+      )
+    )
+  )
+)

@@ -1,0 +1,1802 @@
+// stage1 parser：逐条对齐 seed/src/parser.c（SPEC §3）。
+// AST 为 arena：List<Node> + 子节点下标（唯一主人树，无递归装箱）；
+// 节点 kind/name/aux/flags/kids 与 seed HgNode 同口径，诊断 E0300/E0403。
+
+const ND_MODULE: i64 = 0;
+const ND_IMPORT: i64 = 1;
+const ND_FN: i64 = 2;
+const ND_STRUCT: i64 = 3;
+const ND_ENUM: i64 = 4;
+const ND_VARIANT: i64 = 5;
+const ND_TRAIT: i64 = 6;
+const ND_IMPL: i64 = 7;
+const ND_CONST: i64 = 8;
+const ND_STATIC: i64 = 9;
+const ND_TYPE_ALIAS: i64 = 10;
+const ND_EXTERN_BLOCK: i64 = 11;
+const ND_TEST: i64 = 12;
+const ND_ATTR: i64 = 13;
+const ND_PARAM: i64 = 14;
+const ND_FIELD: i64 = 15;
+const ND_GENERIC: i64 = 16;
+const ND_TYPE: i64 = 17;
+const ND_EFFECT: i64 = 18;
+const ND_BLOCK: i64 = 19;
+const ND_LET: i64 = 20;
+const ND_ASSIGN: i64 = 21;
+const ND_EXPR_STMT: i64 = 22;
+const ND_DEFER: i64 = 23;
+const ND_INT: i64 = 24;
+const ND_FLOAT: i64 = 25;
+const ND_BOOL: i64 = 26;
+const ND_CHAR: i64 = 27;
+const ND_STRING: i64 = 28;
+const ND_BYTES: i64 = 29;
+const ND_STR_PART: i64 = 30;
+const ND_PATH: i64 = 31;
+const ND_CALL: i64 = 32;
+const ND_INDEX: i64 = 33;
+const ND_FIELD_ACCESS: i64 = 34;
+const ND_QUESTION: i64 = 35;
+const ND_AS: i64 = 36;
+const ND_BINARY: i64 = 37;
+const ND_UNARY: i64 = 38;
+const ND_IF: i64 = 39;
+const ND_MATCH: i64 = 40;
+const ND_MATCH_ARM: i64 = 41;
+const ND_WHILE: i64 = 42;
+const ND_FOR: i64 = 43;
+const ND_LOOP: i64 = 44;
+const ND_CLOSURE: i64 = 45;
+const ND_RETURN: i64 = 46;
+const ND_BREAK: i64 = 47;
+const ND_CONTINUE: i64 = 48;
+const ND_UNSAFE: i64 = 49;
+const ND_LIST_LIT: i64 = 50;
+const ND_TUPLE_LIT: i64 = 51;
+const ND_STRUCT_LIT: i64 = 52;
+const ND_FIELD_INIT: i64 = 53;
+const ND_PATTERN: i64 = 54;
+const ND_RANGE: i64 = 55;
+
+const FLAG_PUB: i64 = 1;
+const FLAG_MUT: i64 = 2;
+const FLAG_TAKE: i64 = 4;
+const FLAG_UNSAFE: i64 = 8;
+const FLAG_TAIL: i64 = 16;
+const FLAG_VAR: i64 = 32;
+const FLAG_EXTERN: i64 = 2048;
+
+fn node_kind_name(kind: i64) -> String {
+    if kind == ND_MODULE { "module" }
+    else if kind == ND_IMPORT { "import" }
+    else if kind == ND_FN { "fn" }
+    else if kind == ND_STRUCT { "struct" }
+    else if kind == ND_ENUM { "enum" }
+    else if kind == ND_VARIANT { "variant" }
+    else if kind == ND_TRAIT { "trait" }
+    else if kind == ND_IMPL { "impl" }
+    else if kind == ND_CONST { "const" }
+    else if kind == ND_STATIC { "static" }
+    else if kind == ND_TYPE_ALIAS { "type-alias" }
+    else if kind == ND_EXTERN_BLOCK { "extern-block" }
+    else if kind == ND_TEST { "test" }
+    else if kind == ND_ATTR { "attr" }
+    else if kind == ND_PARAM { "param" }
+    else if kind == ND_FIELD { "field" }
+    else if kind == ND_GENERIC { "generic" }
+    else if kind == ND_TYPE { "type" }
+    else if kind == ND_EFFECT { "effect" }
+    else if kind == ND_BLOCK { "block" }
+    else if kind == ND_LET { "let" }
+    else if kind == ND_ASSIGN { "assign" }
+    else if kind == ND_EXPR_STMT { "expr-stmt" }
+    else if kind == ND_DEFER { "defer" }
+    else if kind == ND_INT { "int" }
+    else if kind == ND_FLOAT { "float" }
+    else if kind == ND_BOOL { "bool" }
+    else if kind == ND_CHAR { "char" }
+    else if kind == ND_STRING { "string" }
+    else if kind == ND_BYTES { "bytes" }
+    else if kind == ND_STR_PART { "str-part" }
+    else if kind == ND_PATH { "path" }
+    else if kind == ND_CALL { "call" }
+    else if kind == ND_INDEX { "index" }
+    else if kind == ND_FIELD_ACCESS { "field-access" }
+    else if kind == ND_QUESTION { "question" }
+    else if kind == ND_AS { "as" }
+    else if kind == ND_BINARY { "binary" }
+    else if kind == ND_UNARY { "unary" }
+    else if kind == ND_IF { "if" }
+    else if kind == ND_MATCH { "match" }
+    else if kind == ND_MATCH_ARM { "match-arm" }
+    else if kind == ND_WHILE { "while" }
+    else if kind == ND_FOR { "for" }
+    else if kind == ND_LOOP { "loop" }
+    else if kind == ND_CLOSURE { "closure" }
+    else if kind == ND_RETURN { "return" }
+    else if kind == ND_BREAK { "break" }
+    else if kind == ND_CONTINUE { "continue" }
+    else if kind == ND_UNSAFE { "unsafe" }
+    else if kind == ND_LIST_LIT { "list-lit" }
+    else if kind == ND_TUPLE_LIT { "tuple-lit" }
+    else if kind == ND_STRUCT_LIT { "struct-lit" }
+    else if kind == ND_FIELD_INIT { "field-init" }
+    else if kind == ND_PATTERN { "pattern" }
+    else if kind == ND_RANGE { "range" }
+    else { "?" }
+}
+
+struct Node {
+    kind: i64,
+    name: String,
+    aux: String,
+    flags: i64,
+    file: String,
+    line: i64,
+    col: i64,
+    end_line: i64,
+    end_col: i64,
+    doc: String,
+    ty: String, // checker 标注的推断类型（规范字符串）
+    kids: List<i64>,
+}
+
+struct Ast {
+    nodes: List<Node>,
+}
+
+fn ast_new() -> Ast {
+    Ast { nodes: [] }
+}
+
+impl Ast {
+    mut fn new_node(self, kind: i64, take file: String, line: i64, col: i64,
+                    end_line: i64, end_col: i64) -> i64 {
+        self.nodes.push(Node {
+            kind: kind, name: "", aux: "", flags: 0,
+            file: file, line: line, col: col,
+            end_line: end_line, end_col: end_col,
+            doc: "", ty: "", kids: [],
+        });
+        (self.nodes.len() as i64) - 1
+    }
+
+    mut fn add_kid(self, parent: i64, kid: i64) {
+        if kid >= 0 {
+            self.nodes[parent as usize].kids.push(kid);
+        }
+    }
+
+    fn kind(self, id: i64) -> i64 {
+        self.nodes[id as usize].kind
+    }
+
+    fn name(self, id: i64) -> String {
+        self.nodes[id as usize].name.copy()
+    }
+
+    fn aux(self, id: i64) -> String {
+        self.nodes[id as usize].aux.copy()
+    }
+
+    fn flags(self, id: i64) -> i64 {
+        self.nodes[id as usize].flags
+    }
+
+    fn kids(self, id: i64) -> List<i64> {
+        self.nodes[id as usize].kids.copy()
+    }
+
+    fn kid_count(self, id: i64) -> i64 {
+        self.nodes[id as usize].kids.len() as i64
+    }
+
+    fn kid(self, id: i64, idx: i64) -> i64 {
+        let ks = self.nodes[id as usize].kids;
+        if idx < (ks.len() as i64) { ks[idx as usize] } else { -1 }
+    }
+
+    mut fn set_name(self, id: i64, take name: String) {
+        self.nodes[id as usize].name = name;
+    }
+
+    mut fn set_aux(self, id: i64, take aux: String) {
+        self.nodes[id as usize].aux = aux;
+    }
+
+    mut fn set_flags(self, id: i64, flags: i64) {
+        self.nodes[id as usize].flags = flags;
+    }
+
+    mut fn add_flags(self, id: i64, flags: i64) {
+        self.nodes[id as usize].flags = self.nodes[id as usize].flags | flags;
+    }
+
+    mut fn set_doc(self, id: i64, take doc: String) {
+        self.nodes[id as usize].doc = doc;
+    }
+
+    mut fn set_ty(self, id: i64, take ty: String) {
+        self.nodes[id as usize].ty = ty;
+    }
+
+    mut fn set_kind(self, id: i64, kind: i64) {
+        self.nodes[id as usize].kind = kind;
+    }
+}
+
+fn print_ast(ast: Ast, id: i64, indent: i64) {
+    var pad = "";
+    var i: i64 = 0;
+    while i < indent {
+        pad.push_str("  ");
+        i += 1;
+    }
+    let n = ast.nodes[id as usize];
+    var head = "{pad}({node_kind_name(n.kind)}";
+    if !n.name.is_empty() {
+        head.push_char(' ');
+        head.push_str(n.name);
+    }
+    if !n.aux.is_empty() {
+        head.push_str(" :");
+        head.push_str(n.aux);
+    }
+    if !n.ty.is_empty() {
+        head.push_str(" ::");
+        head.push_str(n.ty);
+    }
+    if n.kids.len() == 0 {
+        io.println("{head})");
+        return;
+    }
+    io.println(head);
+    for kid in n.kids {
+        print_ast(ast, kid, indent + 1);
+    }
+    io.println("{pad})");
+}
+
+struct Parser {
+    toks: List<Token>,
+    pos: i64,
+    file: String,
+    ast: Ast,
+    diags: Diags,
+    no_struct_lit: bool,
+}
+
+impl Parser {
+    fn cur(self) -> Token {
+        var idx = self.pos;
+        if idx >= (self.toks.len() as i64) {
+            idx = (self.toks.len() as i64) - 1;
+        }
+        self.toks[idx as usize].copy()
+    }
+
+    fn peekn(self, n: i64) -> Token {
+        var idx = self.pos + n;
+        if idx >= (self.toks.len() as i64) {
+            idx = (self.toks.len() as i64) - 1;
+        }
+        self.toks[idx as usize].copy()
+    }
+
+    mut fn advance(self) -> Token {
+        let t = self.cur();
+        if self.pos < (self.toks.len() as i64) - 1 {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn is_punct(self, s: String) -> bool {
+        let t = self.cur();
+        t.kind == TK_PUNCT && t.text == s
+    }
+
+    fn is_kw(self, s: String) -> bool {
+        let t = self.cur();
+        t.kind == TK_KEYWORD && t.text == s
+    }
+
+    fn is_ident(self, s: String) -> bool {
+        let t = self.cur();
+        t.kind == TK_IDENT && t.text == s
+    }
+
+    mut fn eat_punct(self, s: String) -> bool {
+        if self.is_punct(s) {
+            let _ = self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    mut fn eat_kw(self, s: String) -> bool {
+        if self.is_kw(s) {
+            let _ = self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    mut fn expect_punct(self, s: String) {
+        if !self.eat_punct(s) {
+            let t = self.cur();
+            self.diags.add("E0300", self.file.copy(), t.line, t.col,
+                           t.end_line, t.end_col,
+                           "期望 '{s}'，得到 '{t.text}'");
+        }
+    }
+
+    // 泛型闭合 > 可能需从 >>/>>=/>= 复合 token 拆出（嵌套泛型）
+    mut fn eat_gt(self) -> bool {
+        let t = self.cur();
+        if t.kind != TK_PUNCT { return false; }
+        if t.text == ">" {
+            let _ = self.advance();
+            return true;
+        }
+        var rest = "";
+        if t.text == ">>" { rest = ">"; }
+        else if t.text == ">>=" { rest = ">="; }
+        else if t.text == ">=" { rest = "="; }
+        if rest.is_empty() { return false; }
+        self.toks[self.pos as usize].text = rest;
+        self.toks[self.pos as usize].col += 1;
+        true
+    }
+
+    mut fn expect_gt(self) {
+        if !self.eat_gt() {
+            let t = self.cur();
+            self.diags.add("E0300", self.file.copy(), t.line, t.col,
+                           t.end_line, t.end_col,
+                           "期望 '>'，得到 '{t.text}'");
+        }
+    }
+
+    mut fn old_generic_diag(self, line: i64, col: i64, end_line: i64, end_col: i64) {
+        self.diags.add_fix("E0300", self.file.copy(), line, col, end_line, end_col,
+                           "泛型不再使用 []（[] 只用于数组 [T; N]、索引与切片）",
+                           "泛型改用 <>：List<T>、fn sort<T: Ord>(...)、Channel.bounded<i64>(...)");
+    }
+
+    mut fn node(self, kind: i64, line: i64, col: i64, end_line: i64, end_col: i64) -> i64 {
+        self.ast.new_node(kind, self.file.copy(), line, col, end_line, end_col)
+    }
+
+    mut fn node_at(self, kind: i64, t: Token) -> i64 {
+        self.ast.new_node(kind, self.file.copy(), t.line, t.col, t.end_line, t.end_col)
+    }
+
+    mut fn collect_doc(self) -> String {
+        var out = "";
+        var first = true;
+        while self.cur().kind == TK_DOC {
+            let t = self.advance();
+            if first {
+                out = t.text;
+                first = false;
+            } else {
+                out.push_char('\n');
+                out.push_str(t.text);
+            }
+        }
+        out
+    }
+
+    // 点分路径：仅大写段加入（Shape.Circle、fs.File），小写段为字段/方法
+    mut fn parse_path_text(self) -> String {
+        let t = self.advance();
+        var buf = t.text;
+        loop {
+            if !self.is_punct(".") { break; }
+            let seg = self.peekn(1);
+            if seg.kind != TK_IDENT && seg.kind != TK_KEYWORD { break; }
+            let seg_chars = seg.text.chars().collect();
+            var cap = false;
+            if seg_chars.len() > 0 && is_upper_c(seg_chars[0]) { cap = true; }
+            if !cap && buf != "std" && !str_starts_with(buf, "std.") { break; }
+            let _ = self.advance();
+            let seg2 = self.advance();
+            buf.push_char('.');
+            buf.push_str(seg2.text);
+        }
+        buf
+    }
+}
+
+impl Parser {
+    mut fn parse_type(self) -> i64 {
+        let span = self.cur();
+        if self.eat_punct("*") {
+            let n = self.node_at(ND_TYPE, span);
+            self.ast.set_name(n, "ptr");
+            let inner = self.parse_type();
+            self.ast.add_kid(n, inner);
+            return n;
+        }
+        if self.is_punct("&") {
+            let _ = self.advance();
+            self.diags.add_fix("E0403", self.file.copy(), span.line, span.col,
+                               span.end_line, span.end_col,
+                               "引用不是一等类型（SPEC §6.3）",
+                               "参数约定写 fn f(x: T) / mut / take，无需引用类型");
+            return self.parse_type();
+        }
+        if self.eat_punct("(") {
+            if self.eat_punct(")") {
+                let n = self.node_at(ND_TYPE, span);
+                self.ast.set_name(n, "()");
+                return n;
+            }
+            let n = self.node_at(ND_TYPE, span);
+            self.ast.set_name(n, "tuple");
+            let first = self.parse_type();
+            self.ast.add_kid(n, first);
+            while self.eat_punct(",") {
+                if self.is_punct(")") { break; }
+                let t = self.parse_type();
+                self.ast.add_kid(n, t);
+            }
+            self.expect_punct(")");
+            if self.ast.kid_count(n) == 1 {
+                return self.ast.kid(n, 0);
+            }
+            return n;
+        }
+        if self.eat_punct("[") {
+            let elem = self.parse_type();
+            self.expect_punct(";");
+            let sz = self.parse_expr();
+            self.expect_punct("]");
+            let n = self.node_at(ND_TYPE, span);
+            self.ast.set_name(n, "array");
+            self.ast.add_kid(n, elem);
+            self.ast.add_kid(n, sz);
+            return n;
+        }
+        if self.eat_kw("dyn") {
+            let n = self.node_at(ND_TYPE, span);
+            self.ast.set_name(n, "dyn");
+            let inner = self.parse_type();
+            self.ast.add_kid(n, inner);
+            return n;
+        }
+        if self.is_kw("fn") {
+            let _ = self.advance();
+            let n = self.node_at(ND_TYPE, span);
+            self.ast.set_name(n, "fn");
+            self.expect_punct("(");
+            if !self.is_punct(")") {
+                loop {
+                    let prm = self.node_at(ND_PARAM, self.cur());
+                    if self.eat_kw("mut") { self.ast.add_flags(prm, FLAG_MUT); }
+                    if self.eat_kw("take") { self.ast.add_flags(prm, FLAG_TAKE); }
+                    let t = self.parse_type();
+                    self.ast.add_kid(prm, t);
+                    self.ast.add_kid(n, prm);
+                    if !self.eat_punct(",") { break; }
+                }
+            }
+            self.expect_punct(")");
+            if self.eat_punct("->") {
+                let t = self.parse_type();
+                self.ast.add_kid(n, t);
+            }
+            while self.is_punct("!") && self.peekn(1).kind == TK_IDENT {
+                let _ = self.advance();
+                let e = self.node_at(ND_EFFECT, self.cur());
+                let name = self.advance().text;
+                self.ast.set_name(e, name);
+                self.ast.add_kid(n, e);
+            }
+            return n;
+        }
+        if self.eat_punct("!") {
+            let n = self.node_at(ND_TYPE, span);
+            self.ast.set_name(n, "!");
+            return n;
+        }
+        let n = self.node_at(ND_TYPE, span);
+        let path = self.parse_path_text();
+        self.ast.set_name(n, path);
+        if self.eat_punct("<") {
+            let t = self.parse_type();
+            self.ast.add_kid(n, t);
+            while self.eat_punct(",") {
+                if self.is_punct(">") { break; }
+                let t2 = self.parse_type();
+                self.ast.add_kid(n, t2);
+            }
+            self.expect_gt();
+        } else if self.is_punct("[") {
+            let t = self.cur();
+            self.old_generic_diag(t.line, t.col, t.end_line, t.end_col);
+            let _ = self.advance();
+            let inner = self.parse_type();
+            self.ast.add_kid(n, inner);
+            while self.eat_punct(",") {
+                let t2 = self.parse_type();
+                self.ast.add_kid(n, t2);
+            }
+            self.expect_punct("]");
+        }
+        n
+    }
+
+    mut fn parse_generics(self, parent: i64) {
+        var old = false;
+        if self.eat_punct("<") {
+        } else if self.is_punct("[") {
+            let t = self.cur();
+            self.old_generic_diag(t.line, t.col, t.end_line, t.end_col);
+            let _ = self.advance();
+            old = true;
+        } else {
+            return;
+        }
+        loop {
+            let g = self.node_at(ND_GENERIC, self.cur());
+            let name = self.advance().text;
+            self.ast.set_name(g, name);
+            if self.eat_punct(":") {
+                loop {
+                    let b = self.parse_type();
+                    self.ast.add_kid(g, b);
+                    if !self.eat_punct("+") { break; }
+                }
+            }
+            self.ast.add_kid(parent, g);
+            if !self.eat_punct(",") { break; }
+            if self.is_punct(">") || self.is_punct("]") { break; }
+        }
+        if old {
+            self.expect_punct("]");
+        } else {
+            self.expect_gt();
+        }
+    }
+
+    mut fn parse_param(self) -> i64 {
+        let prm = self.node_at(ND_PARAM, self.cur());
+        if self.eat_kw("mut") {
+            self.ast.add_flags(prm, FLAG_MUT);
+        } else if self.eat_kw("take") {
+            self.ast.add_flags(prm, FLAG_TAKE);
+        }
+        let name = self.advance().text;
+        self.ast.set_name(prm, name);
+        if self.eat_punct(":") {
+            let t = self.parse_type();
+            self.ast.add_kid(prm, t);
+        }
+        prm
+    }
+
+    mut fn parse_fn(self, flags: i64) -> i64 {
+        let span = self.cur();
+        let fn_id = self.node_at(ND_FN, span);
+        self.ast.set_flags(fn_id, flags);
+        if self.eat_kw("mut") { self.ast.add_flags(fn_id, FLAG_MUT); }
+        if self.eat_kw("unsafe") { self.ast.add_flags(fn_id, FLAG_UNSAFE); }
+        if self.is_kw("extern") {
+            let _ = self.advance();
+            self.ast.add_flags(fn_id, FLAG_EXTERN);
+            if self.cur().kind == TK_STRING {
+                let abi = self.cur().text;
+                self.ast.set_aux(fn_id, abi);
+                let _ = self.advance();
+            }
+        }
+        if !self.eat_kw("fn") {
+            if self.is_ident("init") || self.is_ident("deinit") {
+                let name = self.advance().text;
+                self.ast.set_name(fn_id, name);
+            } else {
+                let t = self.cur();
+                self.diags.add("E0300", self.file.copy(), t.line, t.col,
+                               t.end_line, t.end_col,
+                               "期望 fn，得到 '{t.text}'");
+            }
+        } else {
+            let name = self.advance().text;
+            self.ast.set_name(fn_id, name);
+        }
+        self.parse_generics(fn_id);
+        self.expect_punct("(");
+        if !self.is_punct(")") {
+            let p = self.parse_param();
+            self.ast.add_kid(fn_id, p);
+            while self.eat_punct(",") {
+                if self.is_punct(")") { break; }
+                let p2 = self.parse_param();
+                self.ast.add_kid(fn_id, p2);
+            }
+        }
+        self.expect_punct(")");
+        // mut fn m(self) 归一到 self 参数
+        if (self.ast.flags(fn_id) & FLAG_MUT) != 0 {
+            for kid in self.ast.kids(fn_id) {
+                if self.ast.kind(kid) == ND_PARAM && self.ast.name(kid) == "self" &&
+                   (self.ast.flags(kid) & FLAG_TAKE) == 0 {
+                    self.ast.add_flags(kid, FLAG_MUT);
+                }
+            }
+        }
+        if self.eat_punct("->") {
+            let ret = self.parse_type();
+            self.ast.set_aux(ret, "return");
+            self.ast.add_kid(fn_id, ret);
+        }
+        while self.is_punct("!") && self.peekn(1).kind == TK_IDENT {
+            let _ = self.advance();
+            let e = self.node_at(ND_EFFECT, self.cur());
+            let name = self.advance().text;
+            self.ast.set_name(e, name);
+            self.ast.add_kid(fn_id, e);
+        }
+        if self.is_ident("pure") {
+            let _ = self.advance();
+            let e = self.node_at(ND_EFFECT, span);
+            self.ast.set_name(e, "pure");
+            self.ast.add_kid(fn_id, e);
+        }
+        if self.is_punct("{{") {
+            let body = self.parse_block();
+            self.ast.add_kid(fn_id, body);
+        } else {
+            let _ = self.eat_punct(";");
+        }
+        fn_id
+    }
+
+    mut fn parse_struct(self, flags: i64) -> i64 {
+        let n = self.node_at(ND_STRUCT, self.cur());
+        self.ast.set_flags(n, flags);
+        let _ = self.advance();
+        let name = self.advance().text;
+        self.ast.set_name(n, name);
+        self.parse_generics(n);
+        if self.eat_punct(";") { return n; }
+        if self.eat_punct("(") {
+            self.ast.set_aux(n, "tuple");
+            var idx: i64 = 0;
+            loop {
+                let f = self.node_at(ND_FIELD, self.cur());
+                self.ast.set_name(f, "{idx}");
+                idx += 1;
+                let t = self.parse_type();
+                self.ast.add_kid(f, t);
+                self.ast.add_kid(n, f);
+                if !self.eat_punct(",") { break; }
+                if self.is_punct(")") { break; }
+            }
+            self.expect_punct(")");
+            let _ = self.eat_punct(";");
+            return n;
+        }
+        self.expect_punct("{{");
+        while !self.is_punct("}}") && self.cur().kind != TK_EOF {
+            let f = self.node_at(ND_FIELD, self.cur());
+            if self.eat_kw("pub") {
+                self.ast.add_flags(f, FLAG_PUB);
+                if self.eat_punct("(") {
+                    let _ = self.advance();
+                    self.expect_punct(")");
+                }
+            }
+            let fname = self.advance().text;
+            self.ast.set_name(f, fname);
+            self.expect_punct(":");
+            let t = self.parse_type();
+            self.ast.add_kid(f, t);
+            self.ast.add_kid(n, f);
+            let _ = self.eat_punct(",");
+        }
+        self.expect_punct("}}");
+        n
+    }
+
+    mut fn parse_enum(self, flags: i64) -> i64 {
+        let n = self.node_at(ND_ENUM, self.cur());
+        self.ast.set_flags(n, flags);
+        let _ = self.advance();
+        let name = self.advance().text;
+        self.ast.set_name(n, name);
+        self.parse_generics(n);
+        self.expect_punct("{{");
+        while !self.is_punct("}}") && self.cur().kind != TK_EOF {
+            let v = self.node_at(ND_VARIANT, self.cur());
+            let vname = self.advance().text;
+            self.ast.set_name(v, vname);
+            if self.eat_punct("{{") {
+                self.ast.set_aux(v, "named");
+                while !self.is_punct("}}") {
+                    let f = self.node_at(ND_FIELD, self.cur());
+                    let fname = self.advance().text;
+                    self.ast.set_name(f, fname);
+                    self.expect_punct(":");
+                    let t = self.parse_type();
+                    self.ast.add_kid(f, t);
+                    self.ast.add_kid(v, f);
+                    if !self.eat_punct(",") { break; }
+                }
+                self.expect_punct("}}");
+            } else if self.eat_punct("(") {
+                self.ast.set_aux(v, "tuple");
+                var idx: i64 = 0;
+                loop {
+                    let f = self.node_at(ND_FIELD, self.cur());
+                    self.ast.set_name(f, "{idx}");
+                    idx += 1;
+                    let t = self.parse_type();
+                    self.ast.add_kid(f, t);
+                    self.ast.add_kid(v, f);
+                    if !self.eat_punct(",") { break; }
+                    if self.is_punct(")") { break; }
+                }
+                self.expect_punct(")");
+            } else if self.eat_punct("=") {
+                let disc = self.advance().text;
+                self.ast.set_aux(v, disc);
+            }
+            self.ast.add_kid(n, v);
+            let _ = self.eat_punct(",");
+        }
+        self.expect_punct("}}");
+        n
+    }
+
+    mut fn parse_attr(self) -> i64 {
+        let n = self.node_at(ND_ATTR, self.cur());
+        let _ = self.advance(); // #
+        self.expect_punct("[");
+        let name = self.advance().text;
+        self.ast.set_name(n, name);
+        if self.eat_punct("(") {
+            var buf = "";
+            var depth: i64 = 1;
+            while depth > 0 && self.cur().kind != TK_EOF {
+                let t = self.advance();
+                if t.kind == TK_PUNCT && t.text == "(" { depth += 1; }
+                if t.kind == TK_PUNCT && t.text == ")" {
+                    depth -= 1;
+                    if depth == 0 { break; }
+                }
+                buf.push_str(t.text);
+                buf.push_char(' ');
+            }
+            self.ast.set_aux(n, buf);
+        }
+        self.expect_punct("]");
+        n
+    }
+
+    // impl/trait/extern 块内成员的 doc+attrs 收集，返回 (doc, attr ids)
+    mut fn parse_impl(self, flags: i64) -> i64 {
+        let n = self.node_at(ND_IMPL, self.cur());
+        self.ast.set_flags(n, flags);
+        let _ = self.advance();
+        self.parse_generics(n);
+        let first = self.parse_type();
+        if self.eat_kw("for") {
+            let tname = self.ast.name(first);
+            self.ast.set_name(n, tname);
+            self.ast.add_kid(n, first);
+            let target = self.parse_type();
+            self.ast.set_aux(target, "target");
+            self.ast.add_kid(n, target);
+        } else {
+            self.ast.set_aux(first, "target");
+            self.ast.add_kid(n, first);
+        }
+        self.expect_punct("{{");
+        while !self.is_punct("}}") && self.cur().kind != TK_EOF {
+            var doc = self.collect_doc();
+            var attrs: List<i64> = [];
+            while self.is_punct("#") {
+                attrs.push(self.parse_attr());
+            }
+            if doc.is_empty() {
+                doc = self.collect_doc();
+            }
+            var mf: i64 = 0;
+            if self.eat_kw("pub") { mf = FLAG_PUB; }
+            if self.is_kw("type") {
+                let _ = self.advance();
+                let a = self.node_at(ND_TYPE_ALIAS, self.cur());
+                let aname = self.advance().text;
+                self.ast.set_name(a, aname);
+                self.expect_punct("=");
+                let t = self.parse_type();
+                self.ast.add_kid(a, t);
+                let _ = self.eat_punct(";");
+                self.ast.set_doc(a, doc);
+                for at in attrs { self.ast.add_kid(a, at); }
+                self.ast.add_kid(n, a);
+                continue;
+            }
+            let m = self.parse_fn(mf);
+            self.ast.set_doc(m, doc);
+            for at in attrs { self.ast.add_kid(m, at); }
+            self.ast.add_kid(n, m);
+        }
+        self.expect_punct("}}");
+        n
+    }
+
+    mut fn parse_trait(self, flags: i64) -> i64 {
+        let n = self.node_at(ND_TRAIT, self.cur());
+        self.ast.set_flags(n, flags);
+        let _ = self.advance();
+        let name = self.advance().text;
+        self.ast.set_name(n, name);
+        self.parse_generics(n);
+        if self.eat_punct(":") {
+            loop {
+                let t = self.parse_type();
+                self.ast.add_kid(n, t);
+                if !self.eat_punct("+") { break; }
+            }
+        }
+        self.expect_punct("{{");
+        while !self.is_punct("}}") && self.cur().kind != TK_EOF {
+            var doc = self.collect_doc();
+            var attrs: List<i64> = [];
+            while self.is_punct("#") {
+                attrs.push(self.parse_attr());
+            }
+            if doc.is_empty() {
+                doc = self.collect_doc();
+            }
+            if self.is_kw("type") {
+                let _ = self.advance();
+                let a = self.node_at(ND_TYPE_ALIAS, self.cur());
+                let aname = self.advance().text;
+                self.ast.set_name(a, aname);
+                if self.eat_punct(":") {
+                    loop {
+                        let t = self.parse_type();
+                        self.ast.add_kid(a, t);
+                        if !self.eat_punct("+") { break; }
+                    }
+                }
+                let _ = self.eat_punct(";");
+                self.ast.set_doc(a, doc);
+                for at in attrs { self.ast.add_kid(a, at); }
+                self.ast.add_kid(n, a);
+            } else {
+                let m = self.parse_fn(0);
+                self.ast.set_doc(m, doc);
+                for at in attrs { self.ast.add_kid(m, at); }
+                self.ast.add_kid(n, m);
+            }
+        }
+        self.expect_punct("}}");
+        n
+    }
+
+    mut fn parse_item(self) -> i64 {
+        var attrs: List<i64> = [];
+        var doc = "";
+        loop {
+            let d = self.collect_doc();
+            if !d.is_empty() && doc.is_empty() { doc = d; }
+            if self.is_punct("#") {
+                attrs.push(self.parse_attr());
+                continue;
+            }
+            break;
+        }
+        var flags: i64 = 0;
+        if self.eat_kw("pub") {
+            flags = FLAG_PUB;
+            if self.eat_punct("(") {
+                let _ = self.advance();
+                self.expect_punct(")");
+            }
+        }
+        var item: i64 = -1;
+        if self.is_kw("import") || self.is_ident("use") {
+            let _ = self.advance();
+            item = self.node_at(ND_IMPORT, self.cur());
+            self.ast.set_flags(item, flags);
+            let path = self.parse_path_text();
+            self.ast.set_name(item, path);
+            if self.eat_kw("as") {
+                let alias = self.advance().text;
+                self.ast.set_aux(item, alias);
+            }
+            let _ = self.eat_punct(";");
+        } else if self.is_kw("struct") {
+            item = self.parse_struct(flags);
+        } else if self.is_kw("enum") {
+            item = self.parse_enum(flags);
+        } else if self.is_kw("trait") {
+            item = self.parse_trait(flags);
+        } else if self.is_kw("impl") {
+            item = self.parse_impl(flags);
+        } else if self.is_kw("const") && self.peekn(1).kind == TK_KEYWORD &&
+                  self.peekn(1).text == "fn" {
+            let _ = self.advance();
+            item = self.parse_fn(flags);
+            self.ast.set_aux(item, "const");
+        } else if self.is_kw("const") || self.is_kw("static") {
+            let is_static = self.is_kw("static");
+            let _ = self.advance();
+            var kind = ND_CONST;
+            if is_static { kind = ND_STATIC; }
+            item = self.node_at(kind, self.cur());
+            self.ast.set_flags(item, flags);
+            let name = self.advance().text;
+            self.ast.set_name(item, name);
+            self.expect_punct(":");
+            let t = self.parse_type();
+            self.ast.add_kid(item, t);
+            self.expect_punct("=");
+            let e = self.parse_expr();
+            self.ast.add_kid(item, e);
+            let _ = self.eat_punct(";");
+        } else if self.is_kw("type") {
+            let _ = self.advance();
+            item = self.node_at(ND_TYPE_ALIAS, self.cur());
+            self.ast.set_flags(item, flags);
+            let name = self.advance().text;
+            self.ast.set_name(item, name);
+            self.parse_generics(item);
+            self.expect_punct("=");
+            let t = self.parse_type();
+            self.ast.add_kid(item, t);
+            let _ = self.eat_punct(";");
+        } else if self.is_kw("extern") && self.peekn(1).kind == TK_STRING &&
+                  self.peekn(2).kind == TK_PUNCT && self.peekn(2).text == "{{" {
+            let _ = self.advance();
+            item = self.node_at(ND_EXTERN_BLOCK, self.cur());
+            let abi = self.cur().text;
+            self.ast.set_aux(item, abi);
+            let _ = self.advance();
+            self.expect_punct("{{");
+            while !self.is_punct("}}") && self.cur().kind != TK_EOF {
+                var mdoc = self.collect_doc();
+                var mattrs: List<i64> = [];
+                while self.is_punct("#") {
+                    mattrs.push(self.parse_attr());
+                }
+                if mdoc.is_empty() {
+                    mdoc = self.collect_doc();
+                }
+                var mf: i64 = 0;
+                if self.eat_kw("pub") { mf = FLAG_PUB; }
+                let m = self.parse_fn(mf);
+                self.ast.set_doc(m, mdoc);
+                for at in mattrs { self.ast.add_kid(m, at); }
+                self.ast.add_kid(item, m);
+            }
+            self.expect_punct("}}");
+        } else if self.is_kw("test") {
+            let _ = self.advance();
+            item = self.node_at(ND_TEST, self.cur());
+            if self.cur().kind == TK_STRING {
+                let tname = self.cur().text;
+                self.ast.set_name(item, tname);
+                let _ = self.advance();
+            }
+            let body = self.parse_block();
+            self.ast.add_kid(item, body);
+        } else if self.is_kw("fn") || self.is_kw("mut") ||
+                  self.is_kw("unsafe") || self.is_kw("extern") {
+            item = self.parse_fn(flags);
+        } else {
+            let t = self.cur();
+            self.diags.add("E0300", self.file.copy(), t.line, t.col,
+                           t.end_line, t.end_col,
+                           "期望声明，得到 '{t.text}'");
+            while self.cur().kind != TK_EOF && !self.is_punct(";") &&
+                  !self.is_punct("}}") {
+                let _ = self.advance();
+            }
+            let _ = self.eat_punct(";");
+            item = self.node_at(ND_EXPR_STMT, self.cur());
+        }
+        self.ast.set_doc(item, doc);
+        for at in attrs { self.ast.add_kid(item, at); }
+        item
+    }
+}
+
+impl Parser {
+    mut fn shift_spans(self, id: i64, base_line: i64, base_col: i64) {
+        if self.ast.nodes[id as usize].line == 1 {
+            self.ast.nodes[id as usize].col += base_col;
+        }
+        self.ast.nodes[id as usize].line += base_line - 1;
+        if self.ast.nodes[id as usize].end_line == 1 {
+            self.ast.nodes[id as usize].end_col += base_col;
+        }
+        if self.ast.nodes[id as usize].end_line != 0 {
+            self.ast.nodes[id as usize].end_line += base_line - 1;
+        }
+        for kid in self.ast.kids(id) {
+            self.shift_spans(kid, base_line, base_col);
+        }
+    }
+
+    mut fn parse_string_node(self, t: Token) -> i64 {
+        let n = self.node_at(ND_STRING, t);
+        for part in t.parts {
+            let pn = self.node(ND_STR_PART, part.line, part.col, part.line, part.col);
+            if part.is_expr {
+                if part.has_fmt {
+                    self.ast.set_aux(pn, part.fmt.copy());
+                }
+                // 插值子解析（子词法诊断按 seed 口径丢弃）
+                let sub = lex_source(self.file.copy(), part.text.copy());
+                var sp = Parser {
+                    toks: sub.toks, pos: 0, file: self.file.copy(),
+                    ast: self.ast, diags: self.diags, no_struct_lit: false,
+                };
+                let expr = sp.parse_expr();
+                self.ast = sp.ast;
+                self.diags = sp.diags;
+                self.shift_spans(expr, part.line, part.col);
+                self.ast.add_kid(pn, expr);
+            } else {
+                self.ast.set_name(pn, part.text.copy());
+            }
+            self.ast.add_kid(n, pn);
+        }
+        n
+    }
+
+    mut fn parse_cond(self) -> i64 {
+        if self.is_kw("let") {
+            let n = self.node_at(ND_LET, self.cur());
+            let _ = self.advance();
+            let pat = self.parse_pattern();
+            self.ast.add_kid(n, pat);
+            self.expect_punct("=");
+            let save = self.no_struct_lit;
+            self.no_struct_lit = true;
+            let e = self.parse_expr();
+            self.no_struct_lit = save;
+            self.ast.add_kid(n, e);
+            return n;
+        }
+        let save = self.no_struct_lit;
+        self.no_struct_lit = true;
+        let e = self.parse_expr();
+        self.no_struct_lit = save;
+        e
+    }
+
+    mut fn parse_if(self) -> i64 {
+        let n = self.node_at(ND_IF, self.cur());
+        let _ = self.advance();
+        let cond = self.parse_cond();
+        self.ast.add_kid(n, cond);
+        let then = self.parse_block();
+        self.ast.add_kid(n, then);
+        if self.eat_kw("else") {
+            if self.is_kw("if") {
+                let e = self.parse_if();
+                self.ast.add_kid(n, e);
+            } else {
+                let b = self.parse_block();
+                self.ast.add_kid(n, b);
+            }
+        }
+        n
+    }
+
+    mut fn parse_match(self) -> i64 {
+        let n = self.node_at(ND_MATCH, self.cur());
+        let _ = self.advance();
+        let save = self.no_struct_lit;
+        self.no_struct_lit = true;
+        let scrut = self.parse_expr();
+        self.no_struct_lit = save;
+        self.ast.add_kid(n, scrut);
+        self.expect_punct("{{");
+        while !self.is_punct("}}") && self.cur().kind != TK_EOF {
+            let arm = self.node_at(ND_MATCH_ARM, self.cur());
+            let pat = self.parse_pattern();
+            self.ast.add_kid(arm, pat);
+            if self.eat_kw("if") {
+                let g = self.parse_expr();
+                self.ast.set_aux(g, "guard");
+                self.ast.add_kid(arm, g);
+            }
+            self.expect_punct("=>");
+            let body = self.parse_expr();
+            self.ast.add_kid(arm, body);
+            let _ = self.eat_punct(",");
+            self.ast.add_kid(n, arm);
+        }
+        self.expect_punct("}}");
+        n
+    }
+
+    mut fn parse_closure(self) -> i64 {
+        let n = self.node_at(ND_CLOSURE, self.cur());
+        if self.eat_punct("||") {
+        } else {
+            self.expect_punct("|");
+            if !self.is_punct("|") {
+                loop {
+                    let prm = self.node_at(ND_PARAM, self.cur());
+                    if self.eat_kw("mut") { self.ast.add_flags(prm, FLAG_MUT); }
+                    if self.eat_kw("take") { self.ast.add_flags(prm, FLAG_TAKE); }
+                    let name = self.advance().text;
+                    self.ast.set_name(prm, name);
+                    if self.eat_punct(":") {
+                        let t = self.parse_type();
+                        self.ast.add_kid(prm, t);
+                    }
+                    self.ast.add_kid(n, prm);
+                    if !self.eat_punct(",") { break; }
+                }
+            }
+            self.expect_punct("|");
+        }
+        if self.is_punct("{{") {
+            let b = self.parse_block();
+            self.ast.add_kid(n, b);
+        } else {
+            let e = self.parse_expr();
+            self.ast.add_kid(n, e);
+        }
+        n
+    }
+
+    fn expr_can_start(self) -> bool {
+        let t = self.cur();
+        if t.kind == TK_PUNCT {
+            let cs = t.text.chars().collect();
+            if cs.len() == 0 { return false; }
+            let c = cs[0];
+            if c != ')' && c != '}' && c != ',' && c != ';' && c != ']' {
+                return true;
+            }
+            return t.text == "(" || t.text == "[" || t.text == "{{" ||
+                   t.text == "-" || t.text == "!" || t.text == "|";
+        }
+        t.kind != TK_EOF
+    }
+
+    fn scan_generic_args(self, allow_brace: bool) -> bool {
+        if !self.is_punct("<") { return false; }
+        var depth: i64 = 1;
+        var paren: i64 = 0;
+        var brack: i64 = 0;
+        var i = self.pos + 1;
+        while i < (self.toks.len() as i64) {
+            let tk = self.toks[i as usize];
+            let prev = self.toks[(i - 1) as usize];
+            if tk.kind == TK_PUNCT {
+                let x = tk.text;
+                var follow = false;
+                if x == "<" {
+                    depth += 1;
+                } else if x == ">>" {
+                    depth -= 2;
+                    if depth == 0 { follow = true; }
+                    if depth < 0 { return false; }
+                } else if x == ">" {
+                    depth -= 1;
+                    if depth == 0 { follow = true; }
+                } else if x == ">=" {
+                    depth -= 1;
+                    if depth == 0 { return false; }
+                } else if x == "(" {
+                    paren += 1;
+                } else if x == ")" {
+                    paren -= 1;
+                    if paren < 0 { return false; }
+                } else if x == "[" {
+                    brack += 1;
+                } else if x == "]" {
+                    brack -= 1;
+                    if brack < 0 { return false; }
+                } else if x == "," || x == "." || x == "*" || x == "!" ||
+                          x == ";" || x == "->" {
+                } else {
+                    return false;
+                }
+                if follow {
+                    if i == self.pos + 1 { return false; }
+                    var next = tk;
+                    if i + 1 < (self.toks.len() as i64) {
+                        next = self.toks[(i + 1) as usize];
+                    }
+                    if next.kind == TK_PUNCT && next.text == "(" {
+                        return paren == 0 && brack == 0;
+                    }
+                    if allow_brace && next.kind == TK_PUNCT && next.text == "{{" &&
+                       i + 3 < (self.toks.len() as i64) &&
+                       self.toks[(i + 2) as usize].kind == TK_IDENT &&
+                       self.toks[(i + 3) as usize].kind == TK_PUNCT &&
+                       self.toks[(i + 3) as usize].text == ":" {
+                        return paren == 0 && brack == 0;
+                    }
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            if tk.kind == TK_IDENT {
+                if type_shaped_ident(tk.text) {
+                    i += 1;
+                    continue;
+                }
+                var next = tk;
+                if i + 1 < (self.toks.len() as i64) {
+                    next = self.toks[(i + 1) as usize];
+                }
+                if prev.kind == TK_PUNCT && (prev.text == "." || prev.text == "!") {
+                    i += 1;
+                    continue;
+                }
+                if next.kind == TK_PUNCT && next.text == "." {
+                    i += 1;
+                    continue;
+                }
+                return false;
+            }
+            if tk.kind == TK_KEYWORD {
+                if tk.text == "dyn" || tk.text == "fn" || tk.text == "mut" ||
+                   tk.text == "take" || tk.text == "Self" {
+                    i += 1;
+                    continue;
+                }
+                return false;
+            }
+            if tk.kind == TK_INT {
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    mut fn parse_type_args_into(self, n: i64) {
+        let _ = self.advance(); // <
+        let t = self.parse_type();
+        self.ast.add_kid(n, t);
+        while self.eat_punct(",") {
+            if self.is_punct(">") { break; }
+            let t2 = self.parse_type();
+            self.ast.add_kid(n, t2);
+        }
+        self.expect_gt();
+    }
+
+    fn scan_old_generic_args(self) -> bool {
+        if !self.is_punct("[") { return false; }
+        let n1 = self.peekn(1);
+        if n1.kind != TK_IDENT || !type_shaped_ident(n1.text) { return false; }
+        var depth: i64 = 0;
+        var i = self.pos;
+        while i < (self.toks.len() as i64) {
+            let tk = self.toks[i as usize];
+            if tk.kind == TK_PUNCT {
+                if tk.text == "[" {
+                    depth += 1;
+                } else if tk.text == "]" {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1 < (self.toks.len() as i64) &&
+                               self.toks[(i + 1) as usize].kind == TK_PUNCT &&
+                               self.toks[(i + 1) as usize].text == "(";
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    mut fn parse_old_type_args_into(self, n: i64) {
+        let t = self.cur();
+        self.old_generic_diag(t.line, t.col, t.end_line, t.end_col);
+        let _ = self.advance();
+        let inner = self.parse_type();
+        self.ast.add_kid(n, inner);
+        while self.eat_punct(",") {
+            let t2 = self.parse_type();
+            self.ast.add_kid(n, t2);
+        }
+        self.expect_punct("]");
+    }
+
+    mut fn parse_primary(self) -> i64 {
+        let t = self.cur();
+        if self.is_kw("if") { return self.parse_if(); }
+        if self.is_kw("match") { return self.parse_match(); }
+        if self.is_kw("while") {
+            let n = self.node_at(ND_WHILE, t);
+            let _ = self.advance();
+            let cond = self.parse_cond();
+            self.ast.add_kid(n, cond);
+            let body = self.parse_block();
+            self.ast.add_kid(n, body);
+            return n;
+        }
+        if self.is_kw("for") {
+            let n = self.node_at(ND_FOR, t);
+            let _ = self.advance();
+            let pat = self.parse_pattern();
+            self.ast.add_kid(n, pat);
+            if !self.eat_kw("in") {
+                let ct = self.cur();
+                self.diags.add("E0300", self.file.copy(), ct.line, ct.col,
+                               ct.end_line, ct.end_col, "for 期望 in");
+            }
+            let save = self.no_struct_lit;
+            self.no_struct_lit = true;
+            let iter = self.parse_expr();
+            self.no_struct_lit = save;
+            self.ast.add_kid(n, iter);
+            let body = self.parse_block();
+            self.ast.add_kid(n, body);
+            return n;
+        }
+        if self.is_kw("loop") {
+            let n = self.node_at(ND_LOOP, t);
+            let _ = self.advance();
+            let body = self.parse_block();
+            self.ast.add_kid(n, body);
+            return n;
+        }
+        if self.is_kw("return") || self.is_kw("break") {
+            let is_ret = self.is_kw("return");
+            var kind = ND_BREAK;
+            if is_ret { kind = ND_RETURN; }
+            let n = self.node_at(kind, t);
+            let _ = self.advance();
+            if self.expr_can_start() && !self.is_punct("}}") &&
+               self.cur().line == t.line {
+                let e = self.parse_expr();
+                self.ast.add_kid(n, e);
+            }
+            return n;
+        }
+        if self.eat_kw("continue") {
+            return self.node_at(ND_CONTINUE, t);
+        }
+        if self.is_kw("unsafe") {
+            let n = self.node_at(ND_UNSAFE, t);
+            let _ = self.advance();
+            let body = self.parse_block();
+            self.ast.add_kid(n, body);
+            return n;
+        }
+        if self.is_punct("|") || self.is_punct("||") {
+            return self.parse_closure();
+        }
+        if t.kind == TK_INT {
+            let _ = self.advance();
+            let n = self.node_at(ND_INT, t);
+            self.ast.set_name(n, t.text.copy());
+            self.ast.set_aux(n, t.suffix.copy());
+            return n;
+        }
+        if t.kind == TK_FLOAT {
+            let _ = self.advance();
+            let n = self.node_at(ND_FLOAT, t);
+            self.ast.set_name(n, t.text.copy());
+            self.ast.set_aux(n, t.suffix.copy());
+            return n;
+        }
+        if t.kind == TK_CHAR {
+            let _ = self.advance();
+            let n = self.node_at(ND_CHAR, t);
+            self.ast.set_name(n, t.text.copy());
+            return n;
+        }
+        if t.kind == TK_STRING {
+            let _ = self.advance();
+            return self.parse_string_node(t);
+        }
+        if t.kind == TK_BYTES {
+            let _ = self.advance();
+            let n = self.node_at(ND_BYTES, t);
+            self.ast.set_name(n, t.text.copy());
+            return n;
+        }
+        if self.is_kw("true") || self.is_kw("false") {
+            let _ = self.advance();
+            let n = self.node_at(ND_BOOL, t);
+            self.ast.set_name(n, t.text.copy());
+            return n;
+        }
+        if self.eat_punct("(") {
+            if self.eat_punct(")") {
+                return self.node_at(ND_TUPLE_LIT, t);
+            }
+            let first = self.parse_expr();
+            if self.eat_punct(",") {
+                let n = self.node_at(ND_TUPLE_LIT, t);
+                self.ast.add_kid(n, first);
+                while !self.is_punct(")") {
+                    let e = self.parse_expr();
+                    self.ast.add_kid(n, e);
+                    if !self.eat_punct(",") { break; }
+                }
+                self.expect_punct(")");
+                return n;
+            }
+            self.expect_punct(")");
+            return first;
+        }
+        if self.eat_punct("[") {
+            let n = self.node_at(ND_LIST_LIT, t);
+            if self.eat_punct("]") { return n; }
+            let first = self.parse_expr();
+            self.ast.add_kid(n, first);
+            if self.eat_punct(";") {
+                self.ast.set_aux(n, "repeat");
+                let cnt = self.parse_expr();
+                self.ast.add_kid(n, cnt);
+                self.expect_punct("]");
+                return n;
+            }
+            while self.eat_punct(",") {
+                if self.is_punct("]") { break; }
+                let e = self.parse_expr();
+                self.ast.add_kid(n, e);
+            }
+            self.expect_punct("]");
+            return n;
+        }
+        if self.is_punct("{{") {
+            return self.parse_block();
+        }
+        if t.kind == TK_IDENT || self.is_kw("self") || self.is_kw("Self") {
+            let path = self.parse_path_text();
+            let n = self.node_at(ND_PATH, t);
+            self.ast.set_name(n, path);
+            if self.scan_generic_args(true) {
+                self.parse_type_args_into(n);
+            } else if self.scan_old_generic_args() {
+                self.parse_old_type_args_into(n);
+            }
+            if self.is_punct("{{") && self.peekn(1).kind == TK_IDENT &&
+               self.peekn(2).kind == TK_PUNCT && self.peekn(2).text == ":" {
+                if self.no_struct_lit {
+                    self.diags.add_fix("E0300", self.file.copy(), t.line, t.col,
+                                       t.end_line, t.end_col,
+                                       "条件位置禁止裸结构体字面量（SPEC §3 要点 2）",
+                                       "给结构体字面量加括号");
+                }
+                let _ = self.advance();
+                self.ast.set_kind(n, ND_STRUCT_LIT);
+                while !self.is_punct("}}") {
+                    let fi = self.node_at(ND_FIELD_INIT, self.cur());
+                    let fname = self.advance().text;
+                    self.ast.set_name(fi, fname);
+                    self.expect_punct(":");
+                    let save = self.no_struct_lit;
+                    self.no_struct_lit = false;
+                    let e = self.parse_expr();
+                    self.no_struct_lit = save;
+                    self.ast.add_kid(fi, e);
+                    self.ast.add_kid(n, fi);
+                    if !self.eat_punct(",") { break; }
+                }
+                self.expect_punct("}}");
+                return n;
+            }
+            return n;
+        }
+        self.diags.add("E0300", self.file.copy(), t.line, t.col,
+                       t.end_line, t.end_col,
+                       "期望表达式，得到 '{t.text}'");
+        let _ = self.advance();
+        self.node_at(ND_INT, t)
+    }
+
+    mut fn parse_postfix(self) -> i64 {
+        var e = self.parse_primary();
+        loop {
+            let span = self.cur();
+            if self.eat_punct("(") {
+                let n = self.node_at(ND_CALL, span);
+                self.ast.add_kid(n, e);
+                if !self.is_punct(")") {
+                    let a = self.parse_expr();
+                    self.ast.add_kid(n, a);
+                    while self.eat_punct(",") {
+                        if self.is_punct(")") { break; }
+                        let a2 = self.parse_expr();
+                        self.ast.add_kid(n, a2);
+                    }
+                }
+                self.expect_punct(")");
+                e = n;
+            } else if self.eat_punct("[") {
+                let n = self.node_at(ND_INDEX, span);
+                self.ast.add_kid(n, e);
+                let idx = self.parse_expr();
+                self.ast.add_kid(n, idx);
+                self.expect_punct("]");
+                e = n;
+            } else if self.is_punct(".") &&
+                      (self.peekn(1).kind == TK_IDENT || self.peekn(1).kind == TK_INT) {
+                let _ = self.advance();
+                let n = self.node_at(ND_FIELD_ACCESS, span);
+                let fname = self.advance().text;
+                self.ast.set_name(n, fname);
+                self.ast.add_kid(n, e);
+                if self.scan_generic_args(false) {
+                    self.parse_type_args_into(n);
+                } else if self.scan_old_generic_args() {
+                    self.parse_old_type_args_into(n);
+                }
+                e = n;
+            } else if self.eat_punct("?") {
+                let n = self.node_at(ND_QUESTION, span);
+                self.ast.add_kid(n, e);
+                e = n;
+            } else if self.is_kw("as") {
+                let _ = self.advance();
+                let n = self.node_at(ND_AS, span);
+                self.ast.add_kid(n, e);
+                let t = self.parse_type();
+                self.ast.add_kid(n, t);
+                e = n;
+            } else {
+                break;
+            }
+        }
+        e
+    }
+
+    mut fn parse_unary(self) -> i64 {
+        if self.is_punct("-") || self.is_punct("!") || self.is_punct("*") {
+            let t = self.advance();
+            let n = self.node_at(ND_UNARY, t);
+            self.ast.set_name(n, t.text.copy());
+            let inner = self.parse_unary();
+            self.ast.add_kid(n, inner);
+            return n;
+        }
+        self.parse_postfix()
+    }
+
+    mut fn parse_binary(self, min_prec: i64) -> i64 {
+        var lhs = self.parse_unary();
+        loop {
+            let t = self.cur();
+            if t.kind != TK_PUNCT { break; }
+            let prec = binop_prec(t.text);
+            if prec == 0 || prec < min_prec { break; }
+            let _ = self.advance();
+            let rhs = self.parse_binary(prec + 1);
+            var kind = ND_BINARY;
+            if t.text == ".." || t.text == "..=" { kind = ND_RANGE; }
+            let n = self.node_at(kind, t);
+            self.ast.set_name(n, t.text.copy());
+            self.ast.add_kid(n, lhs);
+            self.ast.add_kid(n, rhs);
+            lhs = n;
+        }
+        lhs
+    }
+
+    mut fn parse_expr(self) -> i64 {
+        self.parse_binary(1)
+    }
+
+    mut fn parse_pattern(self) -> i64 {
+        let t = self.cur();
+        let n = self.node_at(ND_PATTERN, t);
+        if self.is_punct("(") {
+            let _ = self.advance();
+            self.ast.set_aux(n, "tuple");
+            let p = self.parse_pattern();
+            self.ast.add_kid(n, p);
+            while self.eat_punct(",") {
+                if self.is_punct(")") { break; }
+                let p2 = self.parse_pattern();
+                self.ast.add_kid(n, p2);
+            }
+            self.expect_punct(")");
+            return n;
+        }
+        if t.kind == TK_INT || t.kind == TK_FLOAT || t.kind == TK_CHAR ||
+           t.kind == TK_STRING || self.is_kw("true") || self.is_kw("false") {
+            let _ = self.advance();
+            self.ast.set_aux(n, "literal");
+            self.ast.set_name(n, t.text.copy());
+            if self.is_punct("..") || self.is_punct("..=") {
+                let op = self.advance().text;
+                self.ast.set_aux(n, op);
+                let hi = self.node_at(ND_PATTERN, self.cur());
+                self.ast.set_aux(hi, "literal");
+                let hname = self.advance().text;
+                self.ast.set_name(hi, hname);
+                self.ast.add_kid(n, hi);
+            }
+            return n;
+        }
+        if self.is_punct("-") {
+            let _ = self.advance();
+            let inner = self.parse_pattern();
+            let iname = self.ast.name(inner);
+            self.ast.set_name(inner, "-{iname}");
+            return inner;
+        }
+        let path = self.parse_path_text();
+        self.ast.set_name(n, path.copy());
+        if self.eat_punct("(") {
+            self.ast.set_aux(n, "variant");
+            if !self.is_punct(")") {
+                let p = self.parse_pattern();
+                self.ast.add_kid(n, p);
+                while self.eat_punct(",") {
+                    let p2 = self.parse_pattern();
+                    self.ast.add_kid(n, p2);
+                }
+            }
+            self.expect_punct(")");
+        } else if self.is_punct("{{") {
+            let _ = self.advance();
+            self.ast.set_aux(n, "struct");
+            while !self.is_punct("}}") {
+                if self.eat_punct("..") {
+                    let rest = self.node_at(ND_PATTERN, self.cur());
+                    self.ast.set_name(rest, "..");
+                    self.ast.add_kid(n, rest);
+                } else {
+                    let fp = self.node_at(ND_PATTERN, self.cur());
+                    self.ast.set_aux(fp, "field");
+                    let fname = self.advance().text;
+                    self.ast.set_name(fp, fname);
+                    if self.eat_punct(":") {
+                        let p = self.parse_pattern();
+                        self.ast.add_kid(fp, p);
+                    }
+                    self.ast.add_kid(n, fp);
+                }
+                if !self.eat_punct(",") { break; }
+            }
+            self.expect_punct("}}");
+        } else if path == "_" {
+            self.ast.set_aux(n, "wildcard");
+        } else {
+            let cs = path.chars().collect();
+            var cap = false;
+            if cs.len() > 0 && is_upper_c(cs[0]) { cap = true; }
+            if str_contains(path, ".") || cap {
+                self.ast.set_aux(n, "variant");
+            } else {
+                self.ast.set_aux(n, "binding");
+            }
+        }
+        n
+    }
+
+    fn is_assign_op(self) -> bool {
+        if self.cur().kind != TK_PUNCT { return false; }
+        let x = self.cur().text;
+        x == "=" || x == "+=" || x == "-=" || x == "*=" || x == "/=" ||
+        x == "%=" || x == "&=" || x == "|=" || x == "^=" ||
+        x == "<<=" || x == ">>="
+    }
+
+    mut fn parse_stmt(self) -> i64 {
+        while self.eat_punct(";") {
+        }
+        let _doc = self.collect_doc();
+        let span = self.cur();
+        if self.is_kw("let") || self.is_kw("var") {
+            let is_var = self.is_kw("var");
+            let _ = self.advance();
+            let n = self.node_at(ND_LET, span);
+            if is_var { self.ast.add_flags(n, FLAG_VAR); }
+            let pat = self.parse_pattern();
+            self.ast.add_kid(n, pat);
+            if self.eat_punct(":") {
+                let t = self.parse_type();
+                self.ast.add_kid(n, t);
+            }
+            self.expect_punct("=");
+            let e = self.parse_expr();
+            self.ast.add_kid(n, e);
+            let _ = self.eat_punct(";");
+            return n;
+        }
+        if self.eat_kw("defer") {
+            let n = self.node_at(ND_DEFER, span);
+            let e = self.parse_expr();
+            self.ast.add_kid(n, e);
+            let _ = self.eat_punct(";");
+            return n;
+        }
+        let e = self.parse_expr();
+        if self.is_assign_op() {
+            let n = self.node_at(ND_ASSIGN, span);
+            let op = self.advance().text;
+            self.ast.set_name(n, op);
+            self.ast.add_kid(n, e);
+            let rhs = self.parse_expr();
+            self.ast.add_kid(n, rhs);
+            let _ = self.eat_punct(";");
+            return n;
+        }
+        let n = self.node_at(ND_EXPR_STMT, span);
+        self.ast.add_kid(n, e);
+        let _ = self.eat_punct(";");
+        n
+    }
+
+    mut fn parse_block(self) -> i64 {
+        let n = self.node_at(ND_BLOCK, self.cur());
+        self.expect_punct("{{");
+        while !self.is_punct("}}") && self.cur().kind != TK_EOF {
+            let s = self.parse_stmt();
+            if self.ast.kind(s) == ND_EXPR_STMT && self.is_punct("}}") {
+                self.ast.add_flags(s, FLAG_TAIL);
+            }
+            self.ast.add_kid(n, s);
+        }
+        self.expect_punct("}}");
+        n
+    }
+}
+
+fn type_shaped_ident(t: String) -> bool {
+    let cs = t.chars().collect();
+    if cs.len() > 0 && is_upper_c(cs[0]) { return true; }
+    t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "i128" ||
+    t == "isize" || t == "u8" || t == "u16" || t == "u32" || t == "u64" ||
+    t == "u128" || t == "usize" || t == "f32" || t == "f64" ||
+    t == "bool" || t == "char" || t == "str"
+}
+
+fn binop_prec(op: String) -> i64 {
+    if op == "||" { 1 }
+    else if op == "&&" { 2 }
+    else if op == "==" || op == "!=" || op == "<" || op == "<=" ||
+            op == ">" || op == ">=" || op == ".." || op == "..=" ||
+            op == "===" || op == "!==" { 3 }
+    else if op == "|" { 4 }
+    else if op == "^" { 5 }
+    else if op == "&" { 6 }
+    else if op == "<<" || op == ">>" { 7 }
+    else if op == "+" || op == "-" { 8 }
+    else if op == "*" || op == "/" || op == "%" { 9 }
+    else { 0 }
+}
+
+// 解析一个文件并追加进共享 arena/diags（std 合并与主文件同路）。
+// 返回 module 节点 id。
+fn parse_into(mut ast: Ast, mut diags: Diags, file: String, src: String) -> i64 {
+    let lexed = lex_source(file.copy(), src);
+    diags.extend(lexed.diags);
+    var p = Parser {
+        toks: lexed.toks, pos: 0, file: file.copy(),
+        ast: ast, diags: diags, no_struct_lit: false,
+    };
+    let mod_id = p.node(ND_MODULE, 1, 1, 1, 1);
+    p.ast.set_name(mod_id, file.copy());
+    while p.cur().kind != TK_EOF {
+        let before = p.pos;
+        let item = p.parse_item();
+        p.ast.add_kid(mod_id, item);
+        if p.pos == before {
+            let _ = p.advance();
+        }
+    }
+    ast = p.ast;
+    diags = p.diags;
+    mod_id
+}
