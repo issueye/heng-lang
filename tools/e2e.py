@@ -898,6 +898,117 @@ fn main() !io !alloc {
 """, "child boom", "sibling ran\n")
 
 
+    # S7 residuals: Mutex.lock guard, RwLock, AtomicI64/U64/Bool (SPEC §9.3)
+    expect_run("S7 mutex guard + rwlock guards", """
+import std.io;
+fn main() !io !alloc {
+    let m = Mutex.new(10);
+    var g = m.lock();
+    io.println("{g.get()}");
+    g.set(20);
+    g.with(|mut v| { v = v + 1; });
+    io.println("{g.get()}");
+    g.drop();
+    m.with_lock(|mut v| { v = v + 1; });
+    let rw = RwLock.new(5);
+    rw.with_write(|mut v| { v = v * 2; });
+    io.println("{m.with_lock(|v| v)} {rw.with_read(|v| v)}");
+    var r = rw.read();
+    io.println("{r.get()} {r.with(|v| v + 1)}");
+    r.drop();
+    var w = rw.write();
+    w.set(33);
+    w.drop();
+    io.println("{rw.with_read(|v| v)}");
+}
+""", "10\n21\n22 10\n10 11\n33\n")
+    expect_run("S7 atomics i64/u64/bool", """
+import std.io;
+fn main() !io !alloc {
+    let a = AtomicI64.new(5);
+    var old = a.fetch_add(3);
+    io.println("{old} {a.load()}");
+    old = a.fetch_sub(2);
+    var sw = a.swap(100);
+    io.println("{old} {sw}");
+    match a.compare_exchange(100, 7) { Ok(v) => io.println("ok {v} {a.load()}"), Err(v) => io.println("err {v}") }
+    match a.compare_exchange(100, 9) { Ok(v) => io.println("bad"), Err(v) => io.println("err {v} {a.load()}") }
+    let u = AtomicU64.new(10);
+    u.store(20);
+    var uold = u.fetch_add(1);
+    io.println("{uold} {u.load()}");
+    uold = u.fetch_sub(21);
+    io.println("{uold} {u.load()}");
+    let b = AtomicBool.new(false);
+    var bold = b.fetch_or(true);
+    io.println("{bold} {b.load()}");
+    bold = b.fetch_xor(true);
+    io.println("{bold} {b.load()}");
+    bold = b.swap(true);
+    io.println("{bold}");
+    match b.compare_exchange(true, false) { Ok(v) => io.println("ok {v} {b.load()}"), Err(v) => io.println("err {v}") }
+}
+""", "5 8\n8 6\nok 100 7\nerr 7 7\n20 21\n21 0\nfalse true\ntrue false\nfalse\nok true false\n")
+    expect_run("S7 atomic+rwlock across tasks", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let a = AtomicI64.new(0);
+    let rw = RwLock.new(0);
+    task.scope(|s| {
+        for i in 0..4 {
+            s.spawn(|| { for j in 0..250 { a.fetch_add(1); rw.with_write(|mut g| { g = g + 1; }); } });
+        }
+    });
+    io.println("{a.load()} {rw.with_read(|g| g)}");
+}
+""", "1000 1000\n")
+    expect_run("S7 panic while holding lock frees it", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let m = Mutex.new(1);
+    let rw = RwLock.new(2);
+    let h1 = task.spawn(|| { m.with_lock(|mut g| { g = 10; panic("x"); }); });
+    match h1.join() { Ok(_) => io.println("bad"), Err(e) => io.println("caught {e}") }
+    let h2 = task.spawn(|| { var g = rw.write(); g.set(20); panic("y"); });
+    match h2.join() { Ok(_) => io.println("bad"), Err(e) => io.println("caught {e}") }
+    io.println("{m.with_lock(|g| g)} {rw.with_read(|g| g)}");
+}
+""", "caught x\ncaught y\n1 20\n")
+    expect_run("interp holes evaluate left-to-right", """
+import std.io;
+fn main() !io !alloc {
+    let a = AtomicI64.new(5);
+    io.println("{a.fetch_add(3)} {a.load()} {a.fetch_sub(2)} {a.swap(100)} {a.load()}");
+}
+""", "5 8 8 6 100\n")
+    expect_check_error("S7 guard is not Send (spawn capture)", """
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let m = Mutex.new(1);
+    var g = m.lock();
+    let h = task.spawn(|| g.get());
+    io.println("{h.join().unwrap()}");
+}
+""", "E0406")
+    expect_check_error("S7 read guard has no set", """
+import std.io;
+fn main() !io !alloc {
+    let rw = RwLock.new(1);
+    var r = rw.read();
+    r.set(2);
+}
+""", "E0200")
+    expect_panic("S7 atomic fetch_add overflow panics", """
+import std.io;
+fn main() !io !alloc {
+    let a = AtomicI64.new(9223372036854775807);
+    io.println("{a.fetch_add(1)}");
+}
+""", "integer overflow")
+
     # generics <> (2027-01-01): decl/args/nested/expr-call vs compare/shift
     expect_run("generics angle brackets", """
 import std.io;

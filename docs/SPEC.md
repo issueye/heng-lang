@@ -401,7 +401,12 @@ channel/任务同步、锁、原子操作不计 `io`。分配经容器/`Shared`/
 - `select` 多路等待：std 宏式 API `chan.select([...])`（M2 交付，S0 不含；语法不新增关键字）。
 
 ### §9.3 共享状态
-`Mutex<T>`（`with_lock(|mut g| ...)` 作用域 API 为主，`lock() -> MutexGuard` 守卫析构解锁）、`RwLock<T>`、`AtomicI64/AtomicU64/AtomicBool`（顺序一致性默认，`Ordering` 参数可选）。锁中毒（持锁 panic）：`with_lock` 传播 panic 且锁恢复可用（不设 poisoned 状态，规范选择简单性）。
+- `Mutex<T>`：`Mutex.new(take v)`、`with_lock(|mut g| ...)` 作用域 API 为主，另有 `lock() -> MutexGuard<T>`；守卫析构（或 `drop()`）解锁。`MutexGuard<T>` 方法：`get() -> T`（克隆）、`set(take v)`、`with(|mut g| ...)`、`drop()`。
+- `RwLock<T>`：`RwLock.new(take v)`、`with_read(|g| ...)`、`with_write(|mut g| ...)`、`read() -> RwReadGuard<T>`、`write() -> RwWriteGuard<T>`；读守卫只有 `get/with(|g| ...)/drop`，写守卫同 `MutexGuard`。
+- 守卫为非 `Send`、非 `Sync`、非 `Clone` 的资源：必须在持锁任务内析构解锁，跨任务捕获或经 channel 发送报 E0406。守卫可移动进 struct/List/Option 与同任务闭包，最后一份守卫析构时恰好解锁一次。
+- `AtomicI64/AtomicU64/AtomicBool`：`new(v)`、`load()`、`store(v)`、`swap(v) -> T`、`compare_exchange(expected, desired) -> Result<T, T>`（Ok/Err 均携带实际旧值）；数值型另有 `fetch_add/fetch_sub(delta) -> T`（返回旧值，溢出按 §12.2 panic 且不先改值），`AtomicBool` 另有 `fetch_and/fetch_or/fetch_xor(v) -> bool`。全部为顺序一致性（seq_cst）；`Ordering` 参数 v0.1 不暴露（名称已被比较结果枚举占用，见 DECISIONS §11），需要弱序时用 FFI。Atomic 为 `Send + Sync`、非 `Clone` 句柄；格式化先 `load()`。
+- `SyncShared<Mutex<T>/RwLock<T>/Atomic*>` 的上述方法可直接调用（锁访问计 A8 报告，§7）。
+- 锁中毒（持锁 panic）：`with_lock`/`with_read`/`with_write` 与守卫均传播 panic、解锁且锁恢复可用（不设 poisoned 状态，规范选择简单性）；独占闭包 panic 时不写回（值保持进入前状态），守卫 `set` 已写入的值保留。
 
 ---
 

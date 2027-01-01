@@ -1091,6 +1091,232 @@ void hg_mutex_trace(void *p, HgTraceVisit visit, void *ctx) {
     if (b && b->trace_elem) b->trace_elem(b->data, visit, ctx);
 }
 
+/* ---------------- RwLock<T> + lock guards + Atomic* (SPEC §9.3) ---------------- */
+typedef struct {
+    _Atomic size_t rc;
+    size_t elem_size;
+    HgDropFn drop_elem;
+    HgTraceFn trace_elem;
+    pthread_rwlock_t rwlock;
+    _Alignas(16) unsigned char data[];
+} HgRwLockBox;
+void *hg_rwlock_new_typed(const void *elem, size_t elem_size,
+                          HgDropFn drop_elem, HgTraceFn trace_elem) {
+    HgRwLockBox *b = xmalloc(sizeof *b + (elem_size ? elem_size : 1));
+    atomic_init(&b->rc, 1);
+    b->elem_size = elem_size;
+    b->drop_elem = drop_elem;
+    b->trace_elem = trace_elem;
+    pthread_rwlock_init(&b->rwlock, NULL);
+    if (elem_size) memcpy(b->data, elem, elem_size);
+    return b;
+}
+void *hg_rwlock_clone(void *p) {
+    if (p) atomic_fetch_add_explicit(&((HgRwLockBox *)p)->rc, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_rwlock_drop(void *p) {
+    if (!p) return;
+    HgRwLockBox *b = p;
+    if (atomic_fetch_sub_explicit(&b->rc, 1, memory_order_seq_cst) == 1) {
+        if (b->drop_elem) b->drop_elem(b->data);
+        pthread_rwlock_destroy(&b->rwlock);
+        free(b);
+    }
+}
+void *hg_rwlock_data(void *p) { return p ? ((HgRwLockBox *)p)->data : NULL; }
+void hg_rwlock_rdlock(void *p) { if (p) pthread_rwlock_rdlock(&((HgRwLockBox *)p)->rwlock); }
+void hg_rwlock_wrlock(void *p) { if (p) pthread_rwlock_wrlock(&((HgRwLockBox *)p)->rwlock); }
+void hg_rwlock_unlock(void *p) { if (p) pthread_rwlock_unlock(&((HgRwLockBox *)p)->rwlock); }
+void hg_rwlock_trace(void *p, HgTraceVisit visit, void *ctx) {
+    HgRwLockBox *b = p;
+    if (b && b->trace_elem) b->trace_elem(b->data, visit, ctx);
+}
+
+/* Guard kinds: 0 = MutexGuard, 1 = RwReadGuard, 2 = RwWriteGuard.
+   The guard retains its box; the lock is released exactly once, when
+   the last guard reference drops (panic unwinding included, since
+   generated cleanup drops locals). */
+typedef struct {
+    _Atomic size_t rc;
+    void *box;
+    int kind;
+} HgGuard;
+static void *guard_new(void *box, int kind) {
+    HgGuard *g = xmalloc(sizeof *g);
+    atomic_init(&g->rc, 1);
+    g->box = box;
+    g->kind = kind;
+    return g;
+}
+void *hg_mutex_lock_guard(void *p) {
+    hg_mutex_lock(p);
+    return guard_new(hg_mutex_clone(p), 0);
+}
+void *hg_rwlock_read_guard(void *p) {
+    hg_rwlock_rdlock(p);
+    return guard_new(hg_rwlock_clone(p), 1);
+}
+void *hg_rwlock_write_guard(void *p) {
+    hg_rwlock_wrlock(p);
+    return guard_new(hg_rwlock_clone(p), 2);
+}
+void *hg_guard_clone(void *p) {
+    if (p) atomic_fetch_add_explicit(&((HgGuard *)p)->rc, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_guard_drop(void *p) {
+    if (!p) return;
+    HgGuard *g = p;
+    if (atomic_fetch_sub_explicit(&g->rc, 1, memory_order_seq_cst) != 1) return;
+    if (g->kind == 0) { hg_mutex_unlock(g->box); hg_mutex_drop(g->box); }
+    else { hg_rwlock_unlock(g->box); hg_rwlock_drop(g->box); }
+    free(g);
+}
+void *hg_guard_data(void *p) {
+    HgGuard *g = p;
+    if (!g) return NULL;
+    return g->kind == 0 ? hg_mutex_data(g->box) : hg_rwlock_data(g->box);
+}
+void hg_guard_trace(void *p, HgTraceVisit visit, void *ctx) {
+    HgGuard *g = p;
+    if (!g) return;
+    if (g->kind == 0) hg_mutex_trace(g->box, visit, ctx);
+    else hg_rwlock_trace(g->box, visit, ctx);
+}
+void hg_elem_clone_rwlock(void *elem) { *(void **)elem = hg_rwlock_clone(*(void **)elem); }
+void hg_elem_drop_rwlock(void *elem) { hg_rwlock_drop(*(void **)elem); }
+void hg_elem_clone_guard(void *elem) { *(void **)elem = hg_guard_clone(*(void **)elem); }
+void hg_elem_drop_guard(void *elem) { hg_guard_drop(*(void **)elem); }
+
+/* AtomicI64/U64/Bool: one box, value kept as uint64 bits (bool: 0/1).
+   All operations are sequentially consistent (SPEC §9.3 default). */
+typedef struct {
+    _Atomic size_t rc;
+    _Atomic uint64_t value;
+} HgAtomicBox;
+static void *atomic_new_bits(uint64_t v) {
+    HgAtomicBox *b = xmalloc(sizeof *b);
+    atomic_init(&b->rc, 1);
+    atomic_init(&b->value, v);
+    return b;
+}
+void *hg_atomic_new_i64(int64_t v) { return atomic_new_bits((uint64_t)v); }
+void *hg_atomic_new_u64(uint64_t v) { return atomic_new_bits(v); }
+void *hg_atomic_new_bool(bool v) { return atomic_new_bits(v ? 1 : 0); }
+void *hg_atomic_clone(void *p) {
+    if (p) atomic_fetch_add_explicit(&((HgAtomicBox *)p)->rc, 1, memory_order_seq_cst);
+    return p;
+}
+void hg_atomic_drop(void *p) {
+    if (!p) return;
+    HgAtomicBox *b = p;
+    if (atomic_fetch_sub_explicit(&b->rc, 1, memory_order_seq_cst) == 1) free(b);
+}
+void hg_elem_clone_atomic(void *elem) { *(void **)elem = hg_atomic_clone(*(void **)elem); }
+void hg_elem_drop_atomic(void *elem) { hg_atomic_drop(*(void **)elem); }
+static uint64_t atomic_load_bits(void *p) {
+    return atomic_load_explicit(&((HgAtomicBox *)p)->value, memory_order_seq_cst);
+}
+int64_t hg_atomic_load_i64(void *p) { return (int64_t)atomic_load_bits(p); }
+uint64_t hg_atomic_load_u64(void *p) { return atomic_load_bits(p); }
+bool hg_atomic_load_bool(void *p) { return atomic_load_bits(p) != 0; }
+void hg_atomic_store_i64(void *p, int64_t v) {
+    atomic_store_explicit(&((HgAtomicBox *)p)->value, (uint64_t)v, memory_order_seq_cst);
+}
+void hg_atomic_store_u64(void *p, uint64_t v) {
+    atomic_store_explicit(&((HgAtomicBox *)p)->value, v, memory_order_seq_cst);
+}
+void hg_atomic_store_bool(void *p, bool v) {
+    atomic_store_explicit(&((HgAtomicBox *)p)->value, v ? 1 : 0, memory_order_seq_cst);
+}
+int64_t hg_atomic_swap_i64(void *p, int64_t v) {
+    return (int64_t)atomic_exchange_explicit(&((HgAtomicBox *)p)->value,
+                                             (uint64_t)v, memory_order_seq_cst);
+}
+uint64_t hg_atomic_swap_u64(void *p, uint64_t v) {
+    return atomic_exchange_explicit(&((HgAtomicBox *)p)->value, v, memory_order_seq_cst);
+}
+bool hg_atomic_swap_bool(void *p, bool v) {
+    return atomic_exchange_explicit(&((HgAtomicBox *)p)->value, v ? 1 : 0,
+                                    memory_order_seq_cst) != 0;
+}
+static bool atomic_cas_bits(void *p, uint64_t expected, uint64_t desired, uint64_t *prev) {
+    uint64_t cur = expected;
+    bool ok = atomic_compare_exchange_strong_explicit(
+        &((HgAtomicBox *)p)->value, &cur, desired,
+        memory_order_seq_cst, memory_order_seq_cst);
+    if (prev) *prev = cur;
+    return ok;
+}
+bool hg_atomic_cas_i64(void *p, int64_t expected, int64_t desired, int64_t *prev) {
+    uint64_t seen = 0;
+    bool ok = atomic_cas_bits(p, (uint64_t)expected, (uint64_t)desired, &seen);
+    if (prev) *prev = (int64_t)seen;
+    return ok;
+}
+bool hg_atomic_cas_u64(void *p, uint64_t expected, uint64_t desired, uint64_t *prev) {
+    return atomic_cas_bits(p, expected, desired, prev);
+}
+bool hg_atomic_cas_bool(void *p, bool expected, bool desired, bool *prev) {
+    uint64_t seen = 0;
+    bool ok = atomic_cas_bits(p, expected ? 1 : 0, desired ? 1 : 0, &seen);
+    if (prev) *prev = seen != 0;
+    return ok;
+}
+/* Checked fetch_add/sub via CAS loop: overflow panics before storing,
+   matching integer arithmetic (SPEC §12.2 item 1). */
+int64_t hg_atomic_fetch_add_i64(void *p, int64_t delta, const char *file, int line, int col) {
+    for (;;) {
+        int64_t cur = hg_atomic_load_i64(p);
+        if ((delta > 0 && cur > INT64_MAX - delta) ||
+            (delta < 0 && cur < INT64_MIN - delta))
+            hg_panic_at(file, line, col, "integer overflow");
+        int64_t prev;
+        if (hg_atomic_cas_i64(p, cur, cur + delta, &prev)) return prev;
+    }
+}
+int64_t hg_atomic_fetch_sub_i64(void *p, int64_t delta, const char *file, int line, int col) {
+    for (;;) {
+        int64_t cur = hg_atomic_load_i64(p);
+        if ((delta > 0 && cur < INT64_MIN + delta) ||
+            (delta < 0 && cur > INT64_MAX + delta))
+            hg_panic_at(file, line, col, "integer overflow");
+        int64_t prev;
+        if (hg_atomic_cas_i64(p, cur, cur - delta, &prev)) return prev;
+    }
+}
+uint64_t hg_atomic_fetch_add_u64(void *p, uint64_t delta, const char *file, int line, int col) {
+    for (;;) {
+        uint64_t cur = hg_atomic_load_u64(p);
+        if (cur > UINT64_MAX - delta)
+            hg_panic_at(file, line, col, "integer overflow");
+        uint64_t prev;
+        if (hg_atomic_cas_u64(p, cur, cur + delta, &prev)) return prev;
+    }
+}
+uint64_t hg_atomic_fetch_sub_u64(void *p, uint64_t delta, const char *file, int line, int col) {
+    for (;;) {
+        uint64_t cur = hg_atomic_load_u64(p);
+        if (cur < delta)
+            hg_panic_at(file, line, col, "integer overflow");
+        uint64_t prev;
+        if (hg_atomic_cas_u64(p, cur, cur - delta, &prev)) return prev;
+    }
+}
+bool hg_atomic_fetch_and_bool(void *p, bool v) {
+    return atomic_fetch_and_explicit(&((HgAtomicBox *)p)->value, v ? 1 : 0,
+                                     memory_order_seq_cst) != 0;
+}
+bool hg_atomic_fetch_or_bool(void *p, bool v) {
+    return atomic_fetch_or_explicit(&((HgAtomicBox *)p)->value, v ? 1 : 0,
+                                    memory_order_seq_cst) != 0;
+}
+bool hg_atomic_fetch_xor_bool(void *p, bool v) {
+    return atomic_fetch_xor_explicit(&((HgAtomicBox *)p)->value, v ? 1 : 0,
+                                     memory_order_seq_cst) != 0;
+}
+
 /* ---------------- closures ---------------- */
 typedef struct {
     _Atomic size_t rc;

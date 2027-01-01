@@ -115,3 +115,13 @@ M0 冻结时发现并已按定版决策修正的不一致（SPEC 为准）：
 | **选定** | 声明 `fn sort<T: Ord>`、`struct/enum/trait/impl/type` 同理；实参 `List<Shape>`、`Result<(), E>`、`Option<Shared<Node>>`、`Channel.bounded<i64>(...)`。数组 `[T; N]`/索引/切片/属性不动。旧 `[]` 泛型写法报 E0300 并给改 `<>` 的修复建议 |
 | 消歧 | 类型位置无歧义；表达式位置前瞻扫描：`<...>` 内全为类型形 token 且紧跟 `(`（或结构体字面量 `{`）才按泛型实参，`a < b > c` 仍比较、`<<`/`>>` 仍移位，嵌套 `>>` 拆分（SPEC §3 要点 1） |
 | 代价 | 解析器复杂度上升（前瞻扫描、`>>`/`>=` token 拆分）；`a < B > (c)` 大写值名比较须加括号。内部规范类型串同步改 `Base<args>`，诊断呈现一致 |
+
+## 11. S7 残留定版：RwLock / Atomic / 守卫（2027-01-01，M1 收口批 1）
+
+| 项 | 内容 |
+|---|---|
+| 背景 | SPEC §9.3 冻结了 `Mutex.lock() -> MutexGuard`、`RwLock<T>`、`AtomicI64/U64/Bool`，S7 只落地了 Mutex.with_lock；§12.3 的 `mod sync` 签名表只列 Mutex，口径不一致 |
+| **选定** | 按 §9.3 全量实现，方法面见 SPEC §9.3 修订：守卫 `get/set/with/drop`（读守卫无 set）；Atomic `load/store/swap/compare_exchange/fetch_*`，fetch 返回旧值、溢出 panic 且不先改值 |
+| Ordering | 不暴露参数：`Ordering` 名已被比较结果枚举（Less/Equal/Greater）占用且在 prelude；全部 seq_cst，弱序走 FFI。§9.3「Ordering 参数可选」据此收窄，§12.3 同步 |
+| 守卫语义 | 非 Send/Sync/Clone 资源（E0406 跨任务/channel）；引用计数句柄，最后一份析构恰好解锁一次，故可进 struct/List/Option/同任务闭包，panic 清理亦解锁 |
+| 附带修复 | ① codegen 生成的 `hg_hash_u64` 与 runtime 同名冲突（用 u64 即 C 编译失败），改用 runtime splitmix 版；② setjmp/longjmp 后 panic 清理引用非 volatile 临时量在 -O2 下值不确定（持锁 panic 后复用死锁），hoisted 绑定与临时量改 volatile |

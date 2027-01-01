@@ -1,0 +1,12 @@
+// case: check-error
+// spec: §6.8/§9.3
+// expect: diagnostic: E0406
+// s0: yes
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let m = Mutex.new(1);
+    var g = m.lock();
+    let h = task.spawn(|| g.get());
+    io.println("{h.join().unwrap()}");
+}

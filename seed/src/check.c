@@ -16,11 +16,12 @@ static const char *PRIMITIVES[] = {
     "i8","isize","u128","u16","u32","u64","u8","usize",
 };
 static const char *PRELUDE[] = {
-    "BufWriter","Bytes","CBox","CStr","CString","Channel","Chars","Debug",
-    "Deque","Display","Duration","Eq","Err","Error","File","FmtError",
-    "Formatter","Hash","Instant","Iterator","JoinHandle","List","Map","Mutex",
-    "None","Ok","Option","Ord","Ordering","PanicError","Receiver","Result",
-    "RwLock","Scope","SendError","Sender","Set","Shared","Some","Span",
+    "AtomicBool","AtomicI64","AtomicU64","BufWriter","Bytes","CBox","CStr",
+    "CString","Channel","Chars","Debug","Deque","Display","Duration","Eq",
+    "Err","Error","File","FmtError","Formatter","Hash","Instant","Iterator",
+    "JoinHandle","List","Map","Mutex","MutexGuard","None","Ok","Option",
+    "Ord","Ordering","PanicError","Receiver","Result","RwLock","RwReadGuard",
+    "RwWriteGuard","Scope","SendError","Sender","Set","Shared","Some","Span",
     "String","SyncShared","Weak",
 };
 static bool in_sorted_table(const char *const *tab, size_t n, const char *s) {
@@ -917,14 +918,19 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
         bool send = strcmp(trait, "Send") == 0;
         if (strcmp(base, "Shared") == 0 || strcmp(base, "Weak") == 0 ||
             strcmp(base, "File") == 0 || strcmp(base, "BufWriter") == 0 ||
-            strcmp(base, "Span") == 0) return false;
+            strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+            strcmp(base, "RwWriteGuard") == 0 ||
+            strcmp(base, "Span") == 0) return false; /* guards: unlock on locking task */
         if (!send && (strcmp(base, "Receiver") == 0 ||
                       strcmp(base, "JoinHandle") == 0 ||
                       strcmp(base, "Scope") == 0)) return false;
-        if (strcmp(base, "SyncShared") == 0 || strcmp(base, "Mutex") == 0) {
+        if (strcmp(base, "SyncShared") == 0 || strcmp(base, "Mutex") == 0 ||
+            strcmp(base, "RwLock") == 0) {
             char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
             return has_trait_rec("Send", inner, depth + 1);
         }
+        if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+            strcmp(base, "AtomicBool") == 0) return true;
         if (strcmp(base, "Sender") == 0 || strcmp(base, "Receiver") == 0 ||
             strcmp(base, "JoinHandle") == 0 || strcmp(base, "Scope") == 0 ||
             strcmp(base, "Channel") == 0) return true;
@@ -970,7 +976,11 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
     if (strcmp(trait, "Copy") == 0) return prim;
     if (strcmp(trait, "Clone") == 0) {
         if (strcmp(base, "File") == 0 || strcmp(base, "BufWriter") == 0 ||
-            strcmp(base, "Mutex") == 0 || strcmp(base, "Receiver") == 0 ||
+            strcmp(base, "Mutex") == 0 || strcmp(base, "RwLock") == 0 ||
+            strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+            strcmp(base, "AtomicBool") == 0 || strcmp(base, "MutexGuard") == 0 ||
+            strcmp(base, "RwReadGuard") == 0 || strcmp(base, "RwWriteGuard") == 0 ||
+            strcmp(base, "Receiver") == 0 ||
             strcmp(base, "JoinHandle") == 0 || strcmp(base, "Scope") == 0) return false;
         if (prim || strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0 ||
             strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
@@ -997,11 +1007,13 @@ static bool has_trait_rec(const char *trait, const char *ty, int depth) {
     if (strcmp(trait, "Eq") == 0 || strcmp(trait, "Debug") == 0) {
         if (prim || strcmp(base, "String") == 0 || strcmp(base, "Bytes") == 0) return true;
         if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
-            strcmp(base, "Mutex") == 0) {
+            strcmp(base, "Mutex") == 0 || strcmp(base, "RwLock") == 0) {
             char inner[256] = "?"; ty_arg_fwd(ty, 0, inner, sizeof inner);
             return has_trait_rec(trait, inner, depth + 1);
         }
         if (strcmp(base, "Weak") == 0) return strcmp(trait, "Eq") == 0;
+        if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+            strcmp(base, "AtomicBool") == 0) return strcmp(trait, "Eq") == 0;
         if (strcmp(base, "List") == 0 || strcmp(base, "Option") == 0 ||
             strcmp(base, "Result") == 0) {
             for (int i = 0; i < ty_arg_count(ty); i++) {
@@ -1380,23 +1392,44 @@ static const char *check_call(Check *c, HgNode *n) {
             return hg_arena_strdup(g_arena, buf);
         }
         {
-            /* Mutex<T>.with_lock / SyncShared<Mutex<T>>.with_lock */
-            const char *mutex_inner = NULL;
+            /* Scoped lock APIs (SPEC §9.3): Mutex.with_lock,
+               RwLock.with_read/with_write, guard.with, and the
+               SyncShared<Mutex/RwLock> forms. Closure param is mut T
+               for exclusive access, T (borrow) for shared read. */
+            const char *lock_inner = NULL;
+            bool lock_mut = true;
             char inner1[256] = "?", inner2[256] = "?";
-            if (strcmp(base, "Mutex") == 0) {
-                ty_arg_fwd(recv_ty, 0, inner1, sizeof inner1);
-                mutex_inner = inner1;
-            } else if (strcmp(base, "SyncShared") == 0) {
+            const char *eff_base = base;
+            const char *eff_ty = recv_ty;
+            if (strcmp(base, "SyncShared") == 0) {
                 ty_arg_fwd(recv_ty, 0, inner1, sizeof inner1);
                 char ib[128]; hg_type_base(inner1, ib, sizeof ib);
-                if (strcmp(ib, "Mutex") == 0) {
-                    ty_arg_fwd(inner1, 0, inner2, sizeof inner2);
-                    mutex_inner = inner2;
+                if (strcmp(ib, "Mutex") == 0 || strcmp(ib, "RwLock") == 0) {
+                    eff_base = hg_arena_strdup(g_arena, ib);
+                    eff_ty = inner1;
                 }
             }
-            if (mutex_inner && strcmp(method, "with_lock") == 0 && n->kids.len > 1) {
+            if (strcmp(eff_base, "Mutex") == 0 && strcmp(method, "with_lock") == 0) {
+                ty_arg_fwd(eff_ty, 0, inner2, sizeof inner2);
+                lock_inner = inner2;
+            } else if (strcmp(eff_base, "RwLock") == 0 &&
+                       (strcmp(method, "with_read") == 0 ||
+                        strcmp(method, "with_write") == 0)) {
+                ty_arg_fwd(eff_ty, 0, inner2, sizeof inner2);
+                lock_inner = inner2;
+                lock_mut = strcmp(method, "with_write") == 0;
+            } else if ((strcmp(base, "MutexGuard") == 0 ||
+                        strcmp(base, "RwWriteGuard") == 0 ||
+                        strcmp(base, "RwReadGuard") == 0) &&
+                       strcmp(method, "with") == 0) {
+                ty_arg_fwd(recv_ty, 0, inner2, sizeof inner2);
+                lock_inner = inner2;
+                lock_mut = strcmp(base, "RwReadGuard") != 0;
+            }
+            if (lock_inner && n->kids.len > 1) {
                 char exp[320];
-                snprintf(exp, sizeof exp, "fn(mut %s)->?", mutex_inner);
+                snprintf(exp, sizeof exp, lock_mut ? "fn(mut %s)->?" : "fn(%s)->?",
+                         lock_inner);
                 const char *cty = check_expr(c, hg_node_kid(n, 1), exp);
                 char params[8][256], ret[256]; int convs[8], np = 0;
                 parse_fn_ty(cty, params, convs, &np, ret, sizeof ret);
@@ -1436,10 +1469,22 @@ static const char *check_call(Check *c, HgNode *n) {
                     snprintf(buf, sizeof buf, "%s<%s>", obj->name, nargs ? arg_tys[0] : "?");
                     return hg_arena_strdup(g_arena, buf);
                 }
-                if (strcmp(obj->name, "Mutex") == 0) {
+                if (strcmp(obj->name, "Mutex") == 0 || strcmp(obj->name, "RwLock") == 0) {
                     char buf[300];
-                    snprintf(buf, sizeof buf, "Mutex<%s>", nargs ? arg_tys[0] : "?");
+                    snprintf(buf, sizeof buf, "%s<%s>", obj->name,
+                             nargs ? arg_tys[0] : "?");
                     return hg_arena_strdup(g_arena, buf);
+                }
+                if (strcmp(obj->name, "AtomicI64") == 0 ||
+                    strcmp(obj->name, "AtomicU64") == 0 ||
+                    strcmp(obj->name, "AtomicBool") == 0) {
+                    const char *want = strcmp(obj->name, "AtomicI64") == 0 ? "i64"
+                        : strcmp(obj->name, "AtomicU64") == 0 ? "u64" : "bool";
+                    if (nargs && !ty_unknown(arg_tys[0]) &&
+                        hg_node_kid(n, 1)->kind != ND_INT)
+                        expect_compat(c, hg_node_kid(n, 1), want, arg_tys[0],
+                                      "Atomic 初值");
+                    return obj->name;
                 }
                 if (strcmp(obj->name, "BufWriter") == 0) return "BufWriter";
                 HgNode *m = hg_method_lookup(obj->name, "new");
@@ -1690,6 +1735,70 @@ static const char *check_call(Check *c, HgNode *n) {
             char buf[320];
             snprintf(buf, sizeof buf, "Result<%s,PanicError>", inner);
             return hg_arena_strdup(g_arena, buf);
+        }
+        /* SPEC §9.3: lock guards + atomics. Receiver may arrive via
+           Shared/SyncShared inner forwarding above (base is inner). */
+        if (strcmp(base, "Mutex") == 0 && strcmp(method, "lock") == 0) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            char buf[300]; snprintf(buf, sizeof buf, "MutexGuard<%s>", inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if (strcmp(base, "RwLock") == 0 &&
+            (strcmp(method, "read") == 0 || strcmp(method, "write") == 0)) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            char buf[300];
+            snprintf(buf, sizeof buf, "%s<%s>",
+                     strcmp(method, "read") == 0 ? "RwReadGuard" : "RwWriteGuard",
+                     inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
+        if ((strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+             strcmp(base, "RwWriteGuard") == 0) &&
+            (strcmp(method, "get") == 0 || strcmp(method, "set") == 0 ||
+             strcmp(method, "drop") == 0)) {
+            ty_arg_fwd(recv_ty, 0, inner, sizeof inner);
+            if (strcmp(method, "drop") == 0) return "()";
+            if (strcmp(method, "get") == 0)
+                return hg_arena_strdup(g_arena, inner);
+            if (strcmp(base, "RwReadGuard") == 0)
+                hg_diag_add(c->diags, "E0200", n->span,
+                            "RwReadGuard 只读，不能 set；改用 write() 守卫");
+            else if (nargs && hg_node_kid(n, 1)->kind != ND_INT)
+                expect_compat(c, hg_node_kid(n, 1), inner, arg_tys[0], "guard.set 值");
+            return "()";
+        }
+        if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+            strcmp(base, "AtomicBool") == 0) {
+            const char *vt = strcmp(base, "AtomicI64") == 0 ? "i64"
+                : strcmp(base, "AtomicU64") == 0 ? "u64" : "bool";
+            bool is_bool = strcmp(vt, "bool") == 0;
+            for (int ai = 0; ai < nargs; ai++)
+                if (hg_node_kid(n, ai + 1)->kind != ND_INT)
+                    expect_compat(c, hg_node_kid(n, ai + 1), vt, arg_tys[ai],
+                                  "Atomic 参数");
+            if (strcmp(method, "load") == 0 || strcmp(method, "swap") == 0)
+                return vt;
+            if (strcmp(method, "store") == 0) return "()";
+            if (strcmp(method, "compare_exchange") == 0) {
+                char buf[128];
+                snprintf(buf, sizeof buf, "Result<%s,%s>", vt, vt);
+                return hg_arena_strdup(g_arena, buf);
+            }
+            if (strcmp(method, "fetch_add") == 0 || strcmp(method, "fetch_sub") == 0) {
+                if (is_bool)
+                    hg_diag_add(c->diags, "E0200", n->span,
+                                "AtomicBool 没有 %s；用 fetch_and/or/xor", method);
+                return vt;
+            }
+            if (strcmp(method, "fetch_and") == 0 || strcmp(method, "fetch_or") == 0 ||
+                strcmp(method, "fetch_xor") == 0) {
+                if (!is_bool)
+                    hg_diag_add(c->diags, "E0200", n->span,
+                                "%s 只适用于 AtomicBool", method);
+                return vt;
+            }
+            hg_diag_add(c->diags, "E0200", n->span, "%s 没有方法 %s", base, method);
+            return "?";
         }
         if (strcmp(method, "get") == 0) {
             if (strcmp(base, "CBox") == 0) {

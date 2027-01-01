@@ -1,0 +1,19 @@
+// case: run
+// spec: §9.3
+// expect: stdout: 1000 33 33
+// s0: yes
+import std.io;
+import std.task;
+fn main() !io !alloc {
+    let a = AtomicI64.new(0);
+    let rw = RwLock.new(0);
+    task.scope(|s| {
+        for i in 0..4 {
+            s.spawn(|| { for j in 0..250 { a.fetch_add(1); rw.with_write(|mut g| { g = g + 1; }); } });
+        }
+    });
+    var w = rw.write();
+    w.set(33);
+    w.drop();
+    io.println("{a.load()} {rw.with_read(|g| g)} {rw.read().get()}");
+}

@@ -114,8 +114,9 @@ static int clone_tier(Own *o, const char *ty, int depth) {
             return 3;
         return 1;
     }
-    static const char *resource_tys[] = {"File","BufWriter","Mutex","Sender",
-        "Receiver","JoinHandle","Scope",NULL};
+    static const char *resource_tys[] = {"File","BufWriter","Mutex","RwLock",
+        "AtomicI64","AtomicU64","AtomicBool","MutexGuard","RwReadGuard",
+        "RwWriteGuard","Sender","Receiver","JoinHandle","Scope",NULL};
     for (int i = 0; resource_tys[i]; i++)
         if (strcmp(base, resource_tys[i]) == 0) return 3;
     if (strcmp(base, "Option") == 0 || strcmp(base, "Result") == 0) {
@@ -679,7 +680,8 @@ static void visit_call(Own *o, HgNode *n, int ctx) {
             const char *mod = obj->kind == ND_PATH ? obj->name : obj->name;
             if (strcmp(method, "new") == 0 &&
                 (strcmp(mod, "Shared") == 0 || strcmp(mod, "SyncShared") == 0 ||
-                 strcmp(mod, "Mutex") == 0 || strcmp(mod, "BufWriter") == 0))
+                 strcmp(mod, "Mutex") == 0 || strcmp(mod, "RwLock") == 0 ||
+                 strcmp(mod, "BufWriter") == 0))
                 arg_convs[0] = 2;
             if (strcmp(mod, "task") == 0 && strcmp(method, "spawn") == 0)
                 arg_ctx[0] = OWN_CTX_SPAWN;
@@ -720,17 +722,37 @@ static void visit_call(Own *o, HgNode *n, int ctx) {
                 strcmp(method, "send") == 0 || strcmp(method, "try_send") == 0)
                 arg_convs[0] = 2;
             if (strcmp(method, "insert") == 0) arg_convs[1] = 2;
+            /* Sync primitives borrow their handle (interior synchronization);
+               guard.set takes the new value. */
+            if (strcmp(base, "Mutex") == 0 || strcmp(base, "RwLock") == 0 ||
+                strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+                strcmp(base, "AtomicBool") == 0 || strcmp(base, "MutexGuard") == 0 ||
+                strcmp(base, "RwReadGuard") == 0 || strcmp(base, "RwWriteGuard") == 0)
+                self_conv = 0;
+            if ((strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwWriteGuard") == 0) &&
+                strcmp(method, "set") == 0)
+                arg_convs[0] = 2;
+            if ((strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+                 strcmp(base, "RwWriteGuard") == 0) && strcmp(method, "drop") == 0)
+                self_conv = 2; /* early unlock consumes the guard */
             receiver_mut = self_conv == 1;
             if (strcmp(base, "SyncShared") == 0 &&
-                (self_conv == 1 || strcmp(method, "with_lock") == 0)) {
+                (self_conv == 1 || strcmp(method, "with_lock") == 0 ||
+                 strcmp(method, "with_read") == 0 ||
+                 strcmp(method, "with_write") == 0)) {
                 char msg[512];
                 snprintf(msg, sizeof msg,
                          "SyncShared 可变访问 %s 已锁包装（锁点为本次访问）", method);
                 report_fix(o, "A8", "lock-wrap", 2, n->span, method, msg);
             }
-            if (strcmp(base, "Mutex") == 0 && strcmp(method, "with_lock") == 0) {
-                report_fix(o, "A8", "lock-wrap", 2, n->span, method,
-                           "Mutex.with_lock 已锁包装（锁点为闭包调用）");
+            if ((strcmp(base, "Mutex") == 0 && strcmp(method, "with_lock") == 0) ||
+                (strcmp(base, "RwLock") == 0 &&
+                 (strcmp(method, "with_read") == 0 ||
+                  strcmp(method, "with_write") == 0))) {
+                char msg[512];
+                snprintf(msg, sizeof msg, "%s.%s 已锁包装（锁点为闭包调用）",
+                         base, method);
+                report_fix(o, "A8", "lock-wrap", 2, n->span, method, msg);
             }
             if ((strcmp(method, "send") == 0 || strcmp(method, "try_send") == 0) &&
                 n->kids.len > 1) {
@@ -741,7 +763,10 @@ static void visit_call(Own *o, HgNode *n, int ctx) {
                     report_fix(o, "A8", "shared", 2, n->span, "send",
                                "经 channel 发送 Shared，已原地升级 SyncShared");
                 } else if (clone_tier(o, sent->ty, 0) == 3 &&
-                           strcmp(sb, "Sender") != 0 && o->report_enabled) {
+                           strcmp(sb, "Sender") != 0 && strcmp(sb, "Mutex") != 0 &&
+                           strcmp(sb, "RwLock") != 0 && strcmp(sb, "AtomicI64") != 0 &&
+                           strcmp(sb, "AtomicU64") != 0 && strcmp(sb, "AtomicBool") != 0 &&
+                           o->report_enabled) {
                     hg_diag_add_fix(o->diags, "E0406", n->span,
                                     "改用 SyncShared<Mutex<T>> 共享",
                                     "经 channel 发送非 Send 资源 %s，无法自动升级",
@@ -1006,6 +1031,8 @@ static int cap_call_convs(Own *o, HgNode *n, int *arg_convs, bool *is_spawn_call
         if (!obj_is_var && obj->kind == ND_PATH &&
             (strcmp(obj->name, "task") == 0 || strcmp(obj->name, "Shared") == 0 ||
              strcmp(obj->name, "SyncShared") == 0 || strcmp(obj->name, "Mutex") == 0 ||
+             strcmp(obj->name, "RwLock") == 0 || strcmp(obj->name, "AtomicI64") == 0 ||
+             strcmp(obj->name, "AtomicU64") == 0 || strcmp(obj->name, "AtomicBool") == 0 ||
              strcmp(obj->name, "BufWriter") == 0 || strcmp(obj->name, "Channel") == 0 ||
              strcmp(obj->name, "io") == 0 || strcmp(obj->name, "fs") == 0)) {
             if (strcmp(obj->name, "task") == 0 && strcmp(method, "spawn") == 0)
@@ -1341,8 +1368,11 @@ static void analyze_closure(Own *o, HgNode *n, int ctx) {
         bool is_shared = ty_base_is(c->ty, "Shared");
         bool is_sync = ty_base_is(c->ty, "SyncShared");
         bool is_sender = ty_base_is(c->ty, "Sender");
-        bool resource = tier == 3 && !is_sender &&
-                        !ty_base_is(c->ty, "Mutex") &&
+        bool sync_handle = ty_base_is(c->ty, "Mutex") || ty_base_is(c->ty, "RwLock") ||
+                           ty_base_is(c->ty, "AtomicI64") ||
+                           ty_base_is(c->ty, "AtomicU64") ||
+                           ty_base_is(c->ty, "AtomicBool");
+        bool resource = tier == 3 && !is_sender && !sync_handle &&
                         !ty_base_is(c->ty, "Receiver") &&
                         !ty_base_is(c->ty, "JoinHandle") &&
                         !ty_base_is(c->ty, "Scope");
@@ -1361,14 +1391,14 @@ static void analyze_closure(Own *o, HgNode *n, int ctx) {
                          "跨任务捕获 Shared %s，已原地升级 SyncShared（原子计数+锁）",
                          c->name);
                 report_fix(o, "A8", "shared", 2, n->span, c->name, msg);
-            } else if (is_sync || is_sender || ty_base_is(c->ty, "Mutex") ||
+            } else if (is_sync || is_sender || sync_handle ||
                        ty_base_is(c->ty, "Receiver") ||
                        ty_base_is(c->ty, "JoinHandle") ||
                        ty_base_is(c->ty, "Scope")) {
                 /* handle capture: move when this is the last use, so e.g.
                    a Sender moved into a task closes the channel when the
                    task ends (clone would keep the original alive) */
-                bool handle = is_sender || ty_base_is(c->ty, "Mutex") ||
+                bool handle = is_sender || sync_handle ||
                               ty_base_is(c->ty, "Receiver") ||
                               ty_base_is(c->ty, "JoinHandle") ||
                               ty_base_is(c->ty, "Scope");

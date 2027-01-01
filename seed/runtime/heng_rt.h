@@ -223,6 +223,62 @@ void hg_mutex_lock(void *p);
 void hg_mutex_unlock(void *p);
 void hg_mutex_trace(void *p, HgTraceVisit visit, void *ctx);
 
+/* ---- RwLock<T> / lock guards / Atomic* (M1 收口, SPEC §9.3) ----
+   Guards are refcounted handles: the lock is released when the last
+   guard reference drops (destructor unlock), so a guard may be moved
+   into containers/closures on the same task. Guards are neither Send
+   nor Sync (unlock must happen on the locking task). Atomic* values
+   are refcounted handles with sequentially-consistent operations. */
+void *hg_rwlock_new_typed(const void *elem, size_t elem_size,
+                          HgDropFn drop_elem, HgTraceFn trace_elem);
+void *hg_rwlock_clone(void *p);          /* internal retain (container COW) */
+void hg_rwlock_drop(void *p);
+void *hg_rwlock_data(void *p);
+void hg_rwlock_rdlock(void *p);
+void hg_rwlock_wrlock(void *p);
+void hg_rwlock_unlock(void *p);
+void hg_rwlock_trace(void *p, HgTraceVisit visit, void *ctx);
+void *hg_mutex_lock_guard(void *p);      /* locks, retains box -> MutexGuard */
+void *hg_rwlock_read_guard(void *p);     /* rdlocks, retains box */
+void *hg_rwlock_write_guard(void *p);    /* wrlocks, retains box */
+void *hg_guard_clone(void *p);           /* internal retain; unlock at last drop */
+void hg_guard_drop(void *p);
+void *hg_guard_data(void *p);
+void hg_guard_trace(void *p, HgTraceVisit visit, void *ctx);
+void hg_elem_clone_rwlock(void *elem);
+void hg_elem_drop_rwlock(void *elem);
+void hg_elem_clone_guard(void *elem);
+void hg_elem_drop_guard(void *elem);
+void hg_elem_clone_atomic(void *elem);
+void hg_elem_drop_atomic(void *elem);
+
+void *hg_atomic_new_i64(int64_t v);
+void *hg_atomic_new_u64(uint64_t v);
+void *hg_atomic_new_bool(bool v);
+void *hg_atomic_clone(void *p);          /* internal retain */
+void hg_atomic_drop(void *p);
+int64_t hg_atomic_load_i64(void *p);
+uint64_t hg_atomic_load_u64(void *p);
+bool hg_atomic_load_bool(void *p);
+void hg_atomic_store_i64(void *p, int64_t v);
+void hg_atomic_store_u64(void *p, uint64_t v);
+void hg_atomic_store_bool(void *p, bool v);
+int64_t hg_atomic_swap_i64(void *p, int64_t v);
+uint64_t hg_atomic_swap_u64(void *p, uint64_t v);
+bool hg_atomic_swap_bool(void *p, bool v);
+/* compare_exchange: true on success; *prev always receives the value seen */
+bool hg_atomic_cas_i64(void *p, int64_t expected, int64_t desired, int64_t *prev);
+bool hg_atomic_cas_u64(void *p, uint64_t expected, uint64_t desired, uint64_t *prev);
+bool hg_atomic_cas_bool(void *p, bool expected, bool desired, bool *prev);
+/* fetch_add/sub return the previous value; overflow panics (SPEC §12.2) */
+int64_t hg_atomic_fetch_add_i64(void *p, int64_t delta, const char *file, int line, int col);
+int64_t hg_atomic_fetch_sub_i64(void *p, int64_t delta, const char *file, int line, int col);
+uint64_t hg_atomic_fetch_add_u64(void *p, uint64_t delta, const char *file, int line, int col);
+uint64_t hg_atomic_fetch_sub_u64(void *p, uint64_t delta, const char *file, int line, int col);
+bool hg_atomic_fetch_and_bool(void *p, bool v);
+bool hg_atomic_fetch_or_bool(void *p, bool v);
+bool hg_atomic_fetch_xor_bool(void *p, bool v);
+
 /* ---- closures (S6): uniform erased ABI ----
    Every closure function has the C signature
      void *fn(void *env, void *arg0, ...)

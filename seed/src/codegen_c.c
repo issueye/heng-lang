@@ -202,6 +202,8 @@ static char *repr_ty(Gen *g, const char *ty) {
     if (strcmp(base, "List") == 0 || strcmp(base, "Option") == 0 ||
         strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
         strcmp(base, "Weak") == 0 || strcmp(base, "Mutex") == 0 ||
+        strcmp(base, "RwLock") == 0 || strcmp(base, "MutexGuard") == 0 ||
+        strcmp(base, "RwReadGuard") == 0 || strcmp(base, "RwWriteGuard") == 0 ||
         strcmp(base, "Boxed") == 0 || strcmp(base, "Map") == 0 ||
         strcmp(base, "Set") == 0 || strcmp(base, "Deque") == 0 ||
         strcmp(base, "Sender") == 0 || strcmp(base, "Receiver") == 0 ||
@@ -355,9 +357,17 @@ static const char *c_type(Gen *g, const char *ty) {
     if (strcmp(base, "Span") == 0) return "HgSpan";
     if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
         strcmp(base, "Weak") == 0 || strcmp(base, "Mutex") == 0 ||
+        strcmp(base, "RwLock") == 0 || strcmp(base, "MutexGuard") == 0 ||
+        strcmp(base, "RwReadGuard") == 0 || strcmp(base, "RwWriteGuard") == 0 ||
+        strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+        strcmp(base, "AtomicBool") == 0 ||
         strcmp(base, "Boxed") == 0 || strcmp(base, "Sender") == 0 ||
         strcmp(base, "Receiver") == 0 || strcmp(base, "JoinHandle") == 0 ||
         strcmp(base, "Scope") == 0 || strcmp(base, "Channel") == 0 ||
+        strcmp(base, "RwLock") == 0 || strcmp(base, "MutexGuard") == 0 ||
+        strcmp(base, "RwReadGuard") == 0 || strcmp(base, "RwWriteGuard") == 0 ||
+        strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+        strcmp(base, "AtomicBool") == 0 ||
         strcmp(base, "CBox") == 0)
         return "void *";
     if (strcmp(base, "PanicError") == 0) return "HgString";
@@ -465,6 +475,10 @@ static bool is_droppable_rec(Gen *g, const char *ty, int depth) {
         strcmp(base, "Set") == 0 || strcmp(base, "Deque") == 0 ||
         strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0 ||
         strcmp(base, "Weak") == 0 || strcmp(base, "Mutex") == 0 ||
+        strcmp(base, "RwLock") == 0 || strcmp(base, "MutexGuard") == 0 ||
+        strcmp(base, "RwReadGuard") == 0 || strcmp(base, "RwWriteGuard") == 0 ||
+        strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+        strcmp(base, "AtomicBool") == 0 ||
         strcmp(base, "Boxed") == 0 || strcmp(base, "Sender") == 0 ||
         strcmp(base, "Receiver") == 0 || strcmp(base, "JoinHandle") == 0 ||
         strcmp(base, "Span") == 0)
@@ -509,6 +523,11 @@ static char *clone_fn(Gen *g, const char *ty) {
         char base[128]; hg_type_base(ty, base, sizeof base);
         if (strcmp(base, "Weak") == 0) return hg_arena_strdup(g->arena, "hg_weak_clone");
         if (strcmp(base, "Mutex") == 0) return hg_arena_strdup(g->arena, "hg_mutex_clone");
+        if (strcmp(base, "RwLock") == 0) return hg_arena_strdup(g->arena, "hg_rwlock_clone");
+        if (strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+            strcmp(base, "RwWriteGuard") == 0) return hg_arena_strdup(g->arena, "hg_guard_clone");
+        if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+            strcmp(base, "AtomicBool") == 0) return hg_arena_strdup(g->arena, "hg_atomic_clone");
         if (strcmp(base, "Sender") == 0) return hg_arena_strdup(g->arena, "hg_sender_clone");
         if (strcmp(base, "Receiver") == 0) return hg_arena_strdup(g->arena, "hg_receiver_clone");
         if (strcmp(base, "JoinHandle") == 0) return hg_arena_strdup(g->arena, "hg_join_clone");
@@ -528,6 +547,11 @@ static char *drop_fn(Gen *g, const char *ty) {
         char base[128]; hg_type_base(ty, base, sizeof base);
         if (strcmp(base, "Weak") == 0) return hg_arena_strdup(g->arena, "hg_weak_drop");
         if (strcmp(base, "Mutex") == 0) return hg_arena_strdup(g->arena, "hg_mutex_drop");
+        if (strcmp(base, "RwLock") == 0) return hg_arena_strdup(g->arena, "hg_rwlock_drop");
+        if (strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+            strcmp(base, "RwWriteGuard") == 0) return hg_arena_strdup(g->arena, "hg_guard_drop");
+        if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+            strcmp(base, "AtomicBool") == 0) return hg_arena_strdup(g->arena, "hg_atomic_drop");
         if (strcmp(base, "Sender") == 0) return hg_arena_strdup(g->arena, "hg_sender_drop");
         if (strcmp(base, "Receiver") == 0) return hg_arena_strdup(g->arena, "hg_receiver_drop");
         if (strcmp(base, "JoinHandle") == 0) return hg_arena_strdup(g->arena, "hg_join_drop");
@@ -547,6 +571,11 @@ static char *clone_elem_fn(Gen *g, const char *ty) {
         char base[128]; hg_type_base(ty, base, sizeof base);
         if (strcmp(base, "Weak") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_weak");
         if (strcmp(base, "Mutex") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_mutex");
+        if (strcmp(base, "RwLock") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_rwlock");
+        if (strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+            strcmp(base, "RwWriteGuard") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_guard");
+        if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+            strcmp(base, "AtomicBool") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_atomic");
         if (strcmp(base, "Sender") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_sender");
         if (strcmp(base, "Receiver") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_receiver");
         if (strcmp(base, "JoinHandle") == 0) return hg_arena_strdup(g->arena, "hg_elem_clone_join");
@@ -566,6 +595,11 @@ static char *drop_elem_fn(Gen *g, const char *ty) {
         char base[128]; hg_type_base(ty, base, sizeof base);
         if (strcmp(base, "Weak") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_weak");
         if (strcmp(base, "Mutex") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_mutex");
+        if (strcmp(base, "RwLock") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_rwlock");
+        if (strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+            strcmp(base, "RwWriteGuard") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_guard");
+        if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+            strcmp(base, "AtomicBool") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_atomic");
         if (strcmp(base, "Sender") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_sender");
         if (strcmp(base, "Receiver") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_receiver");
         if (strcmp(base, "JoinHandle") == 0) return hg_arena_strdup(g->arena, "hg_elem_drop_join");
@@ -691,7 +725,9 @@ static bool contains_shared_rec(Gen *g, const char *ty, int depth) {
     if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0)
         return true;
     if (strcmp(base, "Weak") == 0) return false;
-    if (strcmp(base, "Mutex") == 0 || strcmp(base, "Boxed") == 0 ||
+    if (strcmp(base, "Mutex") == 0 || strcmp(base, "RwLock") == 0 ||
+        strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+        strcmp(base, "RwWriteGuard") == 0 || strcmp(base, "Boxed") == 0 ||
         strcmp(base, "List") == 0 || strcmp(base, "Map") == 0 ||
         strcmp(base, "Set") == 0 || strcmp(base, "Deque") == 0 ||
         strcmp(base, "Option") == 0 || strcmp(base, "Result") == 0) {
@@ -781,7 +817,7 @@ static Binding *register_binding(Gen *g, const char *name, const char *ty,
     b->mut_param = mut_param;
     if (hoist) {
         b->cname = arena_printf(g, "v_%s_%d", name, g->tmp_counter++);
-        hg_vec_push(&g->decls, arena_printf(g, "%s %s = {0};\n", c_type(g, ty), b->cname));
+        hg_vec_push(&g->decls, arena_printf(g, "%s volatile %s = {0};\n", c_type(g, ty), b->cname));
     } else {
         b->cname = arena_printf(g, "v_%s", name);
     }
@@ -807,7 +843,7 @@ typedef struct { char *name; char *guard; } Temp;
 static Temp new_temp(Gen *g, const char *ty, bool cleanup) {
     Temp t;
     t.name = arena_printf(g, "__t%d", g->tmp_counter++);
-    hg_vec_push(&g->decls, arena_printf(g, "%s %s = {0};\n", c_type(g, ty), t.name));
+    hg_vec_push(&g->decls, arena_printf(g, "%s volatile %s = {0};\n", c_type(g, ty), t.name));
     t.guard = NULL;
     if (cleanup && is_droppable(g, ty))
         t.guard = register_cleanup(g, arena_printf(g, "%s(%s);", drop_fn(g, ty), t.name));
@@ -1582,18 +1618,32 @@ static void gen_string_part(Gen *g, HgNode *part) {
 }
 static void gen_string_from(Gen *g, HgNode *n, size_t idx) {
     if (idx + 1 >= n->kids.len) { gen_string_part(g, hg_node_kid(n, idx)); return; }
-    emit(g, "hg_string_concat2(");
-    gen_string_part(g, hg_node_kid(n, idx));
-    emit(g, ", ");
-    gen_string_from(g, n, idx + 1);
-    emit(g, ", true, true)");
+    /* Sequence parts left-to-right: nested concat2(a, rest) would leave
+       evaluation order to C (gcc evaluates right first), reversing side
+       effects in interpolation holes. */
+    Temp acc = new_temp(g, "String", true);
+    emit(g, "({ %s = hg_string_new(); ", acc.name);
+    temp_activate(g, acc);
+    for (size_t i = idx; i < n->kids.len; i++) {
+        Temp part = new_temp(g, "String", true);
+        emit(g, "%s = ", part.name);
+        gen_string_part(g, hg_node_kid(n, i));
+        emit(g, "; ");
+        temp_activate(g, part);
+        emit(g, "%s = hg_string_concat2(%s, %s, true, true); ",
+             acc.name, acc.name, part.name);
+        if (part.guard) emit(g, "%s = 0; ", part.guard);
+    }
+    if (acc.guard) emit(g, "%s = 0; ", acc.guard);
+    emit(g, "%s; })", acc.name);
 }
 
 /* ---- method / module calls ---- */
 static bool is_module_name(const char *name) {
     static const char *mods[] = {"io","fs","task","chan","sync","time","process",
         "Shared","SyncShared","String","Bytes","List","Map","Set","BufWriter",
-        "Channel","File","Mutex","mem","CString","CStr","CBox",NULL};
+        "Channel","File","Mutex","RwLock","AtomicI64","AtomicU64","AtomicBool",
+        "mem","CString","CStr","CBox",NULL};
     for (int i = 0; mods[i]; i++) if (strcmp(name, mods[i]) == 0) return true;
     /* associated-function receiver: user struct/enum type name */
     HgNode *d = hg_decl_lookup(name);
@@ -1733,7 +1783,10 @@ static bool gen_trait_dispatch(Gen *g, HgNode *n, HgNode *obj, const char *recv_
 
 static void gen_closure_create(Gen *g, HgNode *n);
 static void emit_closure_call(Gen *g, HgNode *n, HgNode *callee, const char *fn_ty);
-static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty);
+/* kind: 0 Mutex.with_lock 1 RwLock.with_read 2 RwLock.with_write
+   3 guard.with (mut) 4 RwReadGuard.with */
+static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty,
+                           int kind, const char *elem);
 
 /* ---- concurrency calls (S7, SPEC §9) ---- */
 static void emit_spawn_call(Gen *g, HgNode *n, HgNode *scope_obj) {
@@ -1907,6 +1960,136 @@ static void emit_join_call(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty) 
     if (ht.guard) emit(g, "%s = 0; ", ht.guard);
     emit(g, "} %s; })", r.name);
 }
+/* SPEC §9.3 method surface: Mutex.lock / RwLock.read/write guards,
+   guard get/set, Atomic load/store/swap/compare_exchange/fetch_*.
+   Receiver may wrap the handle in Shared/SyncShared. Returns false
+   when the method is not part of this surface. */
+static bool emit_sync_method(Gen *g, HgNode *n, HgNode *obj,
+                             const char *recv_ty, const char *method) {
+    char base[128]; hg_type_base(recv_ty, base, sizeof base);
+    char eff_base[128]; snprintf(eff_base, sizeof eff_base, "%s", base);
+    char eff_ty[300]; snprintf(eff_ty, sizeof eff_ty, "%s", recv_ty);
+    bool wrapped = strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0;
+    if (wrapped) {
+        char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
+        hg_type_base(inner, eff_base, sizeof eff_base);
+        snprintf(eff_ty, sizeof eff_ty, "%s", inner);
+    }
+    bool is_guard = strcmp(base, "MutexGuard") == 0 ||
+                    strcmp(base, "RwReadGuard") == 0 ||
+                    strcmp(base, "RwWriteGuard") == 0;
+    bool is_atomic = strcmp(eff_base, "AtomicI64") == 0 ||
+                     strcmp(eff_base, "AtomicU64") == 0 ||
+                     strcmp(eff_base, "AtomicBool") == 0;
+    bool handle = (strcmp(eff_base, "Mutex") == 0 && strcmp(method, "lock") == 0) ||
+                  (strcmp(eff_base, "RwLock") == 0 &&
+                   (strcmp(method, "read") == 0 || strcmp(method, "write") == 0)) ||
+                  (is_guard && (strcmp(method, "get") == 0 ||
+                                strcmp(method, "set") == 0 ||
+                                strcmp(method, "drop") == 0)) ||
+                  (is_atomic && (strcmp(method, "load") == 0 ||
+                                 strcmp(method, "store") == 0 ||
+                                 strcmp(method, "swap") == 0 ||
+                                 strcmp(method, "compare_exchange") == 0 ||
+                                 strncmp(method, "fetch_", 6) == 0));
+    if (!handle) return false;
+    const char *clone_h = is_guard ? "hg_guard_clone"
+        : strcmp(eff_base, "Mutex") == 0 ? "hg_mutex_clone"
+        : strcmp(eff_base, "RwLock") == 0 ? "hg_rwlock_clone" : "hg_atomic_clone";
+    const char *drop_h = is_guard ? "hg_guard_drop"
+        : strcmp(eff_base, "Mutex") == 0 ? "hg_mutex_drop"
+        : strcmp(eff_base, "RwLock") == 0 ? "hg_rwlock_drop" : "hg_atomic_drop";
+    Temp ht = new_temp(g, "Box", true);
+    emit(g, "({ ");
+    if (wrapped && !is_guard) {
+        Temp sh = new_temp(g, recv_ty, true);
+        emit(g, "%s = ", sh.name);
+        gen_owned(g, obj, recv_ty);
+        emit(g, "; ");
+        temp_activate(g, sh);
+        emit(g, "hg_shared_lock(%s); %s = %s(*(void **)hg_shared_data(%s)); "
+                "hg_shared_unlock(%s); ", sh.name, ht.name, clone_h, sh.name, sh.name);
+        temp_drop_now(g, sh, recv_ty);
+    } else {
+        emit(g, "%s = ", ht.name);
+        if (is_guard && strcmp(method, "drop") == 0) gen_take_into(g, obj, recv_ty);
+        else gen_owned(g, obj, recv_ty);
+        emit(g, "; ");
+    }
+    char *ht_guard = register_cleanup(g, arena_printf(g, "%s(%s);", drop_h, ht.name));
+    emit(g, "%s = 1; ", ht_guard);
+    /* evaluate arguments left-to-right into temps */
+    const char *vt = is_atomic
+        ? (strcmp(eff_base, "AtomicI64") == 0 ? "i64"
+           : strcmp(eff_base, "AtomicU64") == 0 ? "u64" : "bool")
+        : NULL;
+    char elem[256] = "?";
+    if (is_guard) ty_arg(recv_ty, 0, elem, sizeof elem);
+    Temp at[2]; int nat = 0;
+    for (size_t i = 1; i < n->kids.len && nat < 2; i++) {
+        HgNode *a = hg_node_kid(n, i);
+        const char *aty = is_guard ? elem : vt;
+        at[nat] = new_temp(g, aty, true);
+        emit(g, "%s = ", at[nat].name);
+        if (is_guard && strcmp(method, "set") == 0) gen_take_into(g, a, aty);
+        else gen_expr(g, a, aty);
+        emit(g, "; ");
+        temp_activate(g, at[nat]);
+        nat++;
+    }
+    bool is_void = !n->ty || strcmp(n->ty, "()") == 0;
+    Temp r = new_temp(g, is_void ? "i64" : n->ty, false);
+    if (strcmp(eff_base, "Mutex") == 0 && strcmp(method, "lock") == 0) {
+        emit(g, "%s = hg_mutex_lock_guard(%s); ", r.name, ht.name);
+    } else if (strcmp(eff_base, "RwLock") == 0 &&
+               (strcmp(method, "read") == 0 || strcmp(method, "write") == 0)) {
+        emit(g, "%s = hg_rwlock_%s_guard(%s); ", r.name,
+             strcmp(method, "read") == 0 ? "read" : "write", ht.name);
+    } else if (is_guard && strcmp(method, "get") == 0) {
+        emit(g, "%s = ", r.name);
+        if (is_droppable(g, elem))
+            emit(g, "%s(*(%s *)hg_guard_data(%s)); ", clone_fn(g, elem),
+                 c_type(g, elem), ht.name);
+        else
+            emit(g, "*(%s *)hg_guard_data(%s); ", c_type(g, elem), ht.name);
+    } else if (is_guard && strcmp(method, "set") == 0) {
+        if (is_droppable(g, elem))
+            emit(g, "%s(*(%s *)hg_guard_data(%s)); ", drop_fn(g, elem),
+                 c_type(g, elem), ht.name);
+        emit(g, "*(%s *)hg_guard_data(%s) = %s; ", c_type(g, elem), ht.name,
+             at[0].name);
+        if (at[0].guard) emit(g, "%s = 0; ", at[0].guard);
+    } else if (is_atomic) {
+        const char *sfx = strcmp(vt, "i64") == 0 ? "i64"
+            : strcmp(vt, "u64") == 0 ? "u64" : "bool";
+        if (strcmp(method, "load") == 0) {
+            emit(g, "%s = hg_atomic_load_%s(%s); ", r.name, sfx, ht.name);
+        } else if (strcmp(method, "store") == 0) {
+            emit(g, "hg_atomic_store_%s(%s, %s); ", sfx, ht.name, at[0].name);
+        } else if (strcmp(method, "swap") == 0) {
+            emit(g, "%s = hg_atomic_swap_%s(%s, %s); ", r.name, sfx, ht.name,
+                 at[0].name);
+        } else if (strcmp(method, "compare_exchange") == 0) {
+            Temp prev = new_temp(g, vt, false);
+            emit(g, "if (hg_atomic_cas_%s(%s, %s, %s, &%s)) "
+                    "{ %s.tag = 1; %s.ok = %s; } "
+                    "else { %s.tag = 0; %s.err = %s; } ",
+                 sfx, ht.name, at[0].name, at[1].name, prev.name,
+                 r.name, r.name, prev.name, r.name, r.name, prev.name);
+        } else if (strcmp(method, "fetch_add") == 0 ||
+                   strcmp(method, "fetch_sub") == 0) {
+            emit(g, "%s = hg_atomic_%s_%s(%s, %s, \"%s\", %d, %d); ",
+                 r.name, method, sfx, ht.name, at[0].name,
+                 n->span.file, n->span.line, n->span.col);
+        } else { /* fetch_and/or/xor (bool) */
+            emit(g, "%s = hg_atomic_%s_bool(%s, %s); ", r.name, method,
+                 ht.name, at[0].name);
+        }
+    }
+    emit(g, "%s = 0; %s(%s); %s; })", ht_guard, drop_h, ht.name,
+         is_void ? "0" : r.name);
+    return true;
+}
 static void gen_call(Gen *g, HgNode *n, const char *expected) {
     HgNode *callee = hg_node_kid(n, 0);
     (void)expected;
@@ -1994,8 +2177,20 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
                     return;
                 }
             }
+            if ((strcmp(mod, "AtomicI64") == 0 || strcmp(mod, "AtomicU64") == 0 ||
+                 strcmp(mod, "AtomicBool") == 0) && strcmp(method, "new") == 0) {
+                const char *sfx = strcmp(mod, "AtomicI64") == 0 ? "i64"
+                    : strcmp(mod, "AtomicU64") == 0 ? "u64" : "bool";
+                const char *vt = strcmp(mod, "AtomicI64") == 0 ? "i64"
+                    : strcmp(mod, "AtomicU64") == 0 ? "u64" : "bool";
+                emit(g, "hg_atomic_new_%s((", sfx);
+                gen_expr(g, hg_node_kid(n, 1), vt);
+                emit(g, "))");
+                return;
+            }
             if ((strcmp(mod, "Shared") == 0 || strcmp(mod, "SyncShared") == 0 ||
-                 strcmp(mod, "Mutex") == 0) && strcmp(method, "new") == 0) {
+                 strcmp(mod, "Mutex") == 0 || strcmp(mod, "RwLock") == 0) &&
+                strcmp(method, "new") == 0) {
                 HgNode *arg = hg_node_kid(n, 1);
                 ArgPlan p = make_plan(g, arg, arg->ty, 2);
                 char *df = drop_elem_fn(g, arg->ty);
@@ -2006,6 +2201,9 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
                 temp_activate(g, p.temp);
                 if (strcmp(mod, "Mutex") == 0)
                     emit(g, "void *__sh = hg_mutex_new_typed(&%s, sizeof %s, %s, %s); ",
+                         p.temp.name, p.temp.name, df ? df : "NULL", tf ? tf : "NULL");
+                else if (strcmp(mod, "RwLock") == 0)
+                    emit(g, "void *__sh = hg_rwlock_new_typed(&%s, sizeof %s, %s, %s); ",
                          p.temp.name, p.temp.name, df ? df : "NULL", tf ? tf : "NULL");
                 else
                     emit(g, "void *__sh = hg_shared_new_traced(&%s, sizeof %s, %s, %s, %s); ",
@@ -2102,10 +2300,35 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
         /* method call on value */
         char base[128]; hg_type_base(obj->ty ? obj->ty : "?", base, sizeof base);
         const char *recv_ty = obj->ty ? obj->ty : "?";
-        if (strcmp(method, "with_lock") == 0 &&
-            (strcmp(base, "Mutex") == 0 || strcmp(base, "SyncShared") == 0)) {
-            emit_with_lock(g, n, obj, recv_ty);
-            return;
+        {
+            /* scoped lock APIs; receiver may wrap the lock in
+               Shared/SyncShared (inner base decides the kind) */
+            char eff_base[128]; snprintf(eff_base, sizeof eff_base, "%s", base);
+            char eff_ty[300]; snprintf(eff_ty, sizeof eff_ty, "%s", recv_ty);
+            if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
+                char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
+                hg_type_base(inner, eff_base, sizeof eff_base);
+                snprintf(eff_ty, sizeof eff_ty, "%s", inner);
+            }
+            int lock_kind = -1;
+            if (strcmp(eff_base, "Mutex") == 0 && strcmp(method, "with_lock") == 0)
+                lock_kind = 0;
+            else if (strcmp(eff_base, "RwLock") == 0 && strcmp(method, "with_read") == 0)
+                lock_kind = 1;
+            else if (strcmp(eff_base, "RwLock") == 0 && strcmp(method, "with_write") == 0)
+                lock_kind = 2;
+            else if ((strcmp(base, "MutexGuard") == 0 ||
+                      strcmp(base, "RwWriteGuard") == 0) && strcmp(method, "with") == 0)
+                lock_kind = 3;
+            else if (strcmp(base, "RwReadGuard") == 0 && strcmp(method, "with") == 0)
+                lock_kind = 4;
+            if (lock_kind >= 0) {
+                char elem[256] = "?";
+                ty_arg(lock_kind >= 3 ? recv_ty : eff_ty, 0, elem, sizeof elem);
+                emit_with_lock(g, n, obj, recv_ty, lock_kind,
+                               hg_arena_strdup(g->arena, elem));
+                return;
+            }
         }
         {
             const char *fty = callee->ty;
@@ -2140,7 +2363,13 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             !hg_method_lookup(base, method) &&
             strcmp(method, "get") != 0 && strcmp(method, "downgrade") != 0 &&
             strcmp(method, "clone") != 0 && strcmp(method, "copy") != 0 &&
-            strcmp(method, "with_lock") != 0) {
+            strcmp(method, "with_lock") != 0 && strcmp(method, "with_read") != 0 &&
+            strcmp(method, "with_write") != 0 && strcmp(method, "lock") != 0 &&
+            strcmp(method, "read") != 0 && strcmp(method, "write") != 0 &&
+            strcmp(method, "load") != 0 && strcmp(method, "store") != 0 &&
+            strcmp(method, "swap") != 0 &&
+            strcmp(method, "compare_exchange") != 0 &&
+            strncmp(method, "fetch_", 6) != 0) {
             char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
             char ib[128]; hg_type_base(inner, ib, sizeof ib);
             HgNode *im = hg_method_lookup(ib, method);
@@ -2297,6 +2526,7 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
             emit_recv_call(g, n, obj, recv_ty, strcmp(method, "try_recv") == 0);
             return;
         }
+        if (emit_sync_method(g, n, obj, recv_ty, method)) return;
         if (strcmp(method, "downgrade") == 0 &&
             (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0)) {
             emit(g, "hg_weak_new(");
@@ -4001,6 +4231,10 @@ static void collect_type(Gen *g, HgHash *seen, HgVec *out, const char *ty) {
     {
         char b0[128]; hg_type_base(ty, b0, sizeof b0);
         if (strcmp(b0, "Weak") == 0 || strcmp(b0, "Mutex") == 0 ||
+            strcmp(b0, "RwLock") == 0 || strcmp(b0, "MutexGuard") == 0 ||
+            strcmp(b0, "RwReadGuard") == 0 || strcmp(b0, "RwWriteGuard") == 0 ||
+            strcmp(b0, "AtomicI64") == 0 || strcmp(b0, "AtomicU64") == 0 ||
+            strcmp(b0, "AtomicBool") == 0 ||
             strcmp(b0, "Sender") == 0 || strcmp(b0, "Receiver") == 0 ||
             strcmp(b0, "JoinHandle") == 0 || strcmp(b0, "Scope") == 0 ||
             strcmp(b0, "PanicError") == 0 || strcmp(b0, "SendError") == 0) {
@@ -4078,6 +4312,10 @@ static void collect_all_type(Gen *g, HgHash *seen, HgVec *out, const char *ty) {
         strcmp(base, "Option") != 0 && strcmp(base, "Result") != 0 &&
         strcmp(base, "Shared") != 0 && strcmp(base, "SyncShared") != 0 &&
         strcmp(base, "Weak") != 0 && strcmp(base, "Mutex") != 0 &&
+        strcmp(base, "RwLock") != 0 && strcmp(base, "MutexGuard") != 0 &&
+        strcmp(base, "RwReadGuard") != 0 && strcmp(base, "RwWriteGuard") != 0 &&
+        strcmp(base, "AtomicI64") != 0 && strcmp(base, "AtomicU64") != 0 &&
+        strcmp(base, "AtomicBool") != 0 &&
         strcmp(base, "Boxed") != 0 && strcmp(base, "Sender") != 0 &&
         strcmp(base, "Receiver") != 0 && strcmp(base, "JoinHandle") != 0 &&
         strcmp(base, "Scope") != 0 && strcmp(base, "PanicError") != 0 &&
@@ -4375,6 +4613,11 @@ static void gen_trace_helpers(Gen *g, HgVec *types) {
             emit(g, "  if (*(void **)p) visit(*(void **)p, ctx);\n");
         } else if (strcmp(base, "Mutex") == 0) {
             emit(g, "  hg_mutex_trace(*(void **)p, visit, ctx);\n");
+        } else if (strcmp(base, "RwLock") == 0) {
+            emit(g, "  hg_rwlock_trace(*(void **)p, visit, ctx);\n");
+        } else if (strcmp(base, "MutexGuard") == 0 || strcmp(base, "RwReadGuard") == 0 ||
+                   strcmp(base, "RwWriteGuard") == 0) {
+            emit(g, "  hg_guard_trace(*(void **)p, visit, ctx);\n");
         } else if (strcmp(base, "Boxed") == 0) {
             char a[256] = "?"; ty_arg(ty, 0, a, sizeof a);
             emit(g, "  if (*(void **)p) %s(*(void **)p, visit, ctx);\n",
@@ -4461,7 +4704,7 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
             emit(g, "static __attribute__((unused)) bool hg_eq_%s(%s a, %s b);\n", m, c_type(g, ty), c_type(g, ty));
         if (hg_type_has_trait("Ord", ty))
             emit(g, "static __attribute__((unused)) int hg_cmp_%s(%s a, %s b);\n", m, c_type(g, ty), c_type(g, ty));
-        if (hg_type_has_trait("Hash", ty))
+        if (hg_type_has_trait("Hash", ty) && strcmp(ty, "u64") != 0)
             emit(g, "static __attribute__((unused)) uint64_t hg_hash_%s(%s a);\n", m, c_type(g, ty));
         if (hg_type_has_trait("Display", ty) && !hg_impl_lookup("Display", ty))
             emit(g, "static __attribute__((unused)) HgString hg_display_%s(%s a);\n", m, c_type(g, ty));
@@ -4495,6 +4738,19 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
                 emit(g, "  bool r = hg_eq_%s(*(%s *)hg_mutex_data(a), *(%s *)hg_mutex_data(b));\n",
                      mangle(g, repr_ty(g, e)), c_type(g, e), c_type(g, e));
                 emit(g, "  hg_mutex_unlock(hi); hg_mutex_unlock(lo); return r;\n");
+            } else if (strcmp(base, "RwLock") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  if (a == b) return true;\n");
+                emit(g, "  void *lo = a < b ? a : b, *hi = a < b ? b : a;\n");
+                emit(g, "  hg_rwlock_rdlock(lo); hg_rwlock_rdlock(hi);\n");
+                emit(g, "  bool r = hg_eq_%s(*(%s *)hg_rwlock_data(a), *(%s *)hg_rwlock_data(b));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e), c_type(g, e));
+                emit(g, "  hg_rwlock_unlock(hi); hg_rwlock_unlock(lo); return r;\n");
+            } else if (strcmp(base, "AtomicI64") == 0 || strcmp(base, "AtomicU64") == 0 ||
+                       strcmp(base, "AtomicBool") == 0) {
+                const char *sfx = strcmp(base, "AtomicI64") == 0 ? "i64"
+                    : strcmp(base, "AtomicU64") == 0 ? "u64" : "bool";
+                emit(g, "  return hg_atomic_load_%s(a) == hg_atomic_load_%s(b);\n", sfx, sfx);
             } else if (strcmp(base, "Boxed") == 0) {
                 char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
                 emit(g, "  return hg_eq_%s(*(%s *)a, *(%s *)b);\n",
@@ -4599,8 +4855,8 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
             }
             emit(g, "}\n");
         }
-        /* hash */
-        if (hg_type_has_trait("Hash", ty)) {
+        /* hash (u64: runtime hg_hash_u64 already is the hash function) */
+        if (hg_type_has_trait("Hash", ty) && strcmp(ty, "u64") != 0) {
             emit(g, "static __attribute__((unused)) uint64_t hg_hash_%s(%s a) {\n", m, c_type(g, ty));
             if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
                 char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
@@ -4694,6 +4950,12 @@ static void gen_trait_helpers(Gen *g, HgVec *types) {
                 emit(g, "  HgString r = hg_debug_%s(*(%s *)hg_mutex_data(a));\n",
                      mangle(g, repr_ty(g, e)), c_type(g, e));
                 emit(g, "  hg_mutex_unlock(a); return r;\n");
+            } else if (strcmp(base, "RwLock") == 0) {
+                char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
+                emit(g, "  hg_rwlock_rdlock(a);\n");
+                emit(g, "  HgString r = hg_debug_%s(*(%s *)hg_rwlock_data(a));\n",
+                     mangle(g, repr_ty(g, e)), c_type(g, e));
+                emit(g, "  hg_rwlock_unlock(a); return r;\n");
             } else if (strcmp(base, "Boxed") == 0) {
                 char e[256] = "?"; ty_arg(ty, 0, e, sizeof e);
                 emit(g, "  return hg_debug_%s(*(%s *)a);\n",
@@ -5327,48 +5589,59 @@ static void emit_closure_call(Gen *g, HgNode *n, HgNode *callee, const char *fn_
         emit(g, "%s; })", r.name);
     }
 }
-/* Mutex<T>.with_lock / SyncShared<Mutex<T>>.with_lock */
-static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty) {
+/* Scoped lock APIs (SPEC §9.3): Mutex.with_lock, RwLock.with_read/
+   with_write, guard.with, incl. SyncShared<Mutex/RwLock> receivers.
+   The value is cloned out under the lock, the closure runs on the
+   clone, and exclusive kinds write it back before unlocking (panic
+   cleanup unlocks and drops without writeback, so the locked value
+   stays consistent; with_lock propagates the panic, no poisoning). */
+static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty,
+                           int kind, const char *elem) {
     char base[128]; hg_type_base(recv_ty, base, sizeof base);
-    char inner[256] = "?"; ty_arg(recv_ty, 0, inner, sizeof inner);
-    const char *elem = inner;
-    char elem_buf[256];
-    if (strcmp(base, "SyncShared") == 0) {
-        ty_arg(inner, 0, elem_buf, sizeof elem_buf);
-        elem = elem_buf;
-    }
+    const char *clone_h = kind == 0 ? "hg_mutex_clone"
+        : kind <= 2 ? "hg_rwlock_clone" : "hg_guard_clone";
+    const char *drop_h = kind == 0 ? "hg_mutex_drop"
+        : kind <= 2 ? "hg_rwlock_drop" : "hg_guard_drop";
+    const char *data_h = kind == 0 ? "hg_mutex_data"
+        : kind <= 2 ? "hg_rwlock_data" : "hg_guard_data";
+    const char *lock_h = kind == 0 ? "hg_mutex_lock"
+        : kind == 1 ? "hg_rwlock_rdlock" : kind == 2 ? "hg_rwlock_wrlock" : NULL;
+    const char *unlock_h = kind == 0 ? "hg_mutex_unlock"
+        : kind <= 2 ? "hg_rwlock_unlock" : NULL;
+    bool writeback = kind == 0 || kind == 2 || kind == 3;
     HgNode *closure = hg_node_kid(n, 1);
-    Temp mt = new_temp(g, "Box", true); /* mutex handle */
+    Temp mt = new_temp(g, "Box", true); /* lock handle */
     emit(g, "({ ");
-    if (strcmp(base, "SyncShared") == 0) {
+    if (strcmp(base, "Shared") == 0 || strcmp(base, "SyncShared") == 0) {
         Temp sh = new_temp(g, recv_ty, true);
         emit(g, "%s = ", sh.name);
         gen_owned(g, obj, recv_ty);
         emit(g, "; ");
         temp_activate(g, sh);
-        emit(g, "hg_shared_lock(%s); %s = hg_mutex_clone(*(void **)hg_shared_data(%s)); "
-                "hg_shared_unlock(%s); ", sh.name, mt.name, sh.name, sh.name);
+        emit(g, "hg_shared_lock(%s); %s = %s(*(void **)hg_shared_data(%s)); "
+                "hg_shared_unlock(%s); ", sh.name, mt.name, clone_h, sh.name, sh.name);
         temp_drop_now(g, sh, recv_ty);
     } else {
         emit(g, "%s = ", mt.name);
         gen_owned(g, obj, recv_ty);
         emit(g, "; ");
     }
-    /* mt cleanup: mutex drop via guard code */
-    char *mt_guard = register_cleanup(g, arena_printf(g, "hg_mutex_drop(%s);", mt.name));
+    char *mt_guard = register_cleanup(g, arena_printf(g, "%s(%s);", drop_h, mt.name));
     emit(g, "%s = 1; ", mt_guard);
-    char *lock_guard = register_cleanup(g, arena_printf(g,
-        "hg_mutex_unlock(%s); hg_mutex_drop(%s);", mt.name, mt.name));
-    emit(g, "hg_mutex_lock(%s); %s = 1; %s = 0; ", mt.name, lock_guard, mt_guard);
+    char *lock_guard = NULL;
+    if (lock_h) {
+        lock_guard = register_cleanup(g, arena_printf(g,
+            "%s(%s); %s(%s);", unlock_h, mt.name, drop_h, mt.name));
+        emit(g, "%s(%s); %s = 1; %s = 0; ", lock_h, mt.name, lock_guard, mt_guard);
+    }
     Temp vt = new_temp(g, elem, true);
     emit(g, "%s = ", vt.name);
     if (is_droppable(g, elem))
-        emit(g, "%s(*(%s *)hg_mutex_data(%s))", clone_fn(g, elem), c_type(g, elem), mt.name);
+        emit(g, "%s(*(%s *)%s(%s))", clone_fn(g, elem), c_type(g, elem), data_h, mt.name);
     else
-        emit(g, "*(%s *)hg_mutex_data(%s)", c_type(g, elem), mt.name);
+        emit(g, "*(%s *)%s(%s)", c_type(g, elem), data_h, mt.name);
     emit(g, "; ");
     temp_activate(g, vt);
-    /* synthetic call: closure(mut vt) via a fake call node */
     HgNode fake = {0};
     fake.kind = ND_CALL; fake.ty = n->ty; fake.span = n->span;
     HgNode argpath = {0};
@@ -5383,12 +5656,17 @@ static void emit_with_lock(Gen *g, HgNode *n, HgNode *obj, const char *recv_ty) 
     if (!is_void) emit(g, "%s = ", r.name);
     emit_closure_call(g, &fake, closure, closure->ty);
     emit(g, "; ");
-    /* write vt back into mutex data (still locked) */
-    if (is_droppable(g, elem))
-        emit(g, "%s(*(%s *)hg_mutex_data(%s)); ", drop_fn(g, elem), c_type(g, elem), mt.name);
-    emit(g, "*(%s *)hg_mutex_data(%s) = %s; ", c_type(g, elem), mt.name, vt.name);
-    if (vt.guard) emit(g, "%s = 0; ", vt.guard);
-    emit(g, "hg_mutex_unlock(%s); %s = 0; hg_mutex_drop(%s); ", mt.name, lock_guard, mt.name);
+    if (writeback) {
+        if (is_droppable(g, elem))
+            emit(g, "%s(*(%s *)%s(%s)); ", drop_fn(g, elem), c_type(g, elem), data_h, mt.name);
+        emit(g, "*(%s *)%s(%s) = %s; ", c_type(g, elem), data_h, mt.name, vt.name);
+        if (vt.guard) emit(g, "%s = 0; ", vt.guard);
+    } else {
+        temp_drop_now(g, vt, elem);
+    }
+    if (lock_h) emit(g, "%s(%s); %s = 0; ", unlock_h, mt.name, lock_guard);
+    else emit(g, "%s = 0; ", mt_guard);
+    emit(g, "%s(%s); ", drop_h, mt.name);
     emit(g, "%s; })", is_void ? "0" : r.name);
     hg_vec_free(&fake.kids);
 }
@@ -5959,12 +6237,20 @@ char *hg_codegen_c_opts(HgArena *arena, HgNode *mod, HgDiags *diags,
                            strcmp(b0, "Bytes") == 0 || strcmp(b0, "Shared") == 0 ||
                            strcmp(b0, "SyncShared") == 0 || strcmp(b0, "List") == 0 ||
                            strcmp(b0, "Weak") == 0 || strcmp(b0, "Mutex") == 0 ||
+                           strcmp(b0, "RwLock") == 0 || strcmp(b0, "MutexGuard") == 0 ||
+                           strcmp(b0, "RwReadGuard") == 0 || strcmp(b0, "RwWriteGuard") == 0 ||
+                           strcmp(b0, "AtomicI64") == 0 || strcmp(b0, "AtomicU64") == 0 ||
+                           strcmp(b0, "AtomicBool") == 0 ||
                            strcmp(b0, "Boxed") == 0 || strncmp(a0, "fn(", 3) == 0 ||
                            strcmp(a0, "()") == 0) &&
                           (hg_is_primitive(b1) || strcmp(b1, "String") == 0 ||
                            strcmp(b1, "Bytes") == 0 || strcmp(b1, "Shared") == 0 ||
                            strcmp(b1, "SyncShared") == 0 || strcmp(b1, "List") == 0 ||
                            strcmp(b1, "Weak") == 0 || strcmp(b1, "Mutex") == 0 ||
+                           strcmp(b1, "RwLock") == 0 || strcmp(b1, "MutexGuard") == 0 ||
+                           strcmp(b1, "RwReadGuard") == 0 || strcmp(b1, "RwWriteGuard") == 0 ||
+                           strcmp(b1, "AtomicI64") == 0 || strcmp(b1, "AtomicU64") == 0 ||
+                           strcmp(b1, "AtomicBool") == 0 ||
                            strcmp(b1, "Boxed") == 0 || strncmp(a1, "fn(", 3) == 0 ||
                            strcmp(a1, "()") == 0 || strcmp(a1, "int64_t") == 0);
             if ((pass == 0) != simple) continue;
