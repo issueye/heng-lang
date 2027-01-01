@@ -227,7 +227,7 @@ static bool root_known(Resolve *r, const char *root) {
            strcmp(root, "panic") == 0 || strcmp(root, "assert") == 0 ||
            strcmp(root, "unreachable") == 0 ||
            strcmp(root, "self") == 0 || strcmp(root, "Self") == 0 ||
-           strcmp(root, "mem") == 0; /* S8 std.mem unsafe module */
+           strcmp(root, "mem") == 0 || strcmp(root, "chan") == 0; /* S8 mem; M3-b chan.select */
 }
 static void resolve_node(Resolve *r, HgNode *n);
 
@@ -1370,6 +1370,21 @@ static const char *check_call(Check *c, HgNode *n, const char *expected) {
     }
     /* method call */
     if (callee->kind == ND_FIELD_ACCESS) {
+        /* chan.select([rx...]) -> Option<(i64,T)> (SPEC S9.4; stage1
+           parity, M3-b: seed frontend learns the chan module) */
+        HgNode *cobj = hg_node_kid(callee, 0);
+        if (cobj->kind == ND_PATH && strcmp(cobj->name, "chan") == 0 &&
+            !env_get(c, "chan") && strcmp(callee->name, "select") == 0 &&
+            n->kids.len > 1) {
+            const char *aty = check_expr(c, hg_node_kid(n, 1), NULL);
+            char elem[256] = "?";
+            ty_arg_fwd(aty, 0, elem, sizeof elem); /* Receiver<T> */
+            char inner[256] = "?";
+            ty_arg_fwd(elem, 0, inner, sizeof inner);
+            char buf[600];
+            snprintf(buf, sizeof buf, "Option<(i64,%s)>", inner);
+            return hg_arena_strdup(g_arena, buf);
+        }
         const char *recv_ty = check_expr(c, hg_node_kid(callee, 0), NULL);
         const char *method = callee->name;
         char base[128]; hg_type_base(recv_ty, base, sizeof base);

@@ -3,11 +3,13 @@
 #include "own.h"
 #include "codegen.h"
 #include "fmt.h"
+#include "ssa.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 typedef struct {
     const char *cmd;
@@ -22,6 +24,9 @@ typedef struct {
     const char *emit_header; /* S8: --emit-header=path */
     bool lib;         /* S8: --lib static archive, no main required */
     const char *filter; /* S8: test --filter=substr */
+    bool backend_fast;   /* M3-b: --backend=fast */
+    bool emit_ssa;       /* M3-b: --emit-ssa */
+    int target;          /* M3-b: 0 x86_64, 1 aarch64 */
 } Opts;
 
 static void usage(void) {
@@ -29,6 +34,7 @@ static void usage(void) {
         "usage: heng <check|build|run|test|fmt> [--diagnostics=json] [--report-autofix] "
         "[--strict-ownership] [--autofix-budget=N] "
         "[--dump-ast] [--emit-c] [--lib] [--emit-header=path] "
+        "[--backend=fast] [--target=x86_64|aarch64] [--emit-ssa] "
         "[--filter=substr] [-o out] <file.heng>\n"
         "       heng fmt [--check] [-w|--write] <file.heng>...\n"
         "       heng --version\n");
@@ -191,6 +197,11 @@ int hg_driver_main(int argc, char **argv) {
             o.autofix_budget = atoi(argv[i] + 17);
         else if (strcmp(argv[i], "--dump-ast") == 0) o.dump_ast = true;
         else if (strcmp(argv[i], "--emit-c") == 0) o.emit_c = true;
+        else if (strcmp(argv[i], "--backend=fast") == 0) o.backend_fast = true;
+        else if (strcmp(argv[i], "--backend=c") == 0) o.backend_fast = false;
+        else if (strcmp(argv[i], "--emit-ssa") == 0) o.emit_ssa = true;
+        else if (strcmp(argv[i], "--target=x86_64") == 0) o.target = 0;
+        else if (strcmp(argv[i], "--target=aarch64") == 0) o.target = 1;
         else if (strncmp(argv[i], "--emit-header=", 14) == 0) o.emit_header = argv[i] + 14;
         else if (strcmp(argv[i], "--lib") == 0) o.lib = true;
         else if (strncmp(argv[i], "--filter=", 9) == 0) o.filter = argv[i] + 9;
@@ -223,7 +234,54 @@ int hg_driver_main(int argc, char **argv) {
             fclose(hf);
         }
     }
-    if (rc == 0 && (is_build || is_run || is_test) &&
+    if (rc == 0 && (o.backend_fast || o.emit_ssa) &&
+        (is_build || is_run || is_test)) {
+        if (o.lib || o.emit_header) {
+            fprintf(stderr, "heng: --lib/--emit-header 只支持 C 后端\n");
+            rc = 2;
+        } else if ((is_run || is_test) && o.target != 0) {
+            fprintf(stderr, "heng: run/test 只支持宿主目标 x86_64\n");
+            rc = 2;
+        } else {
+            SsaLowerOpts sopts = { .require_main = !is_test,
+                                   .test_mode = is_test,
+                                   .test_filter = o.filter,
+                                   .main_file = o.file };
+            SsaModule *ssa = hg_ssa_lower(arena, mod, &diags, &sopts);
+            print_diags(&o, &diags, printed);
+            if (!ssa || hg_diags_has_errors(&diags)) {
+                rc = 1;
+            } else if (o.emit_ssa) {
+                hg_ssa_dump(ssa, stdout);
+            } else {
+                const char *out = o.out;
+                char tmp_out[1024];
+                if (is_run || is_test) {
+                    snprintf(tmp_out, sizeof tmp_out,
+                             "/tmp/heng-fast-%ld", (long)getpid());
+                    out = tmp_out;
+                } else if (!out) {
+                    /* default: source basename without .heng */
+                    const char *base = strrchr(o.file, '/');
+                    base = base ? base + 1 : o.file;
+                    snprintf(tmp_out, sizeof tmp_out, "%s", base);
+                    char *dot = strrchr(tmp_out, '.');
+                    if (dot) *dot = 0;
+                    out = tmp_out;
+                }
+                rc = hg_ssa_link_executable(arena, ssa, o.target, out);
+                if (rc == 0 && (is_run || is_test)) {
+                    /* exec the produced binary, propagate exit code */
+                    char cmd[1200];
+                    snprintf(cmd, sizeof cmd, "'%s'", out);
+                    int status = system(cmd);
+                    unlink(out);
+                    rc = status == -1 ? 2
+                       : WIFEXITED(status) ? WEXITSTATUS(status) : 2;
+                }
+            }
+        }
+    } else if (rc == 0 && (is_build || is_run || is_test) &&
         !(o.emit_header && is_build && !o.out && !o.lib && !o.emit_c)) {
         HgCodegenOpts copts = { .require_main = !(o.lib || is_test),
                                 .test_mode = is_test,

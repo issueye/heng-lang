@@ -2469,6 +2469,46 @@ static void gen_call(Gen *g, HgNode *n, const char *expected) {
                 emit(g, "__sh; })");
                 return;
             }
+            if (strcmp(mod, "chan") == 0 && strcmp(method, "select") == 0) {
+                /* Option<(i64,T)> via hg_chan_select_any (M3-b parity) */
+                char elem[256] = "i64";
+                char opt_inner[512] = "?";
+                ty_arg(n->ty, 0, opt_inner, sizeof opt_inner);
+                /* opt_inner = (i64,T) */
+                {
+                    char tup[512];
+                    snprintf(tup, sizeof tup, "%s", opt_inner);
+                    /* strip parens, take after first comma at depth 0 */
+                    int depth = 0; const char *comma = NULL;
+                    for (const char *q = tup; *q; q++) {
+                        if (*q == '<' || *q == '(') depth++;
+                        else if (*q == '>' || *q == ')') depth--;
+                        else if (*q == ',' && depth == 1) { comma = q; break; }
+                    }
+                    if (comma) {
+                        snprintf(elem, sizeof elem, "%s", comma + 1);
+                        size_t el = strlen(elem);
+                        if (el && elem[el - 1] == ')') elem[el - 1] = 0;
+                    }
+                }
+                const char *opt_c = c_type(g, n->ty);
+                const char *tup_c = c_type(g, opt_inner);
+                const char *elem_c = c_type(g, elem);
+                emit(g, "({ HgList __rxs = ");
+                gen_expr(g, hg_node_kid(n, 1), NULL);
+                emit(g, "; size_t __n = hg_list_len(__rxs); "
+                        "void **__hs = malloc((__n ? __n : 1) * sizeof(void*)); "
+                        "for (size_t __i = 0; __i < __n; __i++) "
+                        "__hs[__i] = *(void**)hg_list_get_unchecked(__rxs, __i); "
+                        "void *__box = malloc(sizeof(%s)); "
+                        "int64_t __idx = hg_chan_select_any(__hs, __n, __box); "
+                        "free(__hs); hg_list_drop(__rxs); "
+                        "%s __r; __r.tag = __idx < 0 ? 0 : 1; "
+                        "if (__idx >= 0) { %s __t; __t.v0 = __idx; "
+                        "__t.v1 = *(%s*)__box; free(__box); __r.val = __t; } "
+                        "__r; })", elem_c, opt_c, tup_c, elem_c);
+                return;
+            }
             if (strcmp(mod, "task") == 0 && strcmp(method, "spawn") == 0) {
                 emit_spawn_call(g, n, NULL);
                 return;
