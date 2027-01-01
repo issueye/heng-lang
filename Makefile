@@ -39,7 +39,11 @@ test: build/heng $(TEST_BIN)
 conformance: build/heng
 	python3 tools/conformance.py
 
+# SPEC §13.2 speed calibration (docs/BENCH.md); --quick via BENCH_ARGS
+bench: build/heng
+	python3 tools/bench.py $(BENCH_ARGS)
+
 clean:
 	rm -rf build
 
-.PHONY: all test conformance clean
+.PHONY: all test conformance bench clean
