@@ -51,7 +51,9 @@ typedef struct HgNode {
 
 HgNode *hg_node_new(HgArena *a, HgNodeKind kind, HgSpan span);
 void hg_node_add(HgNode *parent, HgNode *kid);
-HgNode *hg_node_kid(HgNode *n, size_t i);
+static inline HgNode *hg_node_kid(HgNode *n, size_t i) {
+    return i < n->kids.len ? (HgNode *)n->kids.items[i] : NULL;
+}
 const char *hg_node_kind_name(HgNodeKind k);
 void hg_ast_print(HgNode *n, FILE *out, int indent);
 

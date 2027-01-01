@@ -169,7 +169,7 @@ typedef struct {
     HgNode *moved_nodes[4];
     int nmoved;
     HgSpan moved_span;
-    char partial[8][128];
+    char (*partial)[128]; /* lazily allocated [8][128]; most vars never partial-move */
     int npartial;
     bool reported_reuse;
     bool reported_snapshot;
@@ -189,8 +189,7 @@ static Var *var_add(Own *o, const char *name, const char *ty, bool is_var,
                     int param_conv, HgNode *decl_node) {
     Var *old = var_lookup(o, name);
     if (old && old->scope == o->scope) old->active = false;
-    Var *v = hg_arena_alloc(o->arena, sizeof *v);
-    memset(v, 0, sizeof *v);
+    Var *v = hg_arena_alloc(o->arena, sizeof *v); /* arena zeroes */
     snprintf(v->name, sizeof v->name, "%s", name);
     snprintf(v->ty, sizeof v->ty, "%s", ty ? ty : "?");
     v->is_var = is_var;
@@ -200,6 +199,11 @@ static Var *var_add(Own *o, const char *name, const char *ty, bool is_var,
     v->decl_node = decl_node;
     hg_vec_push(&o->vars, v);
     return v;
+}
+static void var_partial_add(Own *o, Var *v, const char *field) {
+    if (v->npartial >= 8) return;
+    if (!v->partial) v->partial = hg_arena_alloc_raw(o->arena, 8 * 128);
+    snprintf(v->partial[v->npartial++], 128, "%s", field);
 }
 static void scope_pop_vars(Own *o, int depth) {
     for (size_t i = 0; i < o->vars.len; i++) {
@@ -220,7 +224,7 @@ static int64_t span_pos(HgSpan sp) {
 /* snapshot/merge for branches and loops */
 typedef struct {
     int state, npartial, nmoved;
-    char partial[8][128];
+    char (*partial)[128]; /* arena blob of npartial entries, or NULL */
     HgNode *moved_nodes[4];
     bool reported_reuse;
 } Snap;
@@ -231,7 +235,10 @@ static Snap *snap_take(Own *o, size_t *n_out) {
         Var *v = o->vars.items[i];
         s[i].state = v->state;
         s[i].npartial = v->npartial;
-        memcpy(s[i].partial, v->partial, sizeof s[i].partial);
+        if (v->npartial > 0) {
+            s[i].partial = hg_arena_alloc_raw(o->arena, (size_t)v->npartial * 128);
+            memcpy(s[i].partial, v->partial, (size_t)v->npartial * 128);
+        }
         s[i].nmoved = v->nmoved;
         memcpy(s[i].moved_nodes, v->moved_nodes, sizeof s[i].moved_nodes);
         s[i].reported_reuse = v->reported_reuse;
@@ -244,7 +251,10 @@ static void snap_restore(Own *o, Snap *s, size_t n) {
         Var *v = o->vars.items[i];
         v->state = s[i].state;
         v->npartial = s[i].npartial;
-        memcpy(v->partial, s[i].partial, sizeof v->partial);
+        if (s[i].npartial > 0) {
+            if (!v->partial) v->partial = hg_arena_alloc_raw(o->arena, 8 * 128);
+            memcpy(v->partial, s[i].partial, (size_t)s[i].npartial * 128);
+        }
         v->nmoved = s[i].nmoved;
         memcpy(v->moved_nodes, s[i].moved_nodes, sizeof v->moved_nodes);
         v->reported_reuse = s[i].reported_reuse;
@@ -266,8 +276,7 @@ static void snap_merge(Own *o, Snap *a, size_t n) {
             bool have = false;
             for (int k = 0; k < v->npartial; k++)
                 if (strcmp(v->partial[k], a[i].partial[j]) == 0) have = true;
-            if (!have && v->npartial < 8)
-                snprintf(v->partial[v->npartial++], 128, "%s", a[i].partial[j]);
+            if (!have) var_partial_add(o, v, a[i].partial[j]);
         }
         v->reported_reuse = v->reported_reuse || a[i].reported_reuse;
     }
@@ -448,8 +457,7 @@ static void apply_take(Own *o, HgNode *node) {
         bool have = false;
         for (int i = 0; i < v->npartial; i++)
             if (strcmp(v->partial[i], field) == 0) have = true;
-        if (!have && v->npartial < 8)
-            snprintf(v->partial[v->npartial++], 128, "%s", field);
+        if (!have) var_partial_add(o, v, field);
     } else {
         v->state = 1;
     }

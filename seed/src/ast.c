@@ -6,7 +6,6 @@ HgNode *hg_node_new(HgArena *a, HgNodeKind kind, HgSpan span) {
     return n;
 }
 void hg_node_add(HgNode *parent, HgNode *kid) { if (kid) hg_vec_push(&parent->kids, kid); }
-HgNode *hg_node_kid(HgNode *n, size_t i) { return i < n->kids.len ? n->kids.items[i] : NULL; }
 
 const char *hg_node_kind_name(HgNodeKind k) {
     static const char *names[] = {

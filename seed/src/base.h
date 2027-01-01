@@ -11,6 +11,7 @@ typedef struct HgArena HgArena;
 HgArena *hg_arena_new(void);
 void hg_arena_free(HgArena *a);
 void *hg_arena_alloc(HgArena *a, size_t n);          /* zeroed, 16-aligned */
+void *hg_arena_alloc_raw(HgArena *a, size_t n);      /* uninitialized, 16-aligned */
 char *hg_arena_strndup(HgArena *a, const char *s, size_t n);
 char *hg_arena_strdup(HgArena *a, const char *s);
 
