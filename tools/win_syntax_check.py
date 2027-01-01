@@ -40,6 +40,10 @@ typedef DWORD (WINAPI *LPTHREAD_START_ROUTINE)(LPVOID);
 HANDLE CreateThread(void *, size_t, LPTHREAD_START_ROUTINE, LPVOID, DWORD, DWORD *);
 DWORD WaitForSingleObject(HANDLE, DWORD);
 BOOL CloseHandle(HANDLE);
+typedef union { long long QuadPart; } LARGE_INTEGER;
+BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
+BOOL QueryPerformanceCounter(LARGE_INTEGER *);
+void Sleep(DWORD);
 #endif
 """
 

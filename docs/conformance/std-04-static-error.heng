@@ -1,0 +1,7 @@
+// case: check-error
+// spec: §5.9
+// expect: diagnostic: E0402
+// s0: yes
+import std.io;
+static XS: List<i64> = [1, 2];
+fn main() !io !alloc { io.println("{XS.len()}"); }

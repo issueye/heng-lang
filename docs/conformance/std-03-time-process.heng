@@ -1,0 +1,13 @@
+// case: run
+// spec: §12.3
+// expect: stdout: true 0
+// s0: yes
+import std.io;
+import std.time;
+import std.process;
+fn main() !io !alloc !time {
+    let t0 = time.now();
+    time.sleep(Duration.millis(2));
+    let out = process.run("true", []).unwrap();
+    io.println("{t0.elapsed().as_millis() >= 2} {out.status}");
+}

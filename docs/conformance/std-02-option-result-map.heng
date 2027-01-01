@@ -1,0 +1,10 @@
+// case: run
+// spec: §12.3
+// expect: stdout: 42 22
+// s0: yes
+import std.io;
+fn main() !io !alloc {
+    let a: Option<i64> = Some(21);
+    let c: Result<i64, String> = Ok(21);
+    io.println("{a.map(|x| x * 2).unwrap()} {c.map(|x| x + 1).unwrap()}");
+}

@@ -526,19 +526,46 @@ void *hg_list_get_opt(HgList list, size_t i) {
     return i < list.len ? list.items[i] : NULL;
 }
 size_t hg_list_len(HgList list) { return list.len; }
+void hg_list_remove_at(HgList *l, size_t i) {
+    hg_list_ensure_unique(l);
+    HgListBuf *b = l->buf;
+    if (!b || i >= b->len) return;
+    free(b->items[i]);
+    memmove(&b->items[i], &b->items[i + 1], (b->len - i - 1) * sizeof(void *));
+    b->len--;
+    *l = list_wrap(b);
+}
 bool hg_list_is_empty(HgList list) { return list.len == 0; }
-HgList hg_chars_collect(HgString chars) {
+HgChars hg_chars_new(HgString s) { HgChars c = { s, 0 }; return c; }
+HgChars hg_chars_clone(HgChars c) {
+    c.s = hg_string_clone(c.s);
+    return c;
+}
+void hg_chars_drop(HgChars c) { hg_string_drop(c.s); }
+bool hg_chars_next(HgChars *c, int32_t *out) {
+    if (c->pos >= c->s.len) return false;
+    size_t adv = 0;
+    int32_t cp = hg_utf8_decode(c->s.data + c->pos, c->s.len - c->pos, &adv);
+    if (adv == 0) { c->pos = c->s.len; return false; }
+    c->pos += adv;
+    *out = cp;
+    return true;
+}
+size_t hg_chars_len(HgChars c) { return c.pos < c.s.len ? c.s.len - c.pos : 0; }
+HgList hg_chars_collect(HgChars chars) {
     HgList out = hg_list_new_typed(sizeof(int32_t), NULL, NULL);
-    size_t i = 0;
-    while (i < chars.len) {
+    size_t i = chars.pos;
+    while (i < chars.s.len) {
         size_t adv = 0;
-        int32_t cp = hg_utf8_decode(chars.data + i, chars.len - i, &adv);
+        int32_t cp = hg_utf8_decode(chars.s.data + i, chars.s.len - i, &adv);
         if (adv == 0) break;
         hg_list_push_copy(&out, &cp, sizeof cp);
         i += adv;
     }
     return out;
 }
+void hg_elem_clone_chars(void *elem) { *(HgChars *)elem = hg_chars_clone(*(HgChars *)elem); }
+void hg_elem_drop_chars(void *elem) { hg_chars_drop(*(HgChars *)elem); }
 struct HgSpanOwner {
     _Atomic size_t rc;
     int is_list; /* 1: list, 0: string/bytes */
@@ -555,13 +582,13 @@ HgSpan hg_list_span(HgList list) {
        Retains the COW buffer: source mutation copies (snapshot, S5 A2). */
     HgList keep = hg_list_clone(list);
     HgSpan s = { keep.items, keep.len, sizeof(void *),
-                 span_owner_new(1, keep, (HgString){0}) };
+                 span_owner_new(1, keep, (HgString){0}), 1 };
     return s;
 }
 HgSpan hg_string_span(HgString s) {
     HgString keep = hg_string_clone(s);
     HgSpan sp = { keep.data, keep.len, 1,
-                  span_owner_new(0, (HgList){0}, keep) };
+                  span_owner_new(0, (HgList){0}, keep), 0 };
     return sp;
 }
 HgSpan hg_span_clone(HgSpan span) {
@@ -577,17 +604,20 @@ void hg_span_drop(HgSpan span) {
 }
 void *hg_span_get_at(HgSpan span, size_t i, const char *file, int line, int col) {
     if (i >= span.len) hg_panic_at(file, line, col, "index out of bounds");
+    if (span.boxed) return ((void **)span.data)[i];
     return (char *)span.data + i * span.elem_size;
 }
 void *hg_span_get_opt(HgSpan span, size_t i) {
-    return i < span.len ? (char *)span.data + i * span.elem_size : NULL;
+    if (i >= span.len) return NULL;
+    if (span.boxed) return ((void **)span.data)[i];
+    return (char *)span.data + i * span.elem_size;
 }
 HgSpan hg_span_slice(HgSpan span, size_t start, size_t end,
                      const char *file, int line, int col) {
     if (start > end || end > span.len)
         hg_panic_at(file, line, col, "slice out of bounds");
     HgSpan s = { (char *)span.data + start * span.elem_size, end - start,
-                 span.elem_size, span.owner };
+                 span.elem_size, span.owner, span.boxed };
     if (s.owner) atomic_fetch_add_explicit(&s.owner->rc, 1, memory_order_seq_cst);
     return s;
 }
@@ -2069,6 +2099,7 @@ void *hg_mem_alloc(size_t count, size_t elem_size, const char *file, int line, i
 void hg_mem_free(void *p) { free(p); }
 void *hg_list_get_unchecked(HgList list, size_t i) { return list.items[i]; }
 void *hg_span_get_unchecked(HgSpan span, size_t i) {
+    if (span.boxed) return ((void **)span.data)[i];
     return (char *)span.data + i * span.elem_size;
 }
 bool hg_cstring_from_string(HgString s, HgString *out) {
@@ -2123,4 +2154,144 @@ void hg_ffi_panic_abort(void) {
         fprintf(stderr, "heng: panic across FFI boundary, aborting\n");
     fflush(stderr);
     abort();
+}
+
+/* ---------------- std.time / std.process (SPEC §12.3) ---------------- */
+static int g_argc;
+static char **g_argv;
+void hg_rt_set_args(int argc, char **argv) { g_argc = argc; g_argv = argv; }
+
+#if defined(_WIN32)
+#include <windows.h>
+int64_t hg_rt_time_now_ns(void) {
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (int64_t)((now.QuadPart / freq.QuadPart) * 1000000000LL +
+                     (now.QuadPart % freq.QuadPart) * 1000000000LL / freq.QuadPart);
+}
+void hg_rt_time_sleep_ns(uint64_t ns) {
+    Sleep((DWORD)((ns + 999999) / 1000000));
+}
+#else
+#include <time.h>
+int64_t hg_rt_time_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+void hg_rt_time_sleep_ns(uint64_t ns) {
+    struct timespec req = { (time_t)(ns / 1000000000ULL),
+                            (long)(ns % 1000000000ULL) };
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) { }
+}
+#endif
+
+HgList hg_rt_process_args(void) {
+    HgList out = hg_list_new_typed(sizeof(HgString),
+                                   hg_elem_clone_string, hg_elem_drop_string);
+    for (int i = 0; i < g_argc; i++) {
+        HgString s = hg_string_from_cstr(g_argv[i] ? g_argv[i] : "");
+        hg_list_push_copy(&out, &s, sizeof s);
+    }
+    return out;
+}
+void hg_rt_process_exit(int64_t code) {
+    fflush(stdout);
+    fflush(stderr);
+    exit((int)code);
+}
+
+#if defined(_WIN32)
+/* CreateProcess pipe capture not yet implemented (docs/WINDOWS.md);
+   fail as io.Error instead of silently misbehaving. */
+bool hg_rt_process_run(HgString cmd, HgList args, int64_t *out_status,
+                       HgString *out_stdout, HgString *out_stderr,
+                       HgString *err_msg, int64_t *err_code) {
+    (void)cmd; (void)args; (void)out_status; (void)out_stdout; (void)out_stderr;
+    *err_code = 0;
+    *err_msg = hg_string_from_cstr("process.run not yet implemented on Windows");
+    return false;
+}
+#else
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <poll.h>
+bool hg_rt_process_run(HgString cmd, HgList args, int64_t *out_status,
+                       HgString *out_stdout, HgString *out_stderr,
+                       HgString *err_msg, int64_t *err_code) {
+    size_t nargs = hg_list_len(args);
+    char **argv = xmalloc((nargs + 2) * sizeof(char *));
+    argv[0] = cmd.data;
+    for (size_t i = 0; i < nargs; i++)
+        argv[i + 1] = ((HgString *)hg_list_get(args, i))->data;
+    argv[nargs + 1] = NULL;
+    int out_pipe[2], err_pipe[2];
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        free(argv);
+        return set_err(err_msg, err_code);
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        free(argv);
+        return set_err(err_msg, err_code);
+    }
+    if (pid == 0) {
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        execvp(cmd.data, argv);
+        _exit(127);
+    }
+    free(argv);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    HgString so = hg_string_new(), se = hg_string_new();
+    struct pollfd fds[2] = { { out_pipe[0], POLLIN, 0 },
+                             { err_pipe[0], POLLIN, 0 } };
+    int open_fds = 2;
+    while (open_fds > 0) {
+        if (poll(fds, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (fds[i].fd < 0) continue;
+            if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                char chunk[4096];
+                ssize_t n = read(fds[i].fd, chunk, sizeof chunk);
+                if (n > 0) {
+                    hg_string_push_str(i == 0 ? &so : &se,
+                                       (HgString){ chunk, (size_t)n, NULL });
+                } else {
+                    close(fds[i].fd);
+                    fds[i].fd = -1;
+                    open_fds--;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 2; i++)
+        if (fds[i].fd >= 0) close(fds[i].fd);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
+    if (WIFEXITED(status)) *out_status = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) *out_status = 128 + WTERMSIG(status);
+    else *out_status = 1;
+    *out_stdout = so;
+    *out_stderr = se;
+    return true;
+}
+#endif
+
+void *hg_static_get(void **slot, void *(*init)(void)) {
+    static HgMutex mu = HG_MUTEX_INIT;
+    hg_os_mutex_lock(&mu);
+    if (!*slot) *slot = init();
+    void *v = *slot;
+    hg_os_mutex_unlock(&mu);
+    return v;
 }

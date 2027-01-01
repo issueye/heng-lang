@@ -1,0 +1,27 @@
+// std.process — Heng 源码层（SPEC §12.3 冻结面），运行时原语为 __rt_* 内置函数。
+// Output 字段名为 status/out/err（stdout/stderr 不是冻结字段名，见 STD-AUDIT）。
+import std.io;
+
+struct Output { status: i64, out: String, err: String }
+
+fn process_args() -> List<String> !alloc {
+    __rt_process_args()
+}
+
+fn process_exit(code: i64) -> ! {
+    __rt_process_exit(code);
+    unreachable()
+}
+
+fn process_run(cmd: String, args: List<String>) -> Result<Output, io.Error> !io !alloc {
+    var status: i64 = 0;
+    var out = "";
+    var err = "";
+    var msg = "";
+    var code: i64 = 0;
+    if __rt_process_run(cmd, args, status, out, err, msg, code) {
+        Ok(Output { status: status, out: out, err: err })
+    } else {
+        Err(io.Error { message: msg, code: code })
+    }
+}

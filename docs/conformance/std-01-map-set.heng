@@ -1,0 +1,14 @@
+// case: run
+// spec: §12.3
+// expect: stdout: x y true 1
+// s0: yes
+import std.io;
+fn main() !io !alloc {
+    var m: Map<i64, String> = Map.new();
+    m.insert(1, "x");
+    var n = m;
+    n.insert(1, "y");
+    var st: Set<i64> = Set.new();
+    st.insert(3);
+    io.println("{m.get(1).unwrap()} {n.get(1).unwrap()} {st.contains(3)} {st.len()}");
+}

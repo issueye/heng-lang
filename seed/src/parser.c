@@ -380,6 +380,20 @@ static HgNode *parse_impl(Parser *p, int flags) {
         if (!doc) doc = collect_doc(p);
         int mf = 0;
         if (eat_kw(p, "pub")) mf |= HG_FLAG_PUB;
+        if (is_kw(p, "type")) {
+            /* associated type binding: type Item = i64; */
+            advance(p);
+            HgNode *a = node(p, ND_TYPE_ALIAS, cur(p)->span);
+            a->name = dup(p, advance(p)->text);
+            expect_punct(p, "=");
+            hg_node_add(a, parse_type(p));
+            eat_punct(p, ";");
+            a->doc = doc;
+            for (size_t i = 0; i < attrs.len; i++) hg_node_add(a, attrs.items[i]);
+            hg_vec_free(&attrs);
+            hg_node_add(n, a);
+            continue;
+        }
         HgNode *m = parse_fn(p, mf);
         m->doc = doc;
         for (size_t i = 0; i < attrs.len; i++) hg_node_add(m, attrs.items[i]);

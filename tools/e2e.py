@@ -1146,6 +1146,106 @@ pub extern "C" fn boom() -> i32 pure { panic("boom"); }
               f"rc={p.returncode} out={p.stdout!r}")
 
 
+
+    # M1收口批3: std §12.3 冻结面
+    expect_run("std span get/index", """
+import std.io;
+fn main() !io !alloc {
+    let xs = [10, 20, 30];
+    let sp = xs.span();
+    io.println("{sp.len()} {sp.get(1).unwrap()} {sp[2]} {"hi".span()[0]}");
+}
+""", "3 20 30 104\n")
+    expect_run("std map/set new+ops+COW", """
+import std.io;
+fn main() !io !alloc {
+    var m: Map<i64, String> = Map.new();
+    m.insert(1, "x");
+    var n = m;
+    n.insert(1, "y");
+    var st: Set<i64> = Set.new();
+    st.insert(3); st.insert(3);
+    io.println("{m.get(1).unwrap()} {n.get(1).unwrap()} {m:?} {st.contains(3)} {st.len()} {st.remove(3)} {st.is_empty()}");
+}
+""", 'x y {1: "x"} true 1 true true\n')
+    expect_run("std option/result map", """
+import std.io;
+fn main() !io !alloc {
+    let a: Option<i64> = Some(21);
+    let b: Option<i64> = None;
+    let c: Result<i64, String> = Ok(21);
+    let d: Result<i64, String> = Err("bad");
+    io.println("{a.map(|x| x * 2).unwrap()} {b.map(|x| x * 2).is_some()} {c.map(|x| x + 1).unwrap()} {d.map(|x| x + 1):?}");
+}
+""", '42 false 22 Err("bad")\n')
+    expect_run("std chars next/collect/for", """
+import std.io;
+fn main() !io !alloc {
+    var it = "aé衡b".chars();
+    let first = it.next().unwrap();
+    let rest = it.collect();
+    io.println("{first} {rest.len()} {rest[0]} {rest[2]}");
+    for c in "xy".chars() { io.println("{c}"); }
+}
+""", "a 3 é b\nx\ny\n")
+    expect_run("std time/process", """
+import std.io;
+import std.time;
+import std.process;
+fn main() !io !alloc !time {
+    let t0 = time.now();
+    time.sleep(Duration.millis(5));
+    io.println("{t0.elapsed().as_millis() >= 5} {Duration.secs(18446744073709551615).as_nanos()}");
+    let out = process.run("echo", ["hello", "heng"]).unwrap();
+    io.println("{out.status} {out.out} {process.args().len() >= 1}");
+}
+""", "true 18446744073709551615\n0 hello heng\n true\n")
+    expect_run("std const/static", """
+import std.io;
+import std.task;
+const N: i64 = 40 + 2;
+static A: AtomicI64 = AtomicI64.new(5);
+static LOCK: Mutex<i64> = Mutex.new(10);
+fn main() !io !alloc {
+    task.scope(|s| { s.spawn(|| { A.fetch_add(10); LOCK.with_lock(|mut g| { g = g + 1; }); }); });
+    io.println("{N} {A.load()} {LOCK.with_lock(|g| g)}");
+}
+""", "42 15 11\n")
+    expect_check_error("std static list E0402", """
+import std.io;
+static XS: List<i64> = [1, 2];
+fn main() !io !alloc { io.println("{XS.len()}"); }
+""", "E0402")
+    expect_run("std display/error/iterator", """
+import std.io;
+struct MyErr { msg: String }
+impl Display for MyErr { fn fmt(self, mut f: Formatter) -> Result<(), FmtError> { f.write_str(self.msg); Ok(()) } }
+impl Error for MyErr { fn source(self) -> Option<dyn Error> { None } }
+struct Counter { n: i64 }
+impl Iterator for Counter {
+    type Item = i64;
+    fn next(mut self) -> Option<i64> {
+        if self.n >= 3 { None } else { let v = self.n; self.n = self.n + 1; Some(v) }
+    }
+}
+fn main() !io !alloc {
+    let e = MyErr { msg: "boom" };
+    var c = Counter { n: 0 };
+    io.println("{e} {e.source().is_some()} {c.collect():?}");
+    var c2 = Counter { n: 0 };
+    for x in c2 { io.println("{x}"); }
+}
+""", "boom false [0, 1, 2]\n0\n1\n2\n")
+    # process.exit: separate process, exit code 3
+    with tempfile.TemporaryDirectory() as cwd:
+        rc, out, err = run_src("""
+import std.io;
+import std.process;
+fn main() !io !alloc { io.println("before"); process.exit(3); }
+""", cwd)
+        check("std process.exit code", rc == 3 and out == "before\n",
+              f"rc={rc} out={out!r} err={err[:200]!r}")
+
     if failures:
         print(f"e2e: {len(failures)} failed: {failures}")
         return 1

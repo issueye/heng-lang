@@ -42,13 +42,15 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
     hg_diags_init(diags, arena, src);
     diags->main_file = o->file;
     HgNode *mod = hg_parse(arena, o->file, src, len, diags);
-    /* S3 std layer: lib/std Heng wrappers merged when std.io/std.fs imported
-       (full module compilation lands in S8; API surface is SPEC §12.3). */
+    /* S3 std layer: lib/std Heng wrappers merged when a std module with
+       a Heng layer is imported (io/fs/time/process; SPEC §12.3). */
     bool want_std = false;
     for (size_t i = 0; i < mod->kids.len; i++) {
         HgNode *item = hg_node_kid(mod, i);
         if (item->kind == ND_IMPORT && item->name &&
-            (strcmp(item->name, "std.io") == 0 || strcmp(item->name, "std.fs") == 0))
+            (strcmp(item->name, "std.io") == 0 || strcmp(item->name, "std.fs") == 0 ||
+             strcmp(item->name, "std.time") == 0 ||
+             strcmp(item->name, "std.process") == 0))
             want_std = true;
     }
     if (want_std && !hg_diags_has_errors(diags)) {
@@ -65,7 +67,7 @@ static HgNode *compile_front(HgArena *arena, Opts *o, HgDiags *diags, char **src
             hg_diag_add(diags, "E0901", mod->span,
                         "找不到 std 源码层 lib/std（设置 HENG_LIB_DIR）");
         } else {
-            const char *names[] = { "fs.heng", "io.heng", NULL };
+            const char *names[] = { "fs.heng", "io.heng", "time.heng", "process.heng", NULL };
             HgVec merged = {0};
             for (int i = 0; names[i]; i++) {
                 char path[1024];

@@ -49,7 +49,10 @@ typedef struct { void **items; size_t len; size_t cap; HgListBuf *buf; } HgList;
    clone retains the owner, drop releases it. owner may be NULL for
    empty/static spans. */
 typedef struct HgSpanOwner HgSpanOwner;
-typedef struct { void *data; size_t len; size_t elem_size; HgSpanOwner *owner; } HgSpan;
+/* boxed=1: data is void** of boxed elements (List span); element access
+   returns items[i] itself, not &items[i]. boxed=0: contiguous bytes
+   (String/Bytes span), access returns data + i*elem_size. */
+typedef struct { void *data; size_t len; size_t elem_size; HgSpanOwner *owner; int boxed; } HgSpan;
 
 /* ---- panic + unwinding ----
    Generated functions push a frame; hg_panic_* longjmps to the innermost
@@ -111,8 +114,17 @@ int32_t hg_utf8_decode(const char *data, size_t len, size_t *advance); /* -1 at 
 bool hg_char_is_digit(int32_t cp);
 bool hg_char_is_alphabetic(int32_t cp);
 int64_t hg_char_to_digit_at(int32_t cp, const char *file, int line, int col);
-/* Chars.collect() -> List<char> (S8): borrows the Chars string header. */
-HgList hg_chars_collect(HgString chars);
+/* Chars: owning UTF-8 iterator state (SPEC §12.3 Iterator::next).
+   pos is a byte offset into s; clone retains s and copies pos. */
+typedef struct { HgString s; size_t pos; } HgChars;
+HgChars hg_chars_new(HgString s);            /* takes ownership of s */
+HgChars hg_chars_clone(HgChars c);
+void hg_chars_drop(HgChars c);
+bool hg_chars_next(HgChars *c, int32_t *out); /* false at end */
+size_t hg_chars_len(HgChars c);               /* remaining bytes */
+HgList hg_chars_collect(HgChars chars);       /* remaining chars; borrows */
+void hg_elem_clone_chars(void *elem);
+void hg_elem_drop_chars(void *elem);
 
 /* ---- List (COW) ---- */
 HgList hg_list_new(void);
@@ -125,6 +137,7 @@ void *hg_list_get(HgList list, size_t i);      /* panics on OOB (no location) */
 void *hg_list_get_at(HgList list, size_t i, const char *file, int line, int col);
 void *hg_list_get_opt(HgList list, size_t i);  /* NULL on OOB */
 size_t hg_list_len(HgList list);
+void hg_list_remove_at(HgList *l, size_t i); /* frees slot, no elem drop */
 bool hg_list_is_empty(HgList list);
 HgSpan hg_list_span(HgList list);
 HgSpan hg_string_span(HgString s);             /* Span<u8> over bytes */
@@ -444,3 +457,16 @@ void hg_elem_clone_cbox(void *elem);
 void hg_elem_drop_cbox(void *elem);
 /* Panic must not unwind across FFI: print captured panic and abort. */
 void hg_ffi_panic_abort(void);
+
+/* ---- std.time / std.process intrinsics (SPEC §12.3) ---- */
+void hg_rt_set_args(int argc, char **argv); /* generated main entry */
+int64_t hg_rt_time_now_ns(void);            /* monotonic clock, ns */
+void hg_rt_time_sleep_ns(uint64_t ns);
+HgList hg_rt_process_args(void);            /* List<String>, argv[0] first */
+void hg_rt_process_exit(int64_t code);      /* flushes stdio, exits */
+bool hg_rt_process_run(HgString cmd, HgList args, int64_t *out_status,
+                       HgString *out_stdout, HgString *out_stderr,
+                       HgString *err_msg, int64_t *err_code);
+/* static Mutex/RwLock/Atomic/SyncShared lazy init (SPEC §5.9):
+   thread-safe once; init returns the handle stored in *slot. */
+void *hg_static_get(void **slot, void *(*init)(void));

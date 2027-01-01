@@ -43,7 +43,11 @@
    POSIX shell 引号拼 C 编译命令。在 Windows 上运行 `heng` 本身需要
    MinGW/MSYS 环境或一轮宿主移植（临时文件、进程退出码、引号规则、
    `.exe` 后缀）；本批只做运行时垫片，未冒充完整 Windows 工具链。
-3. 路径编码：运行时文件 API 传 `char*` 路径，Windows 下为 ANSI 代码页
+3. `process.run` Windows 未实现（批 3）：返回 io.Error
+   "process.run not yet implemented on Windows"；需 CreateProcess +
+   管道重定向一轮。`time.now/sleep`、`process.args/exit` 已有 Win32
+   分支（QueryPerformanceCounter/Sleep），同属未真机验证。
+4. 路径编码：运行时文件 API 传 `char*` 路径，Windows 下为 ANSI 代码页
    语义，UTF-8 路径未做宽字符转换。
 
 ## 真机验收清单（拿到 Windows + MinGW 后）

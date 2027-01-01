@@ -486,11 +486,14 @@ mod fs { struct File; impl File { fn open(path: String) -> Result<File, io.Error
          fn read_to_string(path: String) -> Result<String, io.Error> !io !alloc; fn write_string(path: String, data: String) -> Result<(), io.Error> !io }
 mod task { fn spawn<T: Send>(take f: fn() -> T) -> JoinHandle<T> !alloc; fn scope<T>(f: fn(Scope) -> T) -> T !alloc }
 mod chan { struct Sender<T>; struct Receiver<T>; fn bounded<T>(cap: usize) -> (Sender<T>, Receiver<T>) !alloc }
-mod sync { struct Mutex<T>; impl<T> Mutex<T> { fn new(take v: T) -> Mutex<T> !alloc; fn with_lock<U>(self, f: fn(mut T) -> U) -> U } }
-mod time { struct Instant; fn now() -> Instant !time; fn sleep(d: Duration) !time }
-mod process { fn args() -> List<String> !alloc; fn exit(code: i32) -> !; fn run(cmd: String, args: List<String>) -> Result<Output, io.Error> !io !alloc }
+mod sync { /* 全面见 §9.3：Mutex.new/with_lock/lock 守卫、RwLock.new/with_read/with_write/read/write 守卫、AtomicI64/U64/Bool（seq_cst，无 Ordering 参数） */ }
+mod time { struct Instant; struct Duration; fn now() -> Instant !time; fn sleep(d: Duration) !time }
+       impl Instant { fn elapsed(self) -> Duration !time }
+       impl Duration { fn nanos/micros/millis/secs(n: u64) -> Duration; fn as_nanos/as_micros/as_millis/as_secs(self) -> u64 }  // 构造器饱和截断
+mod process { struct Output { status: i64, out: String, err: String }
+              fn args() -> List<String> !alloc; fn exit(code: i64) -> !; fn run(cmd: String, args: List<String>) -> Result<Output, io.Error> !io !alloc }
 ```
-注：上表 `mod` 为文档分组简写，非语言语法（模块即文件，§10.1）。`char` 方法：`is_digit/is_alphabetic/to_digit`（core）；`Iterator.collect() -> List<Item>`（alloc）。`Channel.bounded<T>(cap)` 为 `std.chan` 的预导入别名形式（`Channel` 为模块别名），与 `chan.bounded` 等价。
+注：上表 `mod` 为文档分组简写，非语言语法（模块即文件，§10.1）。`char` 方法：`is_digit/is_alphabetic/to_digit`（core；`to_digit()` 无 radix、返回 `i64`、非数字 panic）；`Iterator.collect() -> List<Item>`（alloc；impl 内 `type Item = T;` 绑定）。`Channel.bounded<T>(cap)` 为 `std.chan` 的预导入别名形式（`Channel` 为模块别名），与 `chan.bounded` 等价。实现状态逐签名审计见 [STD-AUDIT.md](STD-AUDIT.md)：Map/Set v0.1 为插入序线性 Eq 扫描（Eq/Debug 顺序敏感、Hash 不强制）；`List/Map/Set.new()` 元素类型须期望标注；`Chars.len` 为剩余字节数；`process.run` Windows 未实现返回 io.Error。
 
 ### §12.4 诊断格式
 人类格式三要素：是什么（错误码+一句话）、为什么（ span 标注+说明）、怎么改（一键修复片段）。示例：

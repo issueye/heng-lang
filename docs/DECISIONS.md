@@ -125,3 +125,21 @@ M0 冻结时发现并已按定版决策修正的不一致（SPEC 为准）：
 | Ordering | 不暴露参数：`Ordering` 名已被比较结果枚举（Less/Equal/Greater）占用且在 prelude；全部 seq_cst，弱序走 FFI。§9.3「Ordering 参数可选」据此收窄，§12.3 同步 |
 | 守卫语义 | 非 Send/Sync/Clone 资源（E0406 跨任务/channel）；引用计数句柄，最后一份析构恰好解锁一次，故可进 struct/List/Option/同任务闭包，panic 清理亦解锁 |
 | 附带修复 | ① codegen 生成的 `hg_hash_u64` 与 runtime 同名冲突（用 u64 即 C 编译失败），改用 runtime splitmix 版；② setjmp/longjmp 后 panic 清理引用非 volatile 临时量在 -O2 下值不确定（持锁 panic 后复用死锁），hoisted 绑定与临时量改 volatile |
+
+## 12. std 冻结面补齐定版（2027-01-01，M1 收口批 3）
+
+- Map/Set 表示为插入序列表线性 Eq 扫描，不引入哈希表：v0.1 语义
+  先行，Hash 约束不强制；Eq/Debug 插入序敏感已写入 SPEC §12.3 注。
+  哈希实现留 M2 性能轮，届时须保持插入序迭代。
+- `List/Map/Set.new()` 不做跨语句反向推断，元素类型来自期望标注；
+  无标注保持 `<?>` 并在审计文档明示，避免引入全局推断。
+- `process.Output` 字段名 `out/err`（避 C `stdout/stderr` 宏），
+  `status: i64`（信号 128+signal、exec 失败 127）；`process.exit`
+  参数 `i64` 与语言整数默认一致（SPEC 原 `i32` 修订）。
+- Duration 构造器饱和截断而非 panic：时长构造是配置面，截断比
+  崩溃更符合 sleep/超时语义。
+- const 内联、static 同步句柄惰性 once（§5.9 落地）；static 非
+  标量/String/同步句柄 E0402。`const fn` 常量求值与 E0208 编译期
+  溢出检查明示未做（STD-AUDIT）。
+- 用户 Display/Error/Iterator 全接线（插值分发、source、next/
+  collect/for）；泛型/dyn Iterator 的 `Self.Item` 投影明示缺口。

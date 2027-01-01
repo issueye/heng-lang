@@ -17,9 +17,9 @@
 - `check-error`：`heng check` 报错，首个错误码与 expect 一致（诊断快照 M1 起入仓比对）。
 - `autofix`：编译运行成功且 `--report-autofix` 含 expect 的插入类别与成本档；严格模式下档②用例应转报错（三件套，SPEC §14）。
 - `test`：`heng test` 运行，退出码 0 且 stdout 含 expect 子串。
-- `s0: yes` 为 stage0 验收集（S0-SUBSET §5）；本批 48 例全为 S0 内。
+- `s0: yes` 为 stage0 验收集（S0-SUBSET §5）；本批 52 例全为 S0 内。
 
-## 覆盖分布（本批 48 例）
+## 覆盖分布（本批 52 例）
 | 组 | 数量 | 覆盖 |
 |---|---|---|
 | `syn-*` | 8 | 词法、注释、字面量、保留字、语法反例（§2–§3） |
@@ -30,6 +30,7 @@
 | `conc-*` | 5 | channel 正常、非 Send 报错、RwLock/Atomic、守卫非 Send、Atomic 溢出（§6.8/§9） |
 | `unsafe-*` / `ffi-*` / `panic-*` | 10 | unsafe 边界、extern 调用、裸指针、repr(C)、pub extern、溢出/越界 panic（§11–§12） |
 | `test-*` | 1 | test 声明运行（§13） |
+| `std-*` | 4 | Map/Set、Option/Result.map、time/process、static E0402（§12.3/§5.9） |
 
 ## 扩展规则
 新特性必须带用例（DECISIONS §7）；自动化解每场景补齐三件套（通过+报告快照+严格报错）后才算覆盖完成——本批 fix-* 为通过件，报告快照与严格件在 M1 S5/S6 步补齐。诊断快照文件命名 `<case>.diag.json`，与用例同目录。
