@@ -19,7 +19,7 @@
 | M3-a fixpoint ✅ | stage1 自编译 hengc2/hengc3 字节一致（发布后端转译 C、确定性构建） | 已验收：`make fixpoint`（tools/fixpoint.py）生成 C 与两代二进制逐字节一致，conformance 在 hengc2 下全过；确定性审计与未验证边界见 docs/FIXPOINT.md |
 | M3-b 快速后端 ✅ | QBE 式 SSA 直出机器码 x86-64/aarch64 + 增量链接；双后端 conformance 双跑（2027-01-01 完成，批1–6；aarch64 交叉链接为限、未运行，见 docs/FAST-BACKEND.md） | 已验收：`make dual-run` examples+conformance 全一致；开发冷编译 mixed 5,005 行 ≈108,845 行/秒达 §13 量级，增量改一函数 49ms（docs/BENCH.md） |
 | M3-c 工具链 ✅ | `heng` 全子命令（fmt/lint/doc/pkg/explain/new/bindgen/lsp + check --watch）、LSP、包管理（§10.2）、bindgen 完整（2027-01-01 完成，批1–6；seed 先行、stage1 滞后一版，见 docs/TOOLCHAIN.md） | 已验收：子命令 e2e 全过（lint/doc/pkg/bindgen/lsp/explain/new/watch）；LSP 诊断/跳转/hover/符号 e2e；四门禁 test/SAN/conformance/dual-run 绿 |
-| 1.0 前 ✅（本地完成，未发布） | conformance 全集 92 例（§14：A1–A10 三件套+覆盖门、双跑 97 过/3 例 c-only 明示跳过）、三平台 CI 配置、语言手册/API、发布打包脚本与版本策略（2027-01-01 五批本地提交；许可证/tcc 未决、CI 未实跑、Windows 真机未验，见 RELEASE.md §5） | §14 除 dual c-only 3 例外满足；正式发布待许可证/tcc 拍板 |
+| 1.0 前 ✅（本地完成，未发布） | conformance 全集 92 例（§14：A1–A10 三件套+覆盖门、双跑 97 过/3 例 c-only 明示跳过）、三平台 CI 配置、语言手册/API、发布打包脚本与版本策略（2027-01-01 五批本地提交；许可证 Apache-2.0/tcc 不随包已拍板并落地（DECISIONS §15）、CI 未实跑、Windows 真机未验，见 RELEASE.md §5） | §14 除 dual c-only 3 例外满足；正式发布待 §5 其余前置 |
 
 ## 每阶段纪律
 
@@ -41,8 +41,10 @@
 
 ## 未决取舍（需用户拍板才停，其余按规范推进）
 
-- 许可证：仓库无许可证文件，发布/公开前必须由用户选定（不自行添加）。
-- tcc 随工具链分发 vs 探测系统 cc（M1-PLAN §6）。
+- ~~许可证~~ 已决（2027-01-01）：Apache-2.0，LICENSE 入仓入包
+  （DECISIONS §15）。
+- ~~tcc 随工具链分发 vs 探测系统 cc~~ 已决（2027-01-01）：
+  不随包分发，探测系统 cc（$CC → cc/gcc/clang，DECISIONS §15）。
 - Map 哈希选型、环收集器配置名（fmt 细则已 M1 收口定版，DECISIONS §13）。
 - bindgen 路线：libclang 可选 vs 内置头文件子集解析（M2 定）。
 - 目标 libc 头文件子集策略（M2 定，范围封顶）。

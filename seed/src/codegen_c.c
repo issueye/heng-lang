@@ -7128,6 +7128,49 @@ static char *shell_quote(const char *path) {
     *w = 0;
     return out;
 }
+/* System C compiler selection (DECISIONS §15): no bundled tcc.
+   $CC wins verbatim (may carry arguments, e.g. "ccache gcc");
+   otherwise probe PATH in cc, gcc, clang order. */
+static bool cc_on_path(const char *name) {
+    const char *path = getenv("PATH");
+    if (!path) return false;
+#if defined(_WIN32)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    const char *p = path;
+    for (;;) {
+        const char *end = strchr(p, sep);
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        char cand[1024];
+        if (len == 0) {
+            snprintf(cand, sizeof cand, "./%s", name);
+        } else {
+            if (len + strlen(name) + 2 > sizeof cand) {
+                if (!end) return false;
+                p = end + 1;
+                continue;
+            }
+            snprintf(cand, sizeof cand, "%.*s/%s", (int)len, p, name);
+        }
+        if (access(cand, X_OK) == 0) return true;
+#if defined(_WIN32)
+        strncat(cand, ".exe", sizeof cand - strlen(cand) - 1);
+        if (access(cand, X_OK) == 0) return true;
+#endif
+        if (!end) return false;
+        p = end + 1;
+    }
+}
+static const char *detect_cc(void) {
+    const char *cc = getenv("CC");
+    if (cc && *cc) return cc;
+    static const char *names[] = { "cc", "gcc", "clang" };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (cc_on_path(names[i])) return names[i];
+    return NULL;
+}
 int hg_build_native_opts(const char *heng_file, const char *c_src, const char *out,
                          bool run, bool lib_mode,
                          const char **link_libs, int n_link_libs) {
@@ -7146,6 +7189,14 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
     }
     if (!found) {
         fprintf(stderr, "heng: runtime not found (set HENG_RUNTIME_DIR)\n");
+        return 2;
+    }
+    const char *cc = detect_cc();
+    if (!cc) {
+        fprintf(stderr,
+                "heng: no system C compiler found (tried cc, gcc, clang "
+                "on PATH; tcc is not bundled). Install a C11 compiler "
+                "(e.g. gcc or clang) or set CC=/path/to/compiler.\n");
         return 2;
     }
     /* Deterministic build (M3-a, docs/FIXPOINT.md): the temp *directory*
@@ -7168,8 +7219,6 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
 
     const char *exe = out;
     if (run || !out) exe = exe_tmpl;
-    const char *cc = getenv("CC");
-    if (!cc) cc = "cc";
     const char *extra = getenv("HENG_CFLAGS");
     if (!extra) extra = "";
     char *q_rt = shell_quote(rt_h_dir);
@@ -7252,7 +7301,10 @@ int hg_build_native_opts(const char *heng_file, const char *c_src, const char *o
     free(q_map_gen); free(q_map_rtc); free(q_map_rt);
     unlink(tmpl);
     if (rc != 0) {
-        fprintf(stderr, "heng: C compiler failed\n");
+        fprintf(stderr,
+                "heng: C compiler failed (CC='%s'); verify it is a "
+                "working C11 compiler or set CC to another one "
+                "(e.g. CC=gcc or CC=clang)\n", cc);
         if (run || !out) unlink(exe_tmpl);
         rmdir(dir);
         return 1;

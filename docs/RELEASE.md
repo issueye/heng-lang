@@ -1,8 +1,8 @@
 # 发布打包与版本策略（pre-1.0）
 
 > 状态：打包脚本可本地构建产物（`tools/package.py`），**尚未发布
-> 任何版本**。正式发布前置条件见 §5，其中许可证与 tcc 分发两项
-> 需用户拍板，本文件不预设结论。
+> 任何版本**。许可证 Apache-2.0、不随包分发 tcc 已拍板
+> （2027-01-01，DECISIONS §15）；其余正式发布前置条件见 §5。
 
 ## 1. 版本号
 
@@ -44,7 +44,7 @@ heng-<version>-<os>-<arch>/
   lib/std/               std 源码层
   seed/runtime/          发布后端运行时源码（生成 C 链接用）
   docs/                  手册/API/SPEC/examples/conformance 等
-  VERSION, README.md, CHANGELOG.md
+  VERSION, README.md, CHANGELOG.md, LICENSE
   MANIFEST.json          版本/平台/git commit/文件清单与 SHA-256
 ```
 
@@ -53,29 +53,29 @@ heng-<version>-<os>-<arch>/
   本身的确定性见 FIXPOINT.md）。
 - 打包脚本只写本地 `dist/`，不上传、不打 tag、不建 Release。
   `dist/` 已入 `.gitignore`。
-- 包内**不含许可证文件**：许可证未选定（§5），脚本在输出中明示
-  警告；选定后把 LICENSE 加入包内清单再发布。
+- 包内含 `LICENSE`（Apache-2.0）；`MANIFEST.json` 的 `license`
+  字段为 `"Apache-2.0"`，`bundled_c_compiler` 为 `null` 并记录
+  系统编译器探测顺序。LICENSE 缺失时脚本拒绝打包。
 
 ## 4. 运行时依赖（发布后端）
 
-发布后端转译 C99 并调用系统 C 编译器（`CC` 环境变量，默认
-`cc`）：用户机器需有 C 编译器才能 `heng build/run` 发布模式；
-快速后端（`--backend=fast`，Linux x86-64）不依赖 C 编译器。
-是否随工具链分发 tcc 以消除该依赖，未决（§5）。
+> 不随工具链分发 tcc（DECISIONS §15）。
+
+发布后端转译 C99 并调用系统 C 编译器：`CC` 环境变量优先
+（可带参数，如 `CC="ccache gcc"`），未设时按 `cc` → `gcc` →
+`clang` 顺序探测 PATH（seed 与 stage1 同口径）。用户机器需有
+C11 编译器才能 `heng build/run` 发布模式；找不到时报错并提示
+安装 gcc/clang 或设置 `CC=/path/to/compiler`。快速后端
+（`--backend=fast`，Linux x86-64）不依赖 C 编译器。
 
 ## 5. 正式发布前置条件（未满足项明示）
 
-1. **许可证**：仓库无许可证文件，须用户选定后添加；未选定前
-   不发布、不对外分发产物。
-2. **tcc 分发 vs 探测系统 cc**：未决（M1-PLAN §6）。选 tcc 须
-   核其许可证与三平台二进制来源；选系统 cc 须在安装文档明示
-   依赖与最低版本。
-3. 商标/域名/组织名核查（DECISIONS D-A.1 未做项）；npm/PyPI
+1. 商标/域名/组织名核查（DECISIONS D-A.1 未做项）；npm/PyPI
    裸名已被占用，分发命名用作用域/前缀名。
-4. 三平台 CI 实跑通过（配置已入仓，未经 GitHub 实跑验证）；
+2. 三平台 CI 实跑通过（配置已入仓，未经 GitHub 实跑验证）；
    Windows 真机验收（WINDOWS.md 清单）。
-5. 产物签名/公证：未做；未签名产物须在发布说明明示。
-6. §14 一致性残余：dual-run 3 例 c-only（dyn/if-let/Iterator
+3. 产物签名/公证：未做；未签名产物须在发布说明明示。
+4. §14 一致性残余：dual-run 3 例 c-only（dyn/if-let/Iterator
    collect）补齐或在发布说明明示快速后端未覆盖面。
 
 ## 6. 发布流程（前置满足后）

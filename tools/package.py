@@ -5,10 +5,10 @@ entries, fixed mtime/uid/gid, gzip mtime 0) plus a .sha256 sidecar
 and an in-package MANIFEST.json (version/platform/git commit/file
 hashes).
 
-The repository has no license file yet (undecided, docs/RELEASE.md
-§5): packaging proceeds for local verification but prints a loud
-warning, and the artifact must not be distributed until a license
-is chosen and added to the package contents.
+Licensed under Apache-2.0 (LICENSE, DECISIONS §15): the package
+includes LICENSE and MANIFEST.json records "Apache-2.0". No C
+compiler is bundled (no tcc): the release backend probes the system
+compiler at run time ($CC, then cc/gcc/clang).
 """
 import gzip
 import hashlib
@@ -65,7 +65,7 @@ def collect():
     add_tree("lib/std", os.path.join(ROOT, "lib", "std"))
     add_tree("seed/runtime", os.path.join(ROOT, "seed", "runtime"))
     add_tree("docs", os.path.join(ROOT, "docs"))
-    for name in ("VERSION", "README.md", "CHANGELOG.md"):
+    for name in ("VERSION", "README.md", "CHANGELOG.md", "LICENSE"):
         add_file(name, os.path.join(ROOT, name))
     # Launch wrappers: resolve package root from the script location
     # so std/runtime discovery works from any cwd. The fast backend
@@ -107,11 +107,11 @@ def main():
                   f"and stage1/src/main.heng (docs/RELEASE.md §1)",
                   file=sys.stderr)
             return 1
-    if not any(os.path.exists(os.path.join(ROOT, n))
-               for n in ("LICENSE", "LICENSE.md", "LICENSE.txt")):
-        print("package: WARNING: no license file in repository "
-              "(undecided, docs/RELEASE.md §5); artifact is for local "
-              "verification only, do not distribute.", file=sys.stderr)
+    if not os.path.exists(os.path.join(ROOT, "LICENSE")):
+        print("package: LICENSE missing from repository root; "
+              "refusing to package (Apache-2.0, docs/RELEASE.md §3)",
+              file=sys.stderr)
+        return 1
     entries = collect()
     if entries is None:
         return 1
@@ -128,7 +128,9 @@ def main():
     manifest = {
         "name": "heng", "version": version, "spec": "0.1",
         "platform": f"{os_name}-{arch}", "git_commit": git_commit(),
-        "license": None,
+        "license": "Apache-2.0",
+        "bundled_c_compiler": None,
+        "system_c_compiler_probe": ["$CC", "cc", "gcc", "clang"],
         "files": [{"path": arc, "sha256": sha256(data), "size": len(data)}
                   for arc, data, _ in sorted(payloads)],
     }

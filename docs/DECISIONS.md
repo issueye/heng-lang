@@ -180,3 +180,12 @@ M0 冻结时发现并已按定版决策修正的不一致（SPEC 为准）：
   真区分；快速后端对变参/extern 变量明示 E0902。
 - LSP：stdio JSON-RPC，full sync，utf-32/utf-16 协商；rename/
   references 为文件内 token 级。
+
+## 15. 许可证与 C 编译器分发（2027-01-01，用户拍板）
+
+| 项 | 内容 |
+|---|---|
+| 背景 | 1.0 前阶段收口后两项未决：许可证未选定（仓库无 LICENSE、打包 manifest `license: null`）；tcc 随工具链分发 vs 探测系统 cc（M1-PLAN §6、RELEASE.md §5 原列） |
+| **许可证** | **Apache-2.0**。标准文本入仓 `LICENSE`（版权行 `Copyright 2026-2027 Heng contributors`，仓内无既有个人署名不臆造）；打包包含 LICENSE，`MANIFEST.json` 的 `license` 为 `"Apache-2.0"`，LICENSE 缺失时打包脚本拒绝打包 |
+| **C 编译器** | **不随包分发 tcc**，发布后端探测系统编译器：`CC` 环境变量优先（可带参数），未设时按 `cc` → `gcc` → `clang` 顺序探测 PATH；seed 与 stage1 同口径（stage1 经 shell 探测，绕 S0 无环境变量 API）。包内不含任何 C 编译器，manifest `bundled_c_compiler: null` 并记录探测顺序 |
+| 代价 | 发布模式 `heng build/run` 依赖用户机器有 C11 编译器；找不到时报错明示已试 cc/gcc/clang 并提示安装或设 `CC=/path/to/compiler`，不静默降级。快速后端不依赖 C 编译器。开发冷编译速度口径维持系统 cc 实测（BENCH.md），不再以 tcc 为前提 |

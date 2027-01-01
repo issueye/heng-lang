@@ -1,8 +1,9 @@
 // stage1 驱动（M2-b）：check/build/run/test/fmt/bindgen。
 // 退出码对齐 stage0：0 通过、1 诊断/编译错误、2 用法/IO 错误。
 // 已知偏离（S0 无环境变量/mkstemp API，见 docs/STAGE1.md）：
-// HENG_LIB_DIR/HENG_RUNTIME_DIR/CC/HENG_CFLAGS 不读；临时文件用
-// /tmp 固定名（并行构建同一目标会冲突）。
+// HENG_LIB_DIR/HENG_RUNTIME_DIR/HENG_CFLAGS 不读；CC 经 shell
+// 探测（$CC 优先，否则 cc/gcc/clang，DECISIONS §15，不随包 tcc）；
+// 临时文件用 /tmp 固定名（并行构建同一目标会冲突）。
 
 fn escape_dump(s: String) -> String {
     var out = "";
@@ -452,16 +453,19 @@ fn build_native(c_src: String, out: String, run: bool,
     let map_rtc = shell_quote("{rt_c}=heng_rt.c");
     let map_rt = shell_quote("{rt_dir}=heng-runtime");
     let det = " -g0 -fno-ident -ffile-prefix-map={map_gen} -ffile-prefix-map={map_rtc} -ffile-prefix-map={map_rt}";
+    // 系统 cc 探测（DECISIONS §15）：$CC 优先（可带参数），否则
+    // cc/gcc/clang 顺序；找不到给可操作错误，不随包分发 tcc。
+    let cc_probe = "heng_cc=$CC; if [ -z \"$heng_cc\" ]; then for c in cc gcc clang; do if command -v $c >/dev/null 2>&1; then heng_cc=$c; break; fi; done; fi; if [ -z \"$heng_cc\" ]; then echo \"heng: no system C compiler found (tried cc, gcc, clang on PATH; tcc is not bundled). Install a C11 compiler (e.g. gcc or clang) or set CC=/path/to/compiler.\" >&2; exit 127; fi; ";
     if lib_mode {
         let obj1 = "/tmp/heng1-obj1.o";
         let obj2 = "/tmp/heng1-obj2.o";
-        cmd = "cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(tmpl)} -o {shell_quote(obj1)} && cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(rt_c)} -o {shell_quote(obj2)} && ar rcs {shell_quote(exe)} {shell_quote(obj1)} {shell_quote(obj2)}";
+        cmd = "{cc_probe}$heng_cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(tmpl)} -o {shell_quote(obj1)} && $heng_cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(rt_c)} -o {shell_quote(obj2)} && ar rcs {shell_quote(exe)} {shell_quote(obj1)} {shell_quote(obj2)}";
     } else {
-        cmd = "cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} {shell_quote(tmpl)} {shell_quote(rt_c)} -lm -pthread{libs_str}{gc_link} -o {shell_quote(exe)}";
+        cmd = "{cc_probe}$heng_cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} {shell_quote(tmpl)} {shell_quote(rt_c)} -lm -pthread{libs_str}{gc_link} -o {shell_quote(exe)}";
     }
     let rc = run_command("sh".copy(), ["-c", cmd]);
     if rc != 0 {
-        io.eprintln("heng: C compiler failed");
+        io.eprintln("heng: C compiler failed; verify $CC (or cc/gcc/clang on PATH) is a working C11 compiler, or set CC=gcc / CC=clang");
         return 1;
     }
     if !run {

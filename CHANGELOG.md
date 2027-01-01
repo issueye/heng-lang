@@ -6,12 +6,17 @@
 ## Unreleased
 
 ### Added
+- 许可证 Apache-2.0（LICENSE 入仓并随包分发，manifest 记录）。
 - conformance 全集扩至 92 例：自动化解 A1–A10 全行三件套
   （通过+报告快照+严格件）、覆盖门、run-exit 类别。
 - 三平台 CI：Linux 全门禁、macOS test+conformance、Windows
   MinGW 运行时编译（覆盖差异明示）。
 - 语言手册（docs/MANUAL.md）、API 参考（docs/API.md）、
   发布打包与版本策略（docs/RELEASE.md、tools/package.py）。
+
+### Changed
+- 不随包分发 tcc：发布后端探测系统 C 编译器（$CC 优先，否则
+  cc/gcc/clang），找不到给可操作错误（DECISIONS §15）。
 
 ### Fixed
 - C 后端：函数实参严格左到右求值（SPEC §4.1）；遮蔽初始化
