@@ -2,7 +2,7 @@
 """End-to-end tests (S3-S6): COW aliasing, defer/drop paths, panic
 classes, generic erasure/dictionary dispatch/dyn, ownership analysis +
 autofix tier1/report, examples exact output, generated-code ASan."""
-import os, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HENG = os.path.join(ROOT, "build", "heng")
@@ -147,6 +147,69 @@ fn main() !io {
     io.println("{c.get()}");
 }
 """, "42\n")
+
+    # S8 batch2: diagnostic JSON shape (SPEC §12.4)
+    def diag_json(name, src, args, want_severities):
+        with tempfile.TemporaryDirectory() as cwd:
+            path = os.path.join(cwd, "case.heng")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            p = subprocess.run([HENG] + args + [path], capture_output=True,
+                               text=True, cwd=cwd, env=ENV, timeout=60)
+            recs = []
+            ok = True
+            for line in p.stderr.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    recs.append(json.loads(line))
+                except Exception:
+                    ok = False
+            keys = {"code", "severity", "message", "span", "labels", "fixes", "autofix"}
+            for r in recs:
+                ok = ok and set(r.keys()) == keys
+                sp = r["span"]
+                ok = ok and set(sp.keys()) == {"file", "start", "end"}
+                ok = ok and set(sp["start"].keys()) == {"line", "col"}
+                ok = ok and set(sp["end"].keys()) == {"line", "col"}
+                ok = ok and all(set(l.keys()) == {"span", "text"} for l in r["labels"])
+                ok = ok and all(set(f.keys()) == {"title", "edits"} and
+                                all(set(e.keys()) == {"span", "replacement"}
+                                    for e in f["edits"]) for f in r["fixes"])
+                if r["severity"] == "autofix":
+                    ok = ok and set(r["autofix"].keys()) == {"rule", "kind", "tier", "reason"}
+                else:
+                    ok = ok and r["autofix"] is None
+            sevs = {r["severity"] for r in recs}
+            check(name, ok and want_severities <= sevs and (len(recs) > 0 or not want_severities),
+                  f"rc={p.returncode} sevs={sevs} err={p.stderr[:300]!r}")
+            return recs
+    diag_json("s8 diag json error shape",
+              "fn main() { let p: *u8 = 0 as *u8; }\n",
+              ["check", "--diagnostics=json"], {"error"})
+    diag_json("s8 diag json autofix+warning shape", """
+import std.io;
+struct P { s: String, n: i64 }
+fn consume(take p: P) -> i64 { p.n }
+fn main() !io !alloc {
+    let p = P { s: "hello", n: 7 };
+    let n = consume(p);
+    io.println("{p.s} {n}");
+}
+""", ["check", "--diagnostics=json", "--report-autofix"], {"autofix", "warning"})
+    # without --report-autofix, json mode emits no autofix records
+    recs = diag_json("s8 diag json no autofix by default", """
+import std.io;
+fn consume(take s: String) -> usize { s.len() }
+fn main() !io !alloc {
+    let s = "x";
+    let n = consume(s);
+    io.println("{n} {s}");
+}
+""", ["check", "--diagnostics=json"], set())
+    check("s8 diag json default has no autofix records",
+          all(r["severity"] != "autofix" for r in recs), f"recs={recs!r}")
 
     expect_run("cow string alias", '''
 import std.io;

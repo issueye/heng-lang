@@ -28,6 +28,28 @@ void hg_diag_add_fix(HgDiags *d, const char *code, HgSpan span, const char *fix,
     va_list ap; va_start(ap, fmt); g->message = vfmt(d->arena, fmt, ap); va_end(ap);
     g->fix = fix ? hg_arena_strdup(d->arena, fix) : NULL;
 }
+static HgDiag *diag_last(HgDiags *d) {
+    return d->diags.len ? d->diags.items[d->diags.len - 1] : NULL;
+}
+void hg_diag_label_last(HgDiags *d, HgSpan span, const char *fmt, ...) {
+    HgDiag *g = diag_last(d);
+    if (!g) return;
+    HgDiagLabel *l = hg_arena_alloc(d->arena, sizeof *l);
+    l->span = span;
+    va_list ap; va_start(ap, fmt); l->text = vfmt(d->arena, fmt, ap); va_end(ap);
+    hg_vec_push(&g->labels, l);
+}
+void hg_diag_fix_last(HgDiags *d, const char *title, HgSpan span, const char *replacement) {
+    HgDiag *g = diag_last(d);
+    if (!g) return;
+    HgDiagFix *f = hg_arena_alloc(d->arena, sizeof *f);
+    f->title = hg_arena_strdup(d->arena, title);
+    HgDiagEdit *e = hg_arena_alloc(d->arena, sizeof *e);
+    e->span = span;
+    e->replacement = hg_arena_strdup(d->arena, replacement);
+    hg_vec_push(&f->edits, e);
+    hg_vec_push(&g->fixes, f);
+}
 void hg_diag_autofix(HgDiags *d, const char *kind, int tier, HgSpan span, const char *fmt, ...) {
     HgDiag *g = diag_new(d, "A0000", span);
     g->severity = 2; d->error_count--;
@@ -79,7 +101,16 @@ static void print_one_human(HgDiags *d, HgDiag *g, FILE *out) {
         fprintf(out, "   | %.*s\n", e ? (int)(e - p) : (int)strlen(p), p);
         fprintf(out, "   | %*s^\n", g->span.col > 0 ? g->span.col - 1 : 0, "");
     }
+    for (size_t i = 0; i < g->labels.len; i++) {
+        HgDiagLabel *l = g->labels.items[i];
+        fprintf(out, "   = %s:%d:%d: %s\n",
+                l->span.file ? l->span.file : "", l->span.line, l->span.col, l->text);
+    }
     if (g->fix) fprintf(out, "  修复建议: %s\n", g->fix);
+    for (size_t i = 0; i < g->fixes.len; i++) {
+        HgDiagFix *f = g->fixes.items[i];
+        fprintf(out, "  修复建议: %s\n", f->title);
+    }
 }
 void hg_diags_print_human(HgDiags *d, FILE *out) {
     for (size_t i = 0; i < d->diags.len; i++)
@@ -97,32 +128,64 @@ static void json_escape(FILE *out, const char *s) {
         else fputc(c, out);
     }
 }
+static void print_span_json(FILE *out, HgSpan sp) {
+    fprintf(out, "{\"file\":\"");
+    json_escape(out, sp.file ? sp.file : "");
+    /* end defaults to a 1-char span so consumers never see zero width */
+    fprintf(out, "\",\"start\":{\"line\":%d,\"col\":%d},\"end\":{\"line\":%d,\"col\":%d}}",
+            sp.line, sp.col,
+            sp.end_line ? sp.end_line : sp.line,
+            sp.end_col ? sp.end_col : sp.col + 1);
+}
 static void print_one_json(HgDiags *d, HgDiag *g, FILE *out) {
     (void)d;
-    {
-        fprintf(out, "{\"code\":\"%s\",\"severity\":\"%s\",\"message\":\"",
-                g->code, sev_name(g->severity));
-        json_escape(out, g->message);
-        fprintf(out, "\",\"span\":{\"file\":\"");
-        json_escape(out, g->span.file ? g->span.file : "");
-        fprintf(out, "\",\"start\":{\"line\":%d,\"col\":%d},\"end\":{\"line\":%d,\"col\":%d}},"
-                     "\"labels\":[],\"fixes\":[",
-                g->span.line, g->span.col,
-                g->span.end_line ? g->span.end_line : g->span.line,
-                g->span.end_col ? g->span.end_col : g->span.col);
-        if (g->fix) {
-            fputs("{\"title\":\"", out); json_escape(out, g->fix);
-            fputs("\",\"edits\":[]}", out);
-        }
-        fputs("],\"autofix\":", out);
-        if (g->autofix_kind) {
-            fprintf(out, "{\"rule\":\"%s\",\"kind\":\"%s\",\"tier\":%d,\"reason\":\"",
-                    g->autofix_rule, g->autofix_kind, g->autofix_tier);
-            json_escape(out, g->message);
-            fputs("\"}", out);
-        } else fputs("null", out);
-        fputs("}\n", out);
+    fprintf(out, "{\"code\":\"%s\",\"severity\":\"%s\",\"message\":\"",
+            g->code, sev_name(g->severity));
+    json_escape(out, g->message);
+    fputs("\",\"span\":", out);
+    print_span_json(out, g->span);
+    fputs(",\"labels\":[", out);
+    for (size_t i = 0; i < g->labels.len; i++) {
+        HgDiagLabel *l = g->labels.items[i];
+        if (i) fputc(',', out);
+        fputs("{\"span\":", out);
+        print_span_json(out, l->span);
+        fputs(",\"text\":\"", out);
+        json_escape(out, l->text);
+        fputs("\"}", out);
     }
+    fputs("],\"fixes\":[", out);
+    bool first_fix = true;
+    if (g->fix) {
+        fputs("{\"title\":\"", out); json_escape(out, g->fix);
+        fputs("\",\"edits\":[]}", out);
+        first_fix = false;
+    }
+    for (size_t i = 0; i < g->fixes.len; i++) {
+        HgDiagFix *f = g->fixes.items[i];
+        if (!first_fix) fputc(',', out);
+        first_fix = false;
+        fputs("{\"title\":\"", out); json_escape(out, f->title);
+        fputs("\",\"edits\":[", out);
+        for (size_t j = 0; j < f->edits.len; j++) {
+            HgDiagEdit *e = f->edits.items[j];
+            if (j) fputc(',', out);
+            fputs("{\"span\":", out);
+            print_span_json(out, e->span);
+            fputs(",\"replacement\":\"", out);
+            json_escape(out, e->replacement);
+            fputs("\"}", out);
+        }
+        fputs("]}", out);
+    }
+    fputs("],\"autofix\":", out);
+    if (g->autofix_kind) {
+        fprintf(out, "{\"rule\":\"%s\",\"kind\":\"%s\",\"tier\":%d,\"reason\":\"",
+                g->autofix_rule, g->autofix_kind, g->autofix_tier);
+        json_escape(out, g->message);
+        fputs("\"}", out);
+    } else fputs("null", out);
+    fputs("}\n", out);
 }
 void hg_diags_print_json(HgDiags *d, FILE *out) {
     for (size_t i = 0; i < d->diags.len; i++)
