@@ -459,9 +459,9 @@ fn build_native(c_src: String, out: String, run: bool,
     if lib_mode {
         let obj1 = "/tmp/heng1-obj1.o";
         let obj2 = "/tmp/heng1-obj2.o";
-        cmd = "{cc_probe}$heng_cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(tmpl)} -o {shell_quote(obj1)} && $heng_cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(rt_c)} -o {shell_quote(obj2)} && ar rcs {shell_quote(exe)} {shell_quote(obj1)} {shell_quote(obj2)}";
+        cmd = "{cc_probe}$heng_cc -std=c11 -O2 -Wall -Werror=implicit-function-declaration -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(tmpl)} -o {shell_quote(obj1)} && $heng_cc -std=c11 -O2 -Wall -Werror=implicit-function-declaration -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} -c {shell_quote(rt_c)} -o {shell_quote(obj2)} && ar rcs {shell_quote(exe)} {shell_quote(obj1)} {shell_quote(obj2)}";
     } else {
-        cmd = "{cc_probe}$heng_cc -std=c11 -O2 -Wall -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} {shell_quote(tmpl)} {shell_quote(rt_c)} -lm -pthread{libs_str}{gc_link} -o {shell_quote(exe)}";
+        cmd = "{cc_probe}$heng_cc -std=c11 -O2 -Wall -Werror=implicit-function-declaration -Wno-builtin-declaration-mismatch -Wno-discarded-qualifiers -I{shell_quote(rt_dir)}{gc_sections}{det} {shell_quote(tmpl)} {shell_quote(rt_c)} -lm -pthread{libs_str}{gc_link} -o {shell_quote(exe)}";
     }
     let rc = run_command("sh".copy(), ["-c", cmd]);
     if rc != 0 {

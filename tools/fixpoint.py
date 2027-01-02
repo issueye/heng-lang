@@ -99,7 +99,8 @@ def compile_c(gen_path, final_name):
     opt = os.environ.get("HENG_FIXPOINT_OPT", "-O1")
     args = [
         cc, "-std=c11", opt, "-g0", "-fno-ident",
-        "-Wall", "-Wno-builtin-declaration-mismatch",
+        "-Wall", "-Werror=implicit-function-declaration",
+        "-Wno-builtin-declaration-mismatch",
         "-Wno-discarded-qualifiers",
         "-Iseed/runtime",
         f"-ffile-prefix-map={ROOT}=.",
